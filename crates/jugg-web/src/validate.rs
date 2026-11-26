@@ -39,7 +39,35 @@ pub const RULES: &[Rule] = &[
     Rule { id: "sec.raw_html", level: Level::Warn, chat_overridable: true, why: "Raw HTML bypasses the block system; it is sanitized and logged." },
     Rule { id: "site.internal_link", level: Level::Warn, chat_overridable: true, why: "Links to pages that don't exist frustrate visitors and hurt search ranking." },
     Rule { id: "site.unapproved_media", level: Level::Error, chat_overridable: true, why: "Only images you approved in Assets go on the public site." },
+    Rule { id: "a11y.button_contrast", level: Level::Error, chat_overridable: true, why: "A main button must stand out from its section (3:1) and its label from the button (4.5:1), WCAG 2.2 1.4.11 and 1.4.3." },
 ];
+
+/// Primary buttons whose colours, as the site stylesheet paints them, don't
+/// stand out from their section or whose label is hard to read.
+pub fn validate_buttons(page: &Page, brand: &jugg_brand::BrandStandards, overrides: &[Override]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for b in &page.blocks {
+        let label = match b {
+            Block::Hero { cta: Some(l), .. } | Block::Cta { cta: l, .. } => l.label.clone(),
+            Block::Contact { form, .. } => form.submit_label.clone(),
+            _ => continue,
+        };
+        let t = b.tone();
+        let (against, text) = crate::render::button_contrast(brand, t);
+        if against < 3.0 || text < 4.5 {
+            let (bg, fg) = crate::render::button_colours(brand, t);
+            out.push(violation(
+                "a11y.button_contrast",
+                format!(
+                    "the \"{label}\" button ({bg} with {fg} text) on the {} section is {against:.1}:1 against it and its label {text:.1}:1; adjust the brand colours or the section tone",
+                    crate::render::section_colour(t)
+                ),
+                overrides,
+            ));
+        }
+    }
+    out
+}
 
 pub(crate) fn violation(id: &str, message: String, overrides: &[Override]) -> Violation {
     let r = rule(id);
@@ -228,5 +256,43 @@ mod tests {
         let r = validate_page(&p, &ov);
         assert!(!r.publishable(), "hotlink must still block");
         assert!(r.violations.iter().any(|v| v.rule == "a11y.link_text" && v.overridden));
+    }
+
+    fn with_primary(hex: &str) -> jugg_brand::BrandStandards {
+        let mut b = jugg_brand::BrandStandards::default();
+        if let Some(c) = b.colors.iter_mut().find(|c| c.slug == "primary") {
+            c.hex = hex.into();
+        }
+        b
+    }
+
+    #[test]
+    fn primary_buttons_stand_out_in_every_tone() {
+        // A blue that sits at 2.4:1 on ink: dark sections invert the button.
+        for b in [jugg_brand::BrandStandards::default(), with_primary("#2b4acb")] {
+            for t in [Tone::Light, Tone::Dark, Tone::Accent] {
+                let (against, label) = crate::render::button_contrast(&b, t);
+                assert!(against >= 3.0 && label >= 4.5, "{t:?}: {against:.2} / {label:.2}");
+            }
+            let mut p = page();
+            p.blocks.push(Block::Cta { heading: "Visit".into(), body: None, cta: Link { label: "Find us".into(), href: "/visit".into() }, tone: Tone::Accent });
+            assert!(validate_buttons(&p, &b, &[]).is_empty());
+            let css = crate::site_css(&b);
+            assert!(css.contains(".tone-accent .btn-primary{background:var(--color-ink)") || css.contains(".tone-accent .btn-primary{background:var(--color-surface)"), "never primary on primary");
+            assert!(css.contains("button{font:inherit"));
+        }
+        assert_eq!(crate::render::button_colours(&with_primary("#2b4acb"), Tone::Dark), ("surface", "ink"));
+        // A pale primary can't be saved by inverting on a light section: caught.
+        let pale = with_primary("#f3efe6");
+        let mut p = page();
+        if let Block::Hero { tone, .. } = &mut p.blocks[0] {
+            *tone = Tone::Light;
+        }
+        let mut b = pale.clone();
+        if let Some(c) = b.colors.iter_mut().find(|c| c.slug == "ink") {
+            c.hex = "#d9d4ca".into();
+        }
+        let v = validate_buttons(&p, &b, &[]);
+        assert!(v.iter().any(|v| v.rule == "a11y.button_contrast" && v.level == Level::Error), "{v:?}");
     }
 }

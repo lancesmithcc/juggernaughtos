@@ -165,12 +165,27 @@ impl SiteEnv {
         let overrides = self.overrides().await;
         let base = self.cfg.domain.as_ref().filter(|_| !self.cfg.dev).map(|d| format!("https://{d}"));
         let mut built = jugg_web::build_site(&pages, &brand, &faces, &overrides, base.as_deref()).map_err(|e| e.to_string())?;
-        // Adopted logo: header image + favicon from the icon.
-        if let Some(svg) = crate::studio::logo_file(self, &brand.logo.primary_asset).await {
-            let attr = |n: &str| svg[..svg.find('>').unwrap_or(0)].split(&format!(" {n}=\"")).nth(1).and_then(|v| v.split('"').next()).and_then(|v| v.parse::<f32>().ok());
-            let (w, h) = (attr("width").unwrap_or(300.0), attr("height").unwrap_or(80.0));
+        // The brand logo kit: header lockup (adopted logos only; otherwise the
+        // name in type), favicon from the icon, and the icon PNG email
+        // signatures link to.
+        let (kit, adopted) = crate::studio::logo_kit(self).await;
+        let surface = brand.color("surface").unwrap_or("#faf8f4").to_string();
+        let k2 = kit.clone();
+        let b2 = brand.clone();
+        let (header_svg, icon_svg) = tokio::task::spawn_blocking(move || (k2.lockup_on(&b2, &surface), k2.icon_on(&b2, &surface))).await.map_err(|e| e.to_string())?;
+        if let Some(f) = built.files.iter_mut().find(|(p, _)| p == "favicon.svg") {
+            f.1 = icon_svg.into_bytes();
+        }
+        if let Some((path, png)) = crate::studio::email_icon(&kit) {
+            extra.push((path, png));
+        }
+        if adopted {
+            let svg = header_svg;
+            let ar = jugg_print::logo::aspect(&svg);
+            // Stacked lockups (mark above the name) need more height to stay legible.
+            let (class, h) = if ar < 2.2 { ("brand brand-stacked", 56.0) } else { ("brand", 36.0) };
             let name = format!("media/logo-{}.svg", &jugg_crypto::sha256_hex(svg.as_bytes())[..10]);
-            let img = format!("<a class=\"brand\" href=\"/\"><img src=\"/{name}\" alt=\"{alt}\" width=\"{iw}\" height=\"36\"></a>", alt = brand.name.replace('"', "&quot;").replace('<', "&lt;"), iw = (w / h * 36.0).round());
+            let img = format!("<a class=\"{class}\" href=\"/\"><img src=\"/{name}\" alt=\"{alt}\" width=\"{iw}\" height=\"{h}\"></a>", alt = brand.name.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;"), iw = (ar * h).round());
             let plain = format!("<a class=\"brand\" href=\"/\">{}</a>", brand.name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;"));
             for (path, bytes) in built.files.iter_mut() {
                 if path.ends_with(".html") {
@@ -178,11 +193,6 @@ impl SiteEnv {
                 }
             }
             extra.push((name, svg.into_bytes()));
-        }
-        if let Some(icon) = crate::studio::logo_file(self, &brand.logo.mark_asset).await {
-            if let Some(f) = built.files.iter_mut().find(|(p, _)| p == "favicon.svg") {
-                f.1 = icon.into_bytes();
-            }
         }
         for (slug, report) in built.reports.iter_mut() {
             let mut ov = overrides.get(slug.as_str()).cloned().unwrap_or_default();

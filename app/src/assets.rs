@@ -117,7 +117,7 @@ pub async fn sweep(st: &AppState, conversation: &str, job_dir: &FsPath) -> Vec<A
         let id = jugg_core::new_id();
         let res = sqlx::query(
             "INSERT INTO assets (id, kind, title, status, storage_path, mime, bytes, sha256, encrypted, brand_version, gate_report_json, preview_path, conversation_id, created_at)
-             VALUES (?,?,?,?,?,?,?,?,0,1,?,?,?,?)",
+             VALUES (?,?,?,?,?,?,?,?,0,(SELECT COALESCE(MAX(version), 1) FROM brands WHERE is_active = 1),?,?,?,?)",
         )
         .bind(&id)
         .bind(kind_str(kind))

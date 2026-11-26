@@ -1,6 +1,6 @@
 //! Brand book: a 16:9 PDF the owner can share with printers, designers and staff.
 
-use crate::logo::{Concept, LogoFile, Variant};
+use crate::logo::LogoKit;
 use crate::{esc, pdf_from_svgs, png_from_svg, Result};
 use jugg_brand::BrandStandards;
 
@@ -75,12 +75,13 @@ fn cmyk(hex: &str) -> String {
     format!("{} {} {} {}", f(r), f(g), f(b), (k * 100.0).round())
 }
 
-pub fn brand_book(b: &BrandStandards, concept: Concept, logos: &[LogoFile]) -> Result<(Vec<u8>, Vec<u8>)> {
+/// `style`: the logo style label for the logo page (e.g. "Monogram"); None for an owner-supplied logo.
+pub fn brand_book(b: &BrandStandards, style: Option<&str>, kit: &LogoKit) -> Result<(Vec<u8>, Vec<u8>)> {
     let c = |s: &str, f: &str| b.color(s).unwrap_or(f).to_string();
     let (ink, soft, surface, raised, line, primary) = (c("ink", "#1b1a17"), c("ink-soft", "#5e5a52"), c("surface", "#faf8f4"), c("surface-raised", "#ffffff"), c("line", "#e7e2d8"), c("primary", "#c2502a"));
-    let hf = esc(&b.typography.heading.family);
-    let bf = esc(&b.typography.body.family);
-    let get = |v: Variant| logos.iter().find(|l| l.variant == v).map(|l| l.svg.clone()).unwrap_or_default();
+    let hf = crate::text::font(&b.typography.heading.family);
+    let bf = crate::text::font(&b.typography.body.family);
+    let on = |ground: &str| kit.lockup_on(b, ground);
     let title = |eyebrow: &str, t: &str, color: &str| {
         format!(
             r#"<text x="64" y="84" font-family="{bf}" font-weight="600" font-size="13" letter-spacing="2.4" fill="{primary}">{e}</text><text x="64" y="126" font-family="{hf}" font-weight="700" font-size="38" letter-spacing="-0.8" fill="{color}">{t}</text>"#,
@@ -96,9 +97,14 @@ pub fn brand_book(b: &BrandStandards, concept: Concept, logos: &[LogoFile]) -> R
     // 1. Cover
     pages.push(page(&ink, format!(
         r#"{logo}<text x="{cx}" y="430" text-anchor="middle" font-family="{bf}" font-weight="600" font-size="14" letter-spacing="3" fill="{surface}" fill-opacity="0.7">BRAND GUIDELINES</text>{tag}"#,
-        logo = embed(&get(Variant::Reversed), 180.0, 150.0, 600.0, 190.0),
+        logo = embed(&on(&ink), 180.0, 130.0, 600.0, 230.0),
         cx = W / 2.0,
-        tag = b.tagline.as_deref().map(|t| format!(r#"<text x="{}" y="460" text-anchor="middle" font-family="{bf}" font-size="15" fill="{surface}" fill-opacity="0.55">{}</text>"#, W / 2.0, esc(t))).unwrap_or_default()
+        tag = b
+            .tagline
+            .as_deref()
+            .and_then(|t| crate::text::fit_text(t, crate::text::Style { family: &b.typography.body.family, weight: 400, tracking: 0.0 }, 15.0, 12.0, 760.0, 2))
+            .map(|(size, lines)| lines.iter().enumerate().map(|(i, l)| format!(r#"<text x="{}" y="{}" text-anchor="middle" font-family="{bf}" font-size="{size}" fill="{surface}" fill-opacity="0.6">{}</text>"#, W / 2.0, 462.0 + i as f32 * size * 1.4, esc(l))).collect::<String>())
+            .unwrap_or_default()
     )));
 
     // 2. Logo
@@ -106,16 +112,16 @@ pub fn brand_book(b: &BrandStandards, concept: Concept, logos: &[LogoFile]) -> R
         r#"{t}<rect x="64" y="160" width="400" height="220" rx="16" fill="{raised}" stroke="{line}"/>{p}<rect x="496" y="160" width="400" height="220" rx="16" fill="{ink}"/>{r}
         <rect x="64" y="400" width="110" height="100" rx="16" fill="{raised}" stroke="{line}"/>{i}
         {note}"#,
-        t = title(&format!("Logo · {}", concept.label()), "Your logo", &ink),
-        p = embed(&get(Variant::Primary), 96.0, 190.0, 336.0, 160.0),
-        r = embed(&get(Variant::Reversed), 528.0, 190.0, 336.0, 160.0),
-        i = embed(&get(Variant::Icon), 89.0, 410.0, 60.0, 80.0),
+        t = title(&style.map(|s| format!("Logo · {s}")).unwrap_or_else(|| "Logo".into()), "Your logo", &ink),
+        p = embed(&on(&raised), 96.0, 190.0, 336.0, 160.0),
+        r = embed(&on(&ink), 528.0, 190.0, 336.0, 160.0),
+        i = embed(&kit.icon_on(b, &raised), 84.0, 415.0, 70.0, 70.0),
         note = para(200.0, 430.0, &format!("Clear space: keep {:.0}% of the logo's height free on every side. Smallest size: {} px wide on screen, 25 mm in print. Use the icon where space is tight (app icons, avatars, favicons).", b.logo.clearspace.max(0.25) * 100.0, b.logo.min_px.max(24)), 13.0, &soft, 82),
     )));
 
     // 3. Don'ts
     let dont = |x: f32, label: &str, transform: &str, fill_override: Option<&str>| {
-        let mut svg = get(Variant::Primary);
+        let mut svg = kit.primary.clone();
         if let Some(f) = fill_override {
             svg = svg.replace(&primary, f);
         }

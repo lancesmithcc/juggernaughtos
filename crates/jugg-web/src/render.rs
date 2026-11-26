@@ -23,11 +23,60 @@ pub const SECURITY_HEADERS: &[(&str, &str)] = &[
     ("cross-origin-resource-policy", "same-origin"),
 ];
 
-/// Site stylesheet: brand tokens + the fixed component layer (tokens only).
+/// Site stylesheet: brand tokens + the fixed component layer (tokens only) +
+/// primary-button colours per section tone, chosen so every button stands out.
 pub fn site_css(brand: &BrandStandards) -> String {
     let mut css = brand.to_css();
     css.push_str(include_str!("site.css"));
+    for t in [Tone::Light, Tone::Dark, Tone::Accent] {
+        let (bg, fg) = button_colours(brand, t);
+        css.push_str(&format!(".{} .btn-primary{{background:var(--color-{bg});color:var(--color-{fg})}}\n", tone(t)));
+    }
     css
+}
+
+/// Colour token behind a section of this tone.
+pub fn section_colour(t: Tone) -> &'static str {
+    match t {
+        Tone::Light => "surface",
+        Tone::Dark => "ink",
+        Tone::Accent => "primary",
+    }
+}
+
+fn hex<'a>(brand: &'a BrandStandards, slug: &str) -> &'a str {
+    brand.color(slug).unwrap_or(match slug {
+        "ink" => "#1b1a17",
+        "surface" => "#faf8f4",
+        "primary" => "#c2502a",
+        _ => "#ffffff",
+    })
+}
+
+/// Contrast of a primary button against its section (WCAG 1.4.11 wants 3:1)
+/// and of its label against the button (4.5:1).
+pub fn button_contrast(brand: &BrandStandards, t: Tone) -> (f64, f64) {
+    let (bg, fg) = button_colours(brand, t);
+    let c = |a: &str, b: &str| jugg_brand::contrast_ratio(hex(brand, a), hex(brand, b)).unwrap_or(1.0);
+    (c(bg, section_colour(t)), c(fg, bg))
+}
+
+/// (button, label) colour tokens for a primary button in a section of this
+/// tone: the brand primary where it stands out, inverted otherwise (a primary
+/// button on a primary-coloured section would vanish).
+pub fn button_colours(brand: &BrandStandards, t: Tone) -> (&'static str, &'static str) {
+    let candidates: &[(&'static str, &'static str)] = match t {
+        Tone::Light => &[("primary", "primary-ink"), ("ink", "surface")],
+        Tone::Dark => &[("primary", "primary-ink"), ("surface", "ink")],
+        Tone::Accent => &[("ink", "surface"), ("surface", "ink")],
+    };
+    let c = |a: &str, b: &str| jugg_brand::contrast_ratio(hex(brand, a), hex(brand, b)).unwrap_or(1.0);
+    let section = section_colour(t);
+    candidates
+        .iter()
+        .copied()
+        .find(|(bg, fg)| c(bg, section) >= 3.0 && c(fg, bg) >= 4.5)
+        .unwrap_or_else(|| candidates.iter().copied().max_by(|a, b| c(a.0, section).min(c(a.1, a.0) / 1.5).total_cmp(&c(b.0, section).min(c(b.1, b.0) / 1.5))).unwrap_or(candidates[0]))
 }
 
 pub fn render_page(page: &Page, brand: &BrandStandards, css_href: &str) -> String {

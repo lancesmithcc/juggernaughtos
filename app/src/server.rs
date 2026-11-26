@@ -129,6 +129,9 @@ impl AppState {
         registry.register(crate::golive::GoLiveDomain(site.clone()));
         registry.register(crate::studio::SocialPost(site.clone()));
         registry.register(crate::studio::BrandBook(site.clone()));
+        // The brand logo kit for cards and signatures (replace the built-ins).
+        registry.register(crate::studio::BusinessCardTool(site.clone()));
+        registry.register(crate::studio::EmailSignatureTool(site.clone()));
         registry.register(crate::studio::GenerateImage(site.clone()));
         let registry = registry.with_job_sink(Arc::new(crate::assets::DbJobSink { pool: pool.clone() })).with_approvals(Arc::new(crate::site::DbApprovals { pool: pool.clone() }));
         let provider = load_provider(&pool, &ring).await;

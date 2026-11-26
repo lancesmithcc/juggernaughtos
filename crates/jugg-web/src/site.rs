@@ -185,6 +185,7 @@ pub fn build_site(pages: &[Page], brand: &BrandStandards, faces: &[FontFace], ov
         let mut ov = overrides.get(&p.slug).cloned().unwrap_or_default();
         ov.extend(overrides.get("*").cloned().unwrap_or_default());
         let mut report = validate_page(p, &ov);
+        report.violations.extend(crate::validate::validate_buttons(p, brand, &ov));
         for href in internal_links(p) {
             let target = href.split(['#', '?']).next().unwrap_or("").trim_end_matches('/');
             let target = if target.is_empty() { "/" } else { target };
