@@ -25,6 +25,7 @@ authors = ["Genex Marketing"]
 rust-version = "1.85"
 
 [workspace.dependencies]
+c2pa = { version = "0.92.3", default-features = false, features = ["rust_native_crypto"] }
 # internal
 jugg-core = { path = "crates/jugg-core" }
 jugg-crypto = { path = "crates/jugg-crypto" }

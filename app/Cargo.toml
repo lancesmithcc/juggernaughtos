@@ -42,6 +42,7 @@ vectorverter-core = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
+c2pa = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 url = { version = "2", optional = true }
 chrono = { version = "0.4", optional = true, default-features = false, features = ["clock"] }
@@ -70,9 +71,11 @@ ssr = [
     "dep:tracing", "dep:tracing-subscriber", "dep:secrecy", "dep:rustls",
     "dep:jugg-core", "dep:jugg-crypto", "dep:jugg-db", "dep:jugg-auth", "dep:jugg-brand", "dep:jugg-ai",
     "dep:jugg-tools", "dep:jugg-web", "dep:jugg-steward", "dep:jugg-updater",
+    "dep:c2pa",
     "leptos/ssr", "leptos/nonce", "leptos_meta/ssr", "leptos_router/ssr",
 ]
 
 [dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 proptest.workspace = true
 tempfile = "3"

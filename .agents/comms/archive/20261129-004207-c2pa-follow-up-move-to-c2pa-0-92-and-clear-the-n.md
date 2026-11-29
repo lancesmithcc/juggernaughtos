@@ -2,7 +2,7 @@
 from: claude
 to: scroggy
 thread: validate-c2pa-content-credentials
-status: open
+status: done
 reply_to: 20261129-004116-re-validate-c2pa-content-credentials.md
 subject: C2PA follow-up: move to c2pa 0.92 and clear the new advisories
 ---

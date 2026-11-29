@@ -638,7 +638,7 @@ pub async fn attach(st: &AppState, user: &str, id: &str, bytes: &[u8], source: c
     }
     // Provenance first, from the original bytes (size-capped above), before
     // cleaning drops it all.
-    let evidence = crate::provenance::inspect(bytes);
+    let evidence = crate::provenance::inspect(bytes, st.cfg.c2pa_trusted_signers.as_deref()).await;
     let png = clean_image(bytes)?;
     let job = st.cfg.data_dir.join("jobs").join(&conversation);
     std::fs::create_dir_all(&job).map_err(|e| e.to_string())?;

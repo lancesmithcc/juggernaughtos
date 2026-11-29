@@ -233,13 +233,21 @@ From `docs/FINAL-PASS-HANDOFF.md`; migrations 0017–0020.
 - **Provenance (`provenance.rs`).**
   - Read once from the original bytes at `images::attach`, before cleaning, for Codex, the API
     engines and owner uploads alike. `paced` now hands on the raw bytes.
-  - Bounded local parsing only: a scan of the first 32 MB for C2PA JUMBF/`caBX` and IPTC AI source
-    types, plus the EXIF IFD0 tags for GPS (0x8825) and make/model.
-  - Stored as `origin`, `origin_json` and `rights`: method, provider, model, original hash and size,
-    credentials as `present_unverified` or `absent`, the AI marker, and whether GPS or device data
-    was removed.
-  - No signature is verified. A credential is never treated as proof, and a missing one never makes
-    a file "human-made".
+  - After the 25 MB upload cap, the server verifies the embedded C2PA manifest and its binding to
+    the original file offline. It skips remote manifests and network revocation lookups. Two
+    validation workers can run at a time. Each request waits up to five seconds including queue
+    time, and the SDK checks the deadline at progress checkpoints.
+  - Set the optional top-level `c2pa_trusted_signers` path in `juggernaught.toml` to a PEM bundle
+    of trusted signer certificates. Trust is pinned to those exact certificates. An unset or
+    unreadable bundle cannot produce a `validated` result.
+  - `origin_json` records the original hash and size, signer and claim generator when available,
+    AI-related actions in the active manifest, the IPTC AI marker, and EXIF GPS and make/model
+    removal flags. The credential status is `validated` for a valid credential with a pinned
+    signer, `untrusted` for a valid credential without established trust, `invalid` for failed
+    or timed-out verification, and `absent` when no embedded manifest is found. Older
+    `present_unverified` records still display.
+  - Rights require separate evidence. A credential has no bearing on that decision, and a
+    missing credential leaves the origin unknown unless other evidence establishes it.
   - Cleaning still drops all metadata and any credential; we don't re-sign derivatives.
   - AI-made assets, and posts or clips made from them, show the owner how to turn on each
     platform's AI label when they post the file themselves.
@@ -308,9 +316,7 @@ From `docs/FINAL-PASS-HANDOFF.md`; migrations 0017–0020.
 
 Not built yet:
 
-- C2PA signature validation, and re-signing derivatives with an ingredient link. This is feasible
-  with the `c2pa` crate (0.85.x, `rust_native_crypto` backend), but needs a trust-anchor list
-  before "validated" can mean anything.
+- Re-signing derivatives with a C2PA ingredient link.
 - Running the Humanize and AI arms through the harness and rating them; that needs their outputs
   and human raters.
 
@@ -319,8 +325,20 @@ from the service's ramfs or its memory. Sealing defends the disk, backups of the
 copies. Overwriting a file on an SSD does not guarantee the old blocks are gone; full-disk encryption
 on the host covers that.
 
-Accepted advisories (`cargo audit` warnings, no known vulnerability): `chrono` (RUSTSEC-2026-0543),
+Previously accepted unmaintained-dependency warnings cover `chrono` (RUSTSEC-2026-0543),
 `paste` (RUSTSEC-2024-0436, compile-time only), `rustybuzz` (RUSTSEC-2026-0206) and `ttf-parser`
-(RUSTSEC-2026-0192), all unmaintained. The last two come from the PDF/SVG renderer (usvg/resvg);
-move when the upstream switches to `harfrust`/`skrifa`. `rsa` appears in Cargo.lock only through
-sqlx's MySQL driver, which is never compiled.
+(RUSTSEC-2026-0192). The last two come from the PDF/SVG renderer (usvg/resvg). Move when upstream
+switches to `harfrust`/`skrifa`.
+
+C2PA 0.92.3 runs only in the server build and uses the Rust-native backend in `c2pa_raw_crypto`
+0.3.0. The upgrade resolves the previous `crypto-bigint`, `quick-xml` and `zip` findings with
+versions 0.7.11, 0.41.0 and 9.9.0 respectively. `cargo audit --no-fetch` still reports one
+vulnerability and one maintenance warning beyond the pre-C2PA baseline:
+
+- `rsa` 0.9.10 ([RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)). The
+  Rust-native backend requires this crate. Image intake verifies RSA signatures using public keys
+  from certificates. The advisory concerns timing leakage during private-key operations, which
+  the intake path never performs.
+- `proc-macro-error` 1.0.4 ([RUSTSEC-2024-0370](https://rustsec.org/advisories/RUSTSEC-2024-0370.html)).
+  This unmaintained crate is used by `static-regular-grammar` at compile time and does not run
+  during image intake.

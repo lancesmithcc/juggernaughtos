@@ -22,6 +22,8 @@ pub struct Config {
     pub updates: UpdatePolicy,
     pub tls: TlsConfig,
     pub backup: BackupConfig,
+    /// Optional PEM bundle of explicitly trusted C2PA signing certificates.
+    pub c2pa_trusted_signers: Option<PathBuf>,
     /// Unix socket the steward daemon listens on.
     pub steward_socket: PathBuf,
     /// Steward's own state (separate user, separate database).
@@ -91,6 +93,7 @@ impl Default for Config {
             updates: UpdatePolicy::default(),
             tls: TlsConfig::default(),
             backup: BackupConfig::default(),
+            c2pa_trusted_signers: None,
             steward_socket: "/run/juggernaught/steward.sock".into(),
             steward_dir: "/var/lib/juggernaught-steward".into(),
         }
