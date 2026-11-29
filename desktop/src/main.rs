@@ -5,12 +5,13 @@
 //! webview) as the trusted native host; see `juggernaught::native`. Tauri still
 //! injects its IPC bridge, but the app grants no capabilities (and none for remote
 //! URLs), so the page can't call into the shell. Links that leave the app open in
-//! the default browser; camera, microphone and other permissions are refused.
+//! the default browser. Only the microphone is allowed, for the app's own admin
+//! pages (voice input); camera and every other permission are refused.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tauri::webview::{DownloadEvent, NewWindowResponse, PermissionResponse};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PermissionKind, PermissionResponse};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 fn main() {
@@ -80,6 +81,8 @@ async fn start_server(root: PathBuf, site_root: PathBuf) -> Result<(url::Url, St
     let mut state = juggernaught::server::AppState::init(cfg, leptos_options).await?;
     let (gate, claim) = juggernaught::native::NativeHost::new();
     state.native = Some(gate);
+    // Voice input: a local whisper.cpp, if this Mac has one (the chat says why not).
+    state.speech = juggernaught::speech::Speech::discover(&state.cfg.data_dir);
 
     juggernaught::routes::spawn_background(&state)?;
     let app = juggernaught::routes::router(state);
@@ -99,6 +102,7 @@ fn open_window(app: &tauri::App, (origin, claim): (url::Url, String)) -> tauri::
     let nav_origin = origin.clone();
     let win_origin = origin.clone();
     let dl_origin = origin.clone();
+    let mic_origin = origin.clone();
     let handle = app.handle().clone();
     let downloads = app.path().download_dir().ok();
     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(first))
@@ -118,10 +122,13 @@ fn open_window(app: &tauri::App, (origin, claim): (url::Url, String)) -> tauri::
             }
             NewWindowResponse::Deny
         })
-        // Nothing may use the camera or microphone yet (WKWebView ignores the
-        // server's Permissions-Policy). Haru will allow the mic here, for the
-        // native admin origin only.
-        .on_permission_request(|_, _| PermissionResponse::Deny)
+        // WKWebView ignores the server's Permissions-Policy, so this is the real
+        // gate: the microphone (voice input in Chat) for the app's own admin
+        // pages only; never previews or site files, never anything else.
+        .on_permission_request(move |webview, kind| match kind {
+            PermissionKind::Microphone if webview.url().is_ok_and(|u| mic_allowed(&mic_origin, &u)) => PermissionResponse::Allow,
+            _ => PermissionResponse::Deny,
+        })
         .on_download(move |_webview, event| match event {
             DownloadEvent::Requested { url, destination } => {
                 // Only the app's own files; never a download a page redirects elsewhere.
@@ -143,6 +150,11 @@ fn open_window(app: &tauri::App, (origin, claim): (url::Url, String)) -> tauri::
         })
         .build()?;
     Ok(())
+}
+
+/// The page asking is one of the app's own admin pages (not a preview or file).
+fn mic_allowed(origin: &url::Url, page: &url::Url) -> bool {
+    same_origin(origin, page) && !["/_preview", "/_site", "/files/", "/pkg/", "/api/", "/native/"].iter().any(|p| page.path().starts_with(p))
 }
 
 fn same_origin(origin: &url::Url, url: &url::Url) -> bool {

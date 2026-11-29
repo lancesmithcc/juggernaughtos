@@ -2,7 +2,7 @@
 
 Reviewed `phase-6-hardening` at `aa661b91ad8da57c91f5736a99d7c744e83a1df3` and its local working tree. Haru is a native desktop voice interface inside Juggernaught OS. The configured chat backend handles the request and proposes tools. Juggernaught retains tool authority and owner approvals. Keep Inkling and Kev outside the integration.
 
-> **Update (2026-11-29):** the native shell and gate now exist. `desktop/` is a Tauri 2 window around the in-process server, and `native::is_native` / `api::native_host()` tell that window apart from any browser; only native admin pages get `microphone=(self)`. See [DESKTOP.md](DESKTOP.md). Haru still needs `NSMicrophoneUsageDescription` and the mic UI.
+> **Update (2026-11-29):** the native shell and gate now exist. `desktop/` is a Tauri 2 window around the in-process server, and `native::is_native` / `api::native_host()` tell that window apart from any browser; only native admin pages get `microphone=(self)`. See [DESKTOP.md](DESKTOP.md). The first slice is in too: a mic button in the app window, on-device whisper.cpp transcription into the editable draft, and readback of dictated turns. See [DESKTOP.md](DESKTOP.md#voice-input-haru-first-slice) for what's done and what's left.
 
 ## Where to attach it
 

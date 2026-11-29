@@ -8,7 +8,8 @@
 //! port, never sees either secret, so it is never treated as the native host.
 //!
 //! What the native host unlocks is decided by callers of [`is_native`]: today only
-//! the `Permissions-Policy` allows the microphone (for Haru); nothing requests it yet.
+//! the `Permissions-Policy` allows the microphone, and voice input
+//! (`crate::speech`) transcribes only for the native window.
 //! The gate is not a sign-in: every admin page still needs a session.
 #![cfg(feature = "ssr")]
 

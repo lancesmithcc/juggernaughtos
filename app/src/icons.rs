@@ -35,6 +35,8 @@ fn glyph(name: &str) -> &'static str {
         "back" => "M19 12H5M11 6l-6 6 6 6",
         "check" => "M5 12.5l4.5 4.5L19 7.5",
         "close" => "M6 6l12 12M18 6L6 18",
+        "mic" => "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1 -6 0v-6a3 3 0 0 1 3 -3zM5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6",
+        "stop" => "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z",
         "attach" => "M20 11.5l-8.2 8.2a5 5 0 0 1-7-7L13 4.5a3.3 3.3 0 0 1 4.7 4.7l-8.2 8.2a1.7 1.7 0 0 1-2.4-2.4l7.5-7.5",
         "download" => "M7 18a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 18 8.5a4 4 0 0 1-.5 9.5M12 12v8M9 17l3 3 3-3",
         "external" => "M14 4h6v6M20 4l-9 9M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4",
@@ -145,7 +147,7 @@ mod tests {
     fn every_named_icon_has_ink() {
         for n in [
             "chat", "assets", "website", "brand", "security", "settings", "golive", "logo", "card", "mail", "social", "video", "image", "doc", "page", "grid",
-            "sparkle", "menu", "plus", "send", "next", "check", "back", "close", "attach", "download", "external", "copy", "undo", "trash", "stamp", "rollback",
+            "sparkle", "menu", "plus", "send", "next", "check", "back", "close", "mic", "stop", "attach", "download", "external", "copy", "undo", "trash", "stamp", "rollback",
             "globe", "key", "lock", "phone", "warning", "bolt", "eye", "inbox", "server", "wrench",
         ] {
             assert!(!glyph(n).is_empty(), "{n} has no ink");

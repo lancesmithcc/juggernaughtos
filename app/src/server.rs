@@ -55,6 +55,8 @@ pub struct AppState {
     pub mcp_tokens: Arc<Mutex<HashMap<String, (ToolContext, i64)>>>,
     /// Set only by the desktop shell: recognises its own window (see `crate::native`).
     pub native: Option<Arc<crate::native::NativeHost>>,
+    /// Speech-to-text for the desktop window; the shell sets it (see `crate::speech`).
+    pub speech: crate::speech::Speech,
 }
 
 impl FromRef<AppState> for LeptosOptions {
@@ -185,6 +187,7 @@ impl AppState {
             site,
             mcp_tokens: Arc::new(Mutex::new(HashMap::new())),
             native: None,
+            speech: crate::speech::Speech::unavailable("Voice works only in the Juggernaught app."),
         })
     }
 
@@ -489,7 +492,7 @@ pub async fn auth_gate(State(st): State<AppState>, req: Request, next: Next) -> 
     if path == "/setup" && owner {
         return Redirect::to("/").into_response();
     }
-    let public = matches!(path, "/login" | "/setup" | "/native/claim" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
+    let public = matches!(path, "/login" | "/setup" | "/native/claim" | "/native/voice/transcribe" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
         || ["/auth/", "/pkg/", "/fonts/", "/brand-fonts/", "/api/", "/files/"].iter().any(|p| path.starts_with(p));
     if public || session_user(&st, req.headers()).await.is_some() {
         return next.run(req).await;

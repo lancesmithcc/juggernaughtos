@@ -130,6 +130,129 @@ pub fn ChatPage() -> impl IntoView {
     let dragging = RwSignal::new(false);
     let file_input = NodeRef::<leptos::html::Input>::new();
 
+    // Voice input (desktop window only). The mic records only between two clicks;
+    // the words land in the draft and go nowhere until the owner presses Send.
+    let speech = RwSignal::new(crate::api::SpeechInput::default());
+    let mic = RwSignal::new(Mic::Idle);
+    let mic_secs = RwSignal::new(0.0f64);
+    let mic_level = RwSignal::new(0.0f64);
+    let mic_note = RwSignal::new(None::<String>);
+    let mic_gen = StoredValue::new(0u32);
+    // The words last dictated into the draft: a turn sent with them still in it
+    // is read back aloud.
+    let dictated = StoredValue::new(String::new());
+    Effect::new(move |_| {
+        #[cfg(feature = "hydrate")]
+        leptos::task::spawn_local(async move {
+            if let Ok(s) = crate::api::get_speech_input().await {
+                let _ = speech.try_set(s);
+            }
+        });
+    });
+    on_cleanup(|| {
+        #[cfg(feature = "hydrate")]
+        {
+            crate::client::voice::cancel();
+            crate::client::voice::stop_speaking();
+        }
+    });
+    let mic_finish = move || {
+        #[cfg(feature = "hydrate")]
+        {
+            if mic.get_untracked() != Mic::Listening {
+                return;
+            }
+            mic.set(Mic::Transcribing);
+            let mine = mic_gen.get_value();
+            leptos::task::spawn_local(async move {
+                let result = crate::client::voice::finish().await;
+                if mic_gen.try_get_value() != Some(mine) {
+                    return;
+                }
+                mic.set(Mic::Idle);
+                match result {
+                    Ok(text) if text.is_empty() => mic_note.set(Some("Didn't catch any words. Try again a little closer to the mic.".into())),
+                    Ok(text) => {
+                        let text_copy = text.clone();
+                        draft.update(|d| {
+                            if d.trim().is_empty() {
+                                *d = text;
+                            } else {
+                                if !d.ends_with(char::is_whitespace) {
+                                    d.push(' ');
+                                }
+                                d.push_str(&text);
+                            }
+                        });
+                        dictated.set_value(text_copy);
+                        focus_composer();
+                    }
+                    Err(e) => mic_note.set(Some(e)),
+                }
+            });
+        }
+    };
+    let mic_click = move |_| {
+        mic_note.set(None);
+        match mic.get_untracked() {
+            Mic::Idle => {
+                if let Some(reason) = speech.with_untracked(|s| (!s.available).then(|| s.reason.clone())) {
+                    mic_note.set(Some(if reason.is_empty() { "Voice isn't available here.".into() } else { reason }));
+                } else {
+                    #[cfg(feature = "hydrate")]
+                    {
+                        mic_gen.update_value(|g| *g += 1);
+                        let mine = mic_gen.get_value();
+                        mic.set(Mic::Opening);
+                        mic_secs.set(0.0);
+                        mic_level.set(0.0);
+                        let max = crate::client::voice::max_seconds();
+                        leptos::task::spawn_local(async move {
+                            let tick = move |level: f64, secs: f64| {
+                                if mic_gen.try_get_value() != Some(mine) {
+                                    return;
+                                }
+                                mic_level.set(level);
+                                mic_secs.set(secs);
+                                if secs >= max {
+                                    // Not inside the audio callback: finishing drops it.
+                                    leptos::task::spawn_local(async move { mic_finish() });
+                                }
+                            };
+                            let opened = crate::client::voice::start(tick).await;
+                            if mic_gen.try_get_value() != Some(mine) {
+                                return;
+                            }
+                            match opened {
+                                Ok(()) => mic.set(Mic::Listening),
+                                Err(e) => {
+                                    mic.set(Mic::Idle);
+                                    if e != "Cancelled" {
+                                        mic_note.set(Some(e));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Mic::Listening => mic_finish(),
+            Mic::Speaking => {
+                #[cfg(feature = "hydrate")]
+                crate::client::voice::stop_speaking();
+                mic.set(Mic::Idle);
+            }
+            Mic::Opening | Mic::Transcribing => {}
+        }
+    };
+    let mic_cancel = move |_| {
+        mic_gen.update_value(|g| *g += 1);
+        #[cfg(feature = "hydrate")]
+        crate::client::voice::cancel();
+        mic.set(Mic::Idle);
+        mic_note.set(Some("Recording discarded.".into()));
+    };
+
     let submit = move |text: String, manual: bool| {
         let text = text.trim().to_string();
         let has_images = manual && queued.with_untracked(|items| !items.is_empty());
@@ -141,6 +264,8 @@ pub fn ChatPage() -> impl IntoView {
             sending.set(true);
             attachment_error.set(None);
         }
+        // A dictated draft sent as it stands: read the reply aloud when it's done.
+        let read_back = manual && dictated.with_value(|w| !w.is_empty() && text.contains(w.as_str()));
 
         let tweaking = tweak.get_untracked();
         leptos::task::spawn_local(async move {
@@ -161,6 +286,7 @@ pub fn ChatPage() -> impl IntoView {
                     if manual {
                         draft.set(String::new());
                         queued.update(Vec::clear);
+                        dictated.set_value(String::new());
                     }
                     let id = next_id.get_value();
                     next_id.set_value(id + 2);
@@ -184,6 +310,9 @@ pub fn ChatPage() -> impl IntoView {
                             reply.streaming.set(false);
                             reply.live.set(None);
                             busy.set(false);
+                            if read_back {
+                                read_aloud(&reply, mic);
+                            }
                         }
                         StreamEvent::Assets { items } => reply.assets.update(|a| a.extend(items)),
                         StreamEvent::Approvals { items } => reply.approvals.update(|a| a.extend(items)),
@@ -349,7 +478,13 @@ pub fn ChatPage() -> impl IntoView {
                             None => "Ask for a logo, a post, a page, a poster…",
                         }
                         prop:value=move || draft.get()
-                        on:input=move |ev| draft.set(event_target_value(&ev))
+                        on:input=move |ev| {
+                            let value = event_target_value(&ev);
+                            if dictated.with_value(|w| !w.is_empty() && !value.contains(w.as_str())) {
+                                dictated.set_value(String::new());
+                            }
+                            draft.set(value);
+                        }
                         on:keydown=move |ev: leptos::ev::KeyboardEvent| {
                             if ev.key() == "Enter" && !ev.shift_key() && !ev.is_composing() {
                                 ev.prevent_default();
@@ -373,16 +508,169 @@ pub fn ChatPage() -> impl IntoView {
                             disabled=move || sending.get() on:click=move |_| {
                                 if let Some(input) = file_input.get() { input.click(); }
                             }><crate::icons::Icon name="attach" size=20/></button>
-                        <span class="composer-status" role="status">{move || if sending.get() && queued.with(|i| !i.is_empty()) { "Uploading images…" } else { "" }}</span>
+                        <Show when=move || speech.with(|s| s.native)>
+                            <button type="button" class="icon-btn mic" class:on=move || mic.get() == Mic::Listening
+                                style=move || format!("--lvl:{:.2}", if mic.get() == Mic::Listening { mic_level.get() } else { 0.0 })
+                                aria-pressed=move || (mic.get() == Mic::Listening).to_string()
+                                aria-label=move || mic_label(mic.get()) title=move || mic_label(mic.get())
+                                disabled=move || sending.get() || matches!(mic.get(), Mic::Opening | Mic::Transcribing)
+                                on:click=mic_click>
+                                {move || if matches!(mic.get(), Mic::Listening | Mic::Speaking) {
+                                    view! { <crate::icons::Icon name="stop" size=20/> }.into_any()
+                                } else {
+                                    view! { <crate::icons::Icon name="mic" size=20/> }.into_any()
+                                }}
+                            </button>
+                            <Show when=move || matches!(mic.get(), Mic::Opening | Mic::Listening | Mic::Transcribing)>
+                                <button type="button" class="icon-btn" aria-label="Discard recording" title="Discard recording" on:click=mic_cancel>
+                                    <crate::icons::Icon name="close" size=18/>
+                                </button>
+                            </Show>
+                        </Show>
+                        <span class="composer-status" role="status">{move || {
+                            if sending.get() && queued.with(|i| !i.is_empty()) {
+                                return "Uploading images…";
+                            }
+                            match mic.get() {
+                                Mic::Opening => "Opening the mic…",
+                                Mic::Listening => "Listening. Press stop when you're done.",
+                                Mic::Transcribing => "Turning your words into text…",
+                                Mic::Speaking => "Reading the reply aloud…",
+                                Mic::Idle => "",
+                            }
+                        }}</span>
+                        <Show when=move || mic.get() == Mic::Listening>
+                            <span class="mic-clock" aria-hidden="true">{move || clock(mic_secs.get())}</span>
+                        </Show>
                         <button type="submit" class="send" aria-label="Send"
                             disabled=move || busy.get() || (draft.with(|d| d.trim().is_empty()) && queued.with(|i| i.is_empty()))><crate::icons::Icon name="send" size=20/></button>
                     </div>
                 </form>
                 {move || attachment_error.get().map(|error| view! { <p class="composer-error" role="alert">{error}</p> })}
+                {move || mic_note.get().map(|note| view! { <p class="composer-note" role="status">{note}</p> })}
                 <p class="fineprint">"Drafts are checked against your brand before they are final. Publishing always asks first."</p>
             </div>
         </section>
     }
+}
+
+/// Where voice input is: the mic is open only while `Listening`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+enum Mic {
+    Idle,
+    Opening,
+    Listening,
+    Transcribing,
+    Speaking,
+}
+
+fn mic_label(m: Mic) -> &'static str {
+    match m {
+        Mic::Idle => "Speak instead of typing",
+        Mic::Opening => "Opening the mic…",
+        Mic::Listening => "Stop and turn into text",
+        Mic::Transcribing => "Turning your words into text…",
+        Mic::Speaking => "Stop reading aloud",
+    }
+}
+
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(feature = "hydrate")]
+fn focus_composer() {
+    if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("composer-input")) {
+        use leptos::wasm_bindgen::JsCast;
+        if let Ok(t) = el.dyn_into::<web_sys::HtmlElement>() {
+            let _ = t.focus();
+        }
+    }
+}
+
+/// Read a finished reply aloud, unless the mic is in use (it never listens while
+/// the app speaks; the next recording needs a fresh click).
+fn read_aloud(reply: &Msg, mic: RwSignal<Mic>) {
+    #[cfg(feature = "hydrate")]
+    {
+        if mic.get_untracked() != Mic::Idle || !crate::client::voice::can_speak() {
+            return;
+        }
+        let waiting = reply.approvals.with_untracked(|a| a.len()) + reply.tools.with_untracked(|t| t.iter().filter(|t| t.name.starts_with("Needs your OK")).count());
+        let words = spoken_reply(&reply.text.get_untracked(), waiting > 0);
+        mic.set(Mic::Speaking);
+        leptos::task::spawn_local(async move {
+            crate::client::voice::speak(&words).await;
+            if mic.try_get_untracked() == Some(Mic::Speaking) {
+                let _ = mic.try_set(Mic::Idle);
+            }
+        });
+    }
+    #[cfg(not(feature = "hydrate"))]
+    let _ = (reply, mic);
+}
+
+/// A reply as plain sentences for the system voice: no markdown, code or web
+/// addresses, at most a minute or so, and the approval state said out loud.
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+fn spoken_reply(markdown: &str, needs_approval: bool) -> String {
+    const MAX: usize = 900;
+    let mut out = String::new();
+    let mut in_code = false;
+    for line in markdown.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            if !in_code {
+                out.push_str(" The code is on screen. ");
+            }
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || t.is_empty() || t.chars().all(|c| matches!(c, '-' | '|' | ':' | ' ' | '*' | '_')) {
+            out.push(' ');
+            continue;
+        }
+        let t = t.trim_start_matches(|c: char| c == '#' || c == '>' || c.is_whitespace());
+        let t = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).unwrap_or(t);
+        out.push_str(t);
+        out.push_str(if t.ends_with(['.', '!', '?', ':']) { " " } else { ". " });
+    }
+    // Links: keep the words, drop the address; drop images and bare addresses.
+    let mut plain = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find(['[', '!', 'h']) {
+        let (head, tail) = rest.split_at(i);
+        plain.push_str(head);
+        if let Some(after) = tail.strip_prefix("![").and_then(|a| a.split_once("](")).and_then(|(_, b)| b.split_once(')')) {
+            rest = after.1;
+        } else if let Some((text, after)) = tail.strip_prefix('[').and_then(|a| a.split_once("](")).and_then(|(t, b)| b.split_once(')').map(|(_, r)| (t, r))) {
+            plain.push_str(text);
+            rest = after;
+        } else if tail.starts_with("http://") || tail.starts_with("https://") {
+            plain.push_str("a link");
+            rest = tail.trim_start_matches(|c: char| !c.is_whitespace());
+        } else {
+            let mut chars = tail.chars();
+            plain.extend(chars.next());
+            rest = chars.as_str();
+        }
+    }
+    plain.push_str(rest);
+    let mut words: String = plain.chars().filter(|c| !matches!(c, '*' | '_' | '`' | '~' | '|')).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() > MAX {
+        let cut: String = words.chars().take(MAX).collect();
+        let end = cut.rfind(['.', '!', '?']).map(|i| i + 1).unwrap_or(cut.len());
+        words = format!("{} The rest is on screen.", cut[..end].trim());
+    }
+    if words.is_empty() {
+        words = "The reply is on screen.".into();
+    }
+    if needs_approval {
+        words.push_str(" Something is waiting for your OK in the chat before it runs.");
+    }
+    words
 }
 
 #[component]
@@ -676,5 +964,28 @@ fn Parade(draft: RwSignal<String>) -> impl IntoView {
                 </button>
             }).collect_view()}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_are_read_as_plain_sentences() {
+        let md = "## Done\n\nI made **three** posters. See [the board](/assets?x=1) or https://example.com/x.\n\n```html\n<b>hi</b>\n```\n- one\n- two";
+        let s = spoken_reply(md, false);
+        assert_eq!(s, "Done. I made three posters. See the board or a link The code is on screen. one. two.");
+        assert!(spoken_reply("", false).contains("on screen"));
+        assert!(spoken_reply("Published!", true).ends_with("waiting for your OK in the chat before it runs."));
+        let long = "This is a sentence. ".repeat(100);
+        let cut = spoken_reply(&long, false);
+        assert!(cut.chars().count() < 960 && cut.ends_with("The rest is on screen."), "{cut}");
+    }
+
+    #[test]
+    fn clock_reads_minutes() {
+        assert_eq!(clock(0.4), "0:00");
+        assert_eq!(clock(75.9), "1:15");
     }
 }

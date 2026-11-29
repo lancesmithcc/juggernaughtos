@@ -15,6 +15,23 @@ mod js {
         #[wasm_bindgen(js_name = passkeyHere)]
         pub fn passkey_here() -> bool;
     }
+    #[wasm_bindgen(module = "/js/voice.js")]
+    extern "C" {
+        #[wasm_bindgen(js_name = voiceStart)]
+        pub fn voice_start(on_tick: &js_sys::Function) -> js_sys::Promise;
+        #[wasm_bindgen(js_name = voiceFinish)]
+        pub fn voice_finish() -> js_sys::Promise;
+        #[wasm_bindgen(js_name = voiceCancel)]
+        pub fn voice_cancel();
+        #[wasm_bindgen(js_name = voiceMaxSeconds)]
+        pub fn voice_max_seconds() -> f64;
+        #[wasm_bindgen(js_name = canSpeak)]
+        pub fn can_speak() -> bool;
+        #[wasm_bindgen(js_name = speak)]
+        pub fn speak(text: &str) -> js_sys::Promise;
+        #[wasm_bindgen(js_name = stopSpeaking)]
+        pub fn stop_speaking();
+    }
     #[wasm_bindgen(module = "/js/handoff.js")]
     extern "C" {
         #[wasm_bindgen(js_name = imageFromEvent)]
@@ -192,5 +209,72 @@ pub fn open_stream(turn_id: &str, on_event: impl Fn(StreamEvent) + 'static) {
     #[cfg(not(feature = "hydrate"))]
     {
         let _ = (turn_id, on_event);
+    }
+}
+
+/// Voice input (desktop window only; see js/voice.js and `crate::speech`).
+#[cfg(feature = "hydrate")]
+pub mod voice {
+    use super::js;
+    use wasm_bindgen::prelude::*;
+
+    thread_local! {
+        static TICK: std::cell::RefCell<Option<Closure<dyn FnMut(f64, f64)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn max_seconds() -> f64 {
+        js::voice_max_seconds()
+    }
+
+    /// Open the mic and record. `on_tick(level 0..1, seconds)` runs as audio arrives.
+    /// `Err` is a sentence for the owner.
+    pub async fn start(on_tick: impl FnMut(f64, f64) + 'static) -> Result<(), String> {
+        let cb = Closure::<dyn FnMut(f64, f64)>::new(on_tick);
+        let promise = js::voice_start(cb.as_ref().unchecked_ref());
+        TICK.with(|t| *t.borrow_mut() = Some(cb));
+        match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(match e.as_string().as_deref() {
+                Some("NotAllowedError") | Some("SecurityError") => {
+                    "Microphone access is off. Turn it on for Juggernaught in System Settings › Privacy & Security › Microphone.".into()
+                }
+                Some("NotFoundError") | Some("OverconstrainedError") => "No microphone found. Plug one in and try again.".into(),
+                Some("NotReadableError") | Some("AbortError") => "The microphone is busy or stopped working. Try again.".into(),
+                Some("Unsupported") => "This window can't record audio.".into(),
+                Some("Cancelled") => "Cancelled".into(),
+                _ => "Couldn't open the microphone.".into(),
+            }),
+        }
+    }
+
+    /// Stop recording, close the mic and transcribe on this Mac.
+    pub async fn finish() -> Result<String, String> {
+        TICK.with(|t| t.borrow_mut().take());
+        let raw = wasm_bindgen_futures::JsFuture::from(js::voice_finish()).await.ok().and_then(|v| v.as_string()).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "Couldn't transcribe that recording.".to_string())?;
+        if v["ok"] == true {
+            Ok(v["text"].as_str().unwrap_or_default().trim().to_string())
+        } else {
+            Err(v["error"].as_str().unwrap_or("Couldn't transcribe that recording.").to_string())
+        }
+    }
+
+    /// Throw the recording (or transcription in flight) away and close the mic.
+    pub fn cancel() {
+        js::voice_cancel();
+        TICK.with(|t| t.borrow_mut().take());
+    }
+
+    pub fn can_speak() -> bool {
+        js::can_speak()
+    }
+
+    /// Read `text` aloud with the system's on-device voice; returns when done or stopped.
+    pub async fn speak(text: &str) {
+        let _ = wasm_bindgen_futures::JsFuture::from(js::speak(text)).await;
+    }
+
+    pub fn stop_speaking() {
+        js::stop_speaking();
     }
 }

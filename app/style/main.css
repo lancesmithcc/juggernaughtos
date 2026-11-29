@@ -327,8 +327,18 @@ html.went .plate::after { animation: rule-draw 700ms var(--ease) 80ms both; }
 }
 .message-images { margin-bottom: 8px; }
 .message-images img { width: 112px; height: 112px; }
-.composer-status { font-size: 13px; color: var(--ink-soft); }
+.composer-status { flex: 1; min-width: 0; font-size: 13px; color: var(--ink-soft); }
 .composer-error { margin: 8px 0 0; font-size: 13px; color: var(--err); }
+.composer-note { margin: 8px 0 0; font-size: 13px; color: var(--ink-soft); }
+/* Voice input (desktop app): the ring grows with the speaker's level. */
+.icon-btn.mic.on {
+  color: var(--err); background: color-mix(in srgb, var(--err) 12%, transparent);
+  box-shadow: 0 0 0 calc(2px + var(--lvl, 0) * 7px) color-mix(in srgb, var(--err) 22%, transparent);
+  transition: box-shadow 90ms linear;
+}
+.icon-btn:disabled { opacity: .45; cursor: default; }
+.mic-clock { font-size: 13px; color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .icon-btn.mic.on { transition: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--err) 30%, transparent); } }
 .send {
   display: grid; place-items: center; width: 38px; height: 38px; border: 0; border-radius: var(--r);
   background: var(--ink); color: var(--surface); font-size: 18px; font-weight: 700;

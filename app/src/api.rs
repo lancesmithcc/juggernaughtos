@@ -532,6 +532,26 @@ pub async fn native_host() -> Result<bool, ServerFnError> {
     Ok(crate::native::is_native(&st, &ctx::headers().await))
 }
 
+/// Voice input in the chat: shown only in the desktop window (`native`), and
+/// usable there when a local speech-to-text engine was found (`reason` says why not).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SpeechInput {
+    pub native: bool,
+    pub available: bool,
+    pub reason: String,
+}
+
+#[server]
+pub async fn get_speech_input() -> Result<SpeechInput, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    if !crate::native::is_native(&st, &ctx::headers().await) {
+        return Ok(SpeechInput::default());
+    }
+    let reason = st.speech.unavailable_reason();
+    Ok(SpeechInput { native: true, available: reason.is_none(), reason: reason.unwrap_or_default() })
+}
+
 #[server]
 pub async fn go_live(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
     let st = ctx::state()?;

@@ -19,7 +19,7 @@ somewhere else, such as Cloudflare Pages, a static host or a VPS.
    - Other `http(s)`/`mailto` links open in the default browser; any other scheme is blocked.
    - `target=_blank` never makes an unmanaged popup (it would skip these rules). The app's own pages load in the main window.
 6. **Downloads.** Only from the app's own origin, into `~/Downloads`, never overwriting a file.
-7. **Permissions.** Every camera, microphone or other permission request is refused (`on_permission_request`). WKWebView ignores the server's `Permissions-Policy`, so this handler is the real gate.
+7. **Permissions.** The microphone is allowed only when the window shows one of the app's own admin pages (not `/_preview`, `/_site`, `/files/`, `/pkg/`, `/api/` or `/native/`). Every camera or other permission request is refused (`on_permission_request`). WKWebView ignores the server's `Permissions-Policy`, so this handler is the real gate. `desktop/Info.plist` carries the `NSMicrophoneUsageDescription` macOS asks for.
 8. **Agent bridge.** Agent CLIs call `<exe> mcp-proxy --socket …`, so the desktop binary answers `mcp-proxy` itself. If the data path is too deep for a Unix socket (104 bytes on macOS), the socket moves to the temp dir.
 9. **One server per workspace.** Both `juggernaught serve` and the app lock `<data>/run/serve.lock`. A second one refuses to start rather than race the job queue or replace the agent socket.
 
@@ -37,7 +37,29 @@ What "native" unlocks today:
 - **Sign-in shortcuts.** The desktop runs `Config::desktop()`: development semantics plus restrictions.
   - Tokenless first-run setup and the on-screen sign-in link (with no mail server) work **only in the app's window**. A browser or another local page on the same port gets the normal behaviour: no link shown, and no hint about whether an email has an account.
 - **No passkeys in the window.** The login and setup pages hide passkeys there (`api::native_host()`); WKWebView needs an Apple entitlement for them. Setup defaults to authenticator + email instead.
-- **Microphone policy.** Admin pages send `Permissions-Policy: microphone=(self)`. `/_preview`, `/_site`, `/files/`, `/pkg/`, `/api/` and every browser keep `microphone=()`. The shell's permission handler still refuses the mic until Haru adds a real one.
+- **Microphone policy.** Admin pages send `Permissions-Policy: microphone=(self)`. `/_preview`, `/_site`, `/files/`, `/pkg/`, `/api/` and every browser keep `microphone=()`.
+- **Voice input** (below).
+
+## Voice input (Haru, first slice)
+
+The chat composer in the app window has a mic button. Browsers never show it, and the transcription route refuses them.
+
+1. **First click** opens the mic (macOS asks once). The button turns red with a level ring and a timer; a second button discards the recording.
+2. **Second click** stops recording and closes the mic. The window sends 16 kHz mono WAV (`app/js/voice.js`) to `POST /native/voice/transcribe`. That route needs a session, the native cookie and an `X-Jugg-Voice` header. It checks the WAV (2 minutes at most), runs `whisper-cli` on this Mac (one at a time, 90 s limit) and returns text. Neither audio nor text is stored or logged. See `app/src/speech.rs`.
+3. **The text goes into the chat box**, after any words already typed. Only Send starts a turn. Empty, cancelled and failed recordings start none, and cancel leaves the typed draft alone.
+4. **Readback.** When the draft sent was dictated, the finished reply is read aloud with macOS's on-device voices (`speechSynthesis`). The reading skips code and web addresses, and says when something is waiting for approval. It never runs while the mic is open, and clicking stop ends it. The next recording needs a fresh click.
+
+**Engine.** The app looks for `JUGG_WHISPER_CLI`, then Homebrew's `whisper-cli` (`brew install whisper-cpp`). It looks for a model in `JUGG_WHISPER_MODEL`, then `<data>/models/whisper/`, `~/.cache/whisper` and `~/.cache/hyperframes/whisper/models`, smaller English models first. With no engine, the mic button explains what is missing and typed chat works as before. `ggml-small.en` transcribes a short request in about 0.3 s on an M4 Max.
+
+**Not in this slice:**
+- live partial text while you speak;
+- the Haru-4B duplex voice;
+- reading back job and approval outcomes that finish after the reply.
+
+Tests:
+- `speech::tests` covers the route's gates (no session, native cookie alone, browser session, missing header, bad, short or too big WAV, no engine) with a fake engine, plus the WAV checks. `real_whisper` (ignored) runs the real engine.
+- `pages::chat::tests` covers the spoken-reply text.
+- Checked by hand: `voice.js` driven by a fake 48 kHz mic in Node produced a valid 16 kHz WAV that whisper transcribed correctly, and cancel closed the mic.
 
 Also in desktop mode: requests must name `localhost`, `127.0.0.1` or `*.localhost` at the app's port, otherwise 421. That blocks DNS-rebinding pages.
 
@@ -76,4 +98,5 @@ A signed `.app`/`.dmg` needs `cargo install tauri-cli --version '^2' --locked`, 
 - **Passkeys.** Not offered in the window. A native Touch ID sign-in (LocalAuthentication, then an owner session) would bring them back.
 - **Emailed magic links** open in the default browser, so they sign that browser in, not the app. With no mail server, the link shows in the app and works there.
 - **Preview content shares the admin origin.** `/_preview` has a script-free CSP today. If previews ever run scripts, move them to their own origin, away from the admin and native cookies.
-- **Not done yet:** signing, notarization, auto-update and a microphone usage string (`NSMicrophoneUsageDescription`, needed before Haru).
+- **Not done yet:** signing, notarization and auto-update.
+- **Mic permission comes from the main frame's URL.** wry passes the handler only the window, not the requesting frame. Previews are same-origin iframes with a script-free CSP, so they can't call `getUserMedia` today. If previews ever run scripts, the move to their own origin (above) covers this too.
