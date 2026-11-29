@@ -904,6 +904,7 @@ fn Manual(b: crate::api::BrandView, reload: Callback<()>) -> impl IntoView {
             <section class="m-sec" aria-labelledby="m-voice">
                 <h2 class="section-h" id="m-voice">"Voice and tone"</h2>
                 <VoiceEditor voice=b.voice.clone() draft=b.voice_draft.clone() reload=reload/>
+                <WritingSamples reload=reload/>
                 <p class="traits">{m.voice_traits.iter().map(|t| view! { <span class="trait">{t.clone()}</span> }).collect_view()}</p>
                 {(!m.voice_sample.is_empty()).then(|| view! { <blockquote class="voice-sample bf-b">{format!("“{}”", m.voice_sample)}</blockquote> })}
                 <dl class="kv spec">
@@ -1138,5 +1139,137 @@ fn VoiceEditor(voice: crate::api::VoiceView, draft: Option<crate::api::VoiceDraf
             }.into_any(),
         }}
         {move || msg.get().map(|m| view! { <p class="error" role="alert">{m}</p> })}
+    }
+}
+
+/// The owner's own writing: private evidence for the voice. Sealed on the
+/// server and never sent to an AI; picked sentences become a voice proposal.
+#[component]
+fn WritingSamples(reload: Callback<()>) -> impl IntoView {
+    let data = Resource::new(|| (), |_| crate::api::writing_samples());
+    let label = RwSignal::new(String::new());
+    let body = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let msg = RwSignal::new(None::<String>);
+    // The sample being picked from: (id, sentences), and the picks (index → channel).
+    let open = RwSignal::new(None::<(String, Vec<String>)>);
+    let picks = RwSignal::new(std::collections::BTreeMap::<usize, String>::new());
+    let err = |e: ServerFnError| e.to_string().replace("error running server function: ", "");
+    let add = move |_| {
+        busy.set(true);
+        msg.set(None);
+        let (l, b) = (label.get_untracked(), body.get_untracked());
+        leptos::task::spawn_local(async move {
+            match crate::api::add_writing_sample(l, b).await {
+                Ok(_) => {
+                    label.set(String::new());
+                    body.set(String::new());
+                    data.refetch();
+                }
+                Err(e) => msg.set(Some(err(e))),
+            }
+            busy.set(false);
+        });
+    };
+    let pick_from = move |id: String| {
+        msg.set(None);
+        picks.set(Default::default());
+        leptos::task::spawn_local(async move {
+            match crate::api::writing_sample_sentences(id.clone()).await {
+                Ok(s) => open.set(Some((id, s))),
+                Err(e) => msg.set(Some(err(e))),
+            }
+        });
+    };
+    let remove = move |id: String| {
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            match crate::api::remove_writing_sample(id).await {
+                Ok(_) => {
+                    open.set(None);
+                    data.refetch();
+                }
+                Err(e) => msg.set(Some(err(e))),
+            }
+            busy.set(false);
+        });
+    };
+    let send = move |reading_level: Option<String>| {
+        busy.set(true);
+        msg.set(None);
+        let sample = open.get_untracked().map(|o| o.0).unwrap_or_default();
+        let chosen: Vec<crate::api::ExcerptPick> = if reading_level.is_some() { vec![] } else { picks.get_untracked().into_iter().map(|(index, channel)| crate::api::ExcerptPick { sample: sample.clone(), index, channel }).collect() };
+        leptos::task::spawn_local(async move {
+            match crate::api::propose_from_writing(chosen, reading_level).await {
+                Ok(_) => {
+                    open.set(None);
+                    reload.run(());
+                }
+                Err(e) => msg.set(Some(err(e))),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <details class="writing">
+            <summary>"Your own writing (private)"</summary>
+            <p class="hint">"Paste emails, posts or pages you wrote. They're encrypted here, only you can see them, and they're never sent to an AI. Pick sentences that sound most like you to use as voice examples."</p>
+            <Suspense fallback=|| ()>
+                {move || Suspend::new(async move {
+                    data.await.ok().map(|w| view! {
+                        {w.grade.map(|g| {
+                            let level = format!("about grade {}", g.round() as i64);
+                            let l2 = level.clone();
+                            view! {
+                                <p class="writing-grade">{format!("Your writing reads at {level}. ")}
+                                    <button type="button" class="linkish" disabled=move || busy.get() on:click=move |_| send(Some(l2.clone()))>"Use this as the reading level"</button></p>
+                            }
+                        })}
+                        <ul class="writing-list">{w.samples.into_iter().map(|(id, l, words, grade, _)| {
+                            let (a, b) = (id.clone(), id.clone());
+                            view! {
+                                <li>
+                                    <span class="writing-label">{l}</span>
+                                    <span class="hint">{format!(" · {words} words{}", grade.map(|g| format!(" · grade {g:.0}")).unwrap_or_default())}</span>
+                                    <div class="row-actions">
+                                        <button type="button" class="btn ghost small" on:click=move |_| pick_from(a.clone())>"Pick sentences"</button>
+                                        <button type="button" class="btn ghost small" disabled=move || busy.get() on:click=move |_| remove(b.clone())>"Remove"</button>
+                                    </div>
+                                </li>
+                            }
+                        }).collect_view()}</ul>
+                    })
+                })}
+            </Suspense>
+            {move || open.get().map(|(_, sentences)| view! {
+                <div class="writing-pick">
+                    <p class="hint">"Choose where each sentence shows how you sound. They're added to your voice as examples once you approve the change."</p>
+                    <ul>{sentences.into_iter().enumerate().map(|(i, text)| view! {
+                        <li>
+                            <select aria-label="Use as" on:change=move |ev| {
+                                let v = event_target_value(&ev);
+                                picks.update(|p| { if v.is_empty() { p.remove(&i); } else { p.insert(i, v); } });
+                            }>
+                                <option value="">"—"</option>
+                                <option value="website">"Website"</option>
+                                <option value="social">"Social"</option>
+                                <option value="email">"Email"</option>
+                            </select>
+                            <span class="bf-b">{text}</span>
+                        </li>
+                    }).collect_view()}</ul>
+                    <div class="row-actions">
+                        <button type="button" class="btn primary small" disabled=move || busy.get() || picks.with(|p| p.is_empty()) on:click=move |_| send(None)>"Review as voice examples"</button>
+                        <button type="button" class="btn ghost small" on:click=move |_| open.set(None)>"Cancel"</button>
+                    </div>
+                </div>
+            })}
+            <div class="fields writing-form">
+                <label>"What is it?"<input placeholder="Spring newsletter" prop:value=move || label.get() on:input=move |ev| label.set(event_target_value(&ev))/></label>
+                <label>"Your writing"<textarea rows="5" placeholder="Paste a few paragraphs you wrote" prop:value=move || body.get() on:input=move |ev| body.set(event_target_value(&ev))></textarea></label>
+                <div class="row-actions"><button type="button" class="btn ghost small" disabled=move || busy.get() on:click=add>"Keep it privately"</button></div>
+            </div>
+            {move || msg.get().map(|m| view! { <p class="error" role="alert">{m}</p> })}
+        </details>
     }
 }

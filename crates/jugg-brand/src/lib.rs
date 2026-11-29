@@ -12,6 +12,7 @@ pub mod dark;
 pub mod discovery;
 pub mod edit;
 pub mod gate;
+pub mod readability;
 mod lint;
 mod prompt;
 

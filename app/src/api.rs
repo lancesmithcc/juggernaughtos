@@ -855,6 +855,65 @@ pub async fn propose_voice(voice: VoiceView) -> Result<BrandView, ServerFnError>
     get_brand().await
 }
 
+/// The owner's own writing (private, sealed): what the samples list shows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WritingView {
+    /// (id, label, words, reading grade, added at)
+    pub samples: Vec<(String, String, i64, Option<f64>, i64)>,
+    /// Reading level across everything, weighted by length.
+    pub grade: Option<f64>,
+}
+
+/// One picked sentence: which sample, which sentence, which channel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ExcerptPick {
+    pub sample: String,
+    pub index: usize,
+    pub channel: String,
+}
+
+#[server]
+pub async fn writing_samples() -> Result<WritingView, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    Ok(WritingView { samples: crate::writing_samples::list(&st).await.map_err(ServerFnError::new)?, grade: crate::writing_samples::overall_grade(&st).await })
+}
+
+#[server]
+pub async fn add_writing_sample(label: String, body: String) -> Result<WritingView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::writing_samples::add(&st, &user, &label, &body).await.map_err(ServerFnError::new)?;
+    writing_samples().await
+}
+
+#[server]
+pub async fn writing_sample_sentences(id: String) -> Result<Vec<String>, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    crate::writing_samples::sentences(&st, &id).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn remove_writing_sample(id: String) -> Result<WritingView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::writing_samples::remove(&st, &user, &id).await.map_err(ServerFnError::new)?;
+    writing_samples().await
+}
+
+/// Picked sentences (and/or a reading level) become a voice proposal to approve.
+#[server]
+pub async fn propose_from_writing(picks: Vec<ExcerptPick>, reading_level: Option<String>) -> Result<BrandView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    let picks: Vec<(String, usize, String)> = picks.into_iter().map(|p| (p.sample, p.index, p.channel)).collect();
+    crate::writing_samples::propose(&st, &user, &picks, reading_level).await.map_err(ServerFnError::new)?;
+    get_brand().await
+}
+
 #[server]
 pub async fn approve_voice(id: String) -> Result<BrandView, ServerFnError> {
     let st = ctx::state()?;
@@ -1041,6 +1100,14 @@ pub async fn decide_copy(review: String, item: String, accept: bool) -> Result<V
             Err(ServerFnError::new(failed.err().unwrap_or_else(|| "The post couldn't be remade.".into())))
         }
     }
+}
+
+/// Ask the connected AI for a rewrite of one field (becomes another suggestion).
+#[server]
+pub async fn ai_rewrite_copy(review: String, item: String) -> Result<(), ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::copy_review::ai_rewrite(&st, &review, &item, &user).await.map_err(ServerFnError::new)
 }
 
 /// The owner pressing Publish in the Website panel is the approval.

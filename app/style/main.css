@@ -1490,3 +1490,15 @@ html.hydrated #boot { opacity: 0; visibility: hidden; transition-delay: 900ms; p
 .copy-why, .copy-flags { margin: 0; padding-left: 18px; font-size: 13px; display: grid; gap: 2px; }
 .copy-why { color: var(--ink-soft); }
 .copy-flags { color: var(--ink); }
+
+/* Owner's private writing samples */
+.writing { display: grid; gap: 10px; max-width: 760px; }
+.writing summary { cursor: pointer; font-weight: 650; font-size: 14px; }
+.writing[open] { padding: 12px 14px; border: 1.5px dashed var(--line-strong); border-radius: var(--r); }
+.writing-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.writing-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.writing-label { font-weight: 650; }
+.writing-grade { margin: 0; font-size: 14px; }
+.writing-pick ul { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; max-height: 360px; overflow: auto; }
+.writing-pick li { display: grid; grid-template-columns: 110px 1fr; gap: 10px; align-items: start; font-size: 14px; }
+.writing-pick select { font-size: 13px; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--surface); }

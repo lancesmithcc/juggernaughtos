@@ -280,16 +280,39 @@ From `docs/FINAL-PASS-HANDOFF.md`; migrations 0017–0020.
   - **Publishing:** it marks as published only the drafts that went into the release.
   - **Provenance:** deduplicated images keep their first provenance record. `inspect` runs only
     after the 25 MB size cap.
-  - **Known gap:** an agent page save made between a copy accept's hash check and its page write
-    can still be overwritten. The window is narrow, and closing it needs page saves to become
-    compare-and-set.
+  - **Accepting a copy suggestion:** the page is written compare-and-set against the exact stored
+    draft. A page save from chat that lands meanwhile becomes a conflict instead of being
+    overwritten.
+
+- **Owner's own writing (`writing_samples.rs`, migration 0021).** The label and text are sealed
+  with `st.ring` (AAD `writing_samples:{label|body}:{id}`) and are owner-only. They're never sent
+  to a model and never written to audit events (only the id and word count). The reading grade is
+  computed locally (`jugg_brand::readability`). Picked sentences become a voice proposal and enter
+  prompts only after the owner approves it.
+- **AI rewrite arm (`copy_review::ai_rewrite`).** On the owner's request, the connected model
+  rewrites one field in the approved voice. It receives only that customer-facing text, the
+  approved voice section, and the list of locked facts it must keep. The text is framed as data,
+  not instructions.
+  - The output is accepted only if no locked fact is lost and it is at most about twice the
+    length.
+  - It becomes one more suggestion to accept or decline. Audit events carry the field name only.
+- **Comparison harness (`crates/jugg-brand/examples/copy_eval.rs`).** It runs the arms on 24
+  synthetic fixtures (`copy_eval_fixtures.json`, fictional brands): 6 each of page, social, email
+  and plain-control copy, 3 of them with injected instructions.
+  - Built-in arms: unchanged and Final Pass. External arms (a fixed Humanize version, the AI arm)
+    come from `--arm NAME=outputs.json`.
+  - Facts are checked automatically first. Raters get a blinded sheet in seeded random order; the
+    key stays separate. `score` merges rater sheets and lists disagreements.
+  - First run: the deterministic pass loses no facts and leaves all 6 controls unchanged, but it
+    only flags banned words. 18 of 24 outputs still contain one, which is the AI arm's job.
 
 Not built yet:
 
-- C2PA signature validation, and re-signing derivatives with an ingredient link.
-- A private store for raw writing samples.
-- The blind comparison against Humanize.
-- An AI rewrite arm for copy; today the pass is deterministic.
+- C2PA signature validation, and re-signing derivatives with an ingredient link. This is feasible
+  with the `c2pa` crate (0.85.x, `rust_native_crypto` backend), but needs a trust-anchor list
+  before "validated" can mean anything.
+- Running the Humanize and AI arms through the harness and rating them; that needs their outputs
+  and human raters.
 
 What sealing does not protect: a root attacker on the running box can read the decrypted credentials
 from the service's ramfs or its memory. Sealing defends the disk, backups of the disk and offline

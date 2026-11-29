@@ -65,6 +65,20 @@ pub fn CopySuggestions(review: CopyReviewView, done: Callback<Vec<AssetCard>>) -
         });
     };
     let decide = StoredValue::new(decide);
+    let rid2 = review.id.clone();
+    let rewrite = move |item: String| {
+        busy.set(true);
+        msg.set(None);
+        let rid = rid2.clone();
+        leptos::task::spawn_local(async move {
+            match crate::api::ai_rewrite_copy(rid, item).await {
+                Ok(()) => done.run(vec![]),
+                Err(e) => msg.set(Some(e.to_string().replace("error running server function: ", ""))),
+            }
+            busy.set(false);
+        });
+    };
+    let rewrite = StoredValue::new(rewrite);
     view! {
         <div class="copy-pass">
             <p class="copy-pass-h"><strong>"Copy suggestions"</strong>
@@ -72,7 +86,8 @@ pub fn CopySuggestions(review: CopyReviewView, done: Callback<Vec<AssetCard>>) -
             <ul class="copy-items">
                 {review.items.into_iter().map(|i| {
                     let edits = i.before != i.after;
-                    let (a, d) = (i.id.clone(), i.id.clone());
+                    let (a, d, w) = (i.id.clone(), i.id.clone(), i.id.clone());
+                    let can_rewrite = (i.decision == "open" || i.decision == "note") && !i.id.starts_with('a');
                     let diff = word_diff(&i.before, &i.after);
                     view! {
                         <li class="copy-item" data-decision=i.decision.clone()>
@@ -95,11 +110,18 @@ pub fn CopySuggestions(review: CopyReviewView, done: Callback<Vec<AssetCard>>) -
                                     <div class="row-actions">
                                         <button type="button" class="btn primary small" disabled=move || busy.get() on:click=move |_| decide.with_value(|f| f(a.clone(), true))>"Accept"</button>
                                         <button type="button" class="btn ghost small" disabled=move || busy.get() on:click=move |_| decide.with_value(|f| f(d.clone(), false))>"Keep mine"</button>
+                                        {can_rewrite.then(|| view! { <button type="button" class="btn ghost small" title="The connected AI rewrites it in your voice; names, prices, dates and links are checked and kept" disabled=move || busy.get() on:click=move |_| rewrite.with_value(|f| f(w.clone()))>"Rewrite with AI"</button> })}
+                                    </div>
+                                }.into_any(),
+                                "note" => view! {
+                                    <div class="row-actions">
+                                        <p class="hint">"A note: change it in chat, or"</p>
+                                        <button type="button" class="btn ghost small" disabled=move || busy.get() on:click=move |_| rewrite.with_value(|f| f(w.clone()))>"Rewrite with AI"</button>
                                     </div>
                                 }.into_any(),
                                 "accepted" => view! { <p class="hint">"Accepted"</p> }.into_any(),
                                 "declined" => view! { <p class="hint">"Kept as written"</p> }.into_any(),
-                                _ => view! { <p class="hint">"A note: change it in chat if you agree"</p> }.into_any(),
+                                _ => view! { <p class="hint">"Already decided"</p> }.into_any(),
                             }}
                         </li>
                     }

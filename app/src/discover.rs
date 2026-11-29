@@ -26,7 +26,7 @@ async fn mark_mode(st: &AppState, id: &str) -> String {
 
 /// One tool-free question to the connected AI. `None` when there's no AI, it
 /// fails, or it's too slow: discovery always has a way forward without it.
-async fn ask_ai(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64) -> Option<String> {
+pub(crate) async fn ask_ai(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64) -> Option<String> {
     let provider = st.provider().await;
     if provider.kind() == jugg_ai::ProviderKind::Offline {
         return None;
