@@ -128,8 +128,10 @@ impl AppState {
         registry.register(crate::site::SiteOverride(site.clone()));
         registry.register(crate::site::SitePublish(site.clone()));
         registry.register(crate::site::SiteRollback(site.clone()));
-        registry.register(crate::studio::LogoConcepts(site.clone()));
-        registry.register(crate::studio::AdoptLogo(site.clone()));
+        // Logo work goes through GPT Image and the swipe deck (tweak_logo), not
+        // hand-built vector concepts.
+        registry.register(crate::studio::PrintDocument(site.clone()));
+        registry.register(crate::studio::SavePerson(site.clone()));
         registry.register(crate::studio::LogoFiles(site.clone()));
         registry.register(crate::golive::GoLiveStatus(site.clone()));
         registry.register(crate::golive::GoLiveDomain(site.clone()));
@@ -140,6 +142,7 @@ impl AppState {
         registry.register(crate::studio::EmailSignatureTool(site.clone()));
         registry.register(crate::studio::GenerateImage(site.clone()));
         registry.register(crate::studio::MakeIconSet(site.clone()));
+        registry.register(crate::studio::TweakLogo(site.clone()));
         registry.register(crate::studio::UpdateBrand(site.clone()));
         registry.register(crate::studio::UndoBrandChange(site.clone()));
         registry.register(crate::studio::GenerateVideo(site.clone()));
@@ -542,12 +545,43 @@ fn device_label(ua: &str) -> String {
 }
 
 /// `/brand-mark.svg`: the adopted logo icon (sidebar, sign-in screens).
+/// The sidebar is always a deep shade of the brand colour, so the mark must read on
+/// it: the icon when its colours stand out from that ground, otherwise the reversed
+/// logo made for dark grounds.
 pub async fn brand_mark(State(st): State<AppState>) -> Response {
-    let mark = st.brand.read().await.logo.mark_asset.clone();
-    match crate::studio::logo_file(&st.site, &mark).await {
+    let b = st.brand.read().await.clone();
+    let icon = crate::studio::logo_file(&st.site, &b.logo.mark_asset).await;
+    let rail = b.color("primary").and_then(parse_hex).map(|p| mix(p, [0, 0, 0], 0.74));
+    let svg = match (icon, rail) {
+        (Some(svg), Some(rail)) if !reads_on(&svg, rail) => match crate::studio::logo_file(&st.site, &b.logo.reversed_asset).await.filter(|r| reads_on(r, rail)) {
+            Some(reversed) => Some(reversed),
+            // Last resort: the icon itself, with every part under 3:1 recoloured for this ground.
+            None => Some(jugg_print::LogoKit { icon: svg, ..Default::default() }.icon_on(&b, &to_hex(rail))),
+        },
+        (icon, _) => icon,
+    };
+    match svg {
         Some(svg) => ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-cache")], svg).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// Every colour the artwork paints with holds 2:1 against the ground (so no part of
+/// it disappears). Artwork without explicit colours is drawn black: not readable on a dark ground.
+fn reads_on(svg: &str, ground: [u8; 3]) -> bool {
+    let mut seen = 0;
+    for key in ["fill=\"", "stroke=\"", "fill:", "stroke:"] {
+        for part in svg.split(key).skip(1) {
+            let v: String = part.trim_start().chars().take_while(|c| *c == '#' || c.is_ascii_hexdigit()).collect();
+            if let Some(c) = parse_hex(&v) {
+                seen += 1;
+                if contrast(c, ground) < 2.0 {
+                    return false;
+                }
+            }
+        }
+    }
+    seen > 0
 }
 
 /// `/brand.css`: the business's brand worn by the workspace. Scoped to `.workspace`,

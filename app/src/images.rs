@@ -715,14 +715,34 @@ async fn file_icon_set(st: &AppState, id: &str, conversation: &str, job: &std::p
     let plan: Option<String> = sqlx::query_scalar("SELECT plan_json FROM image_handoffs WHERE id = ?").bind(id).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.flatten();
     let plan: crate::icon_sets::SheetPlan = plan.and_then(|p| serde_json::from_str(&p).ok()).ok_or("This icon set request has no plan; ask for it again.")?;
     let brand = st.brand.read().await.clone();
+    // Icons added to an existing set: read that set's sprite to merge into.
+    let base_id = plan.extends.clone();
+    let mut title = title.to_string();
+    let base: Option<String> = match &base_id {
+        Some(bid) => {
+            let row: Option<(String, String)> = sqlx::query_as("SELECT storage_path, title FROM assets WHERE id = ? AND kind = 'icon_set' AND discarded_at IS NULL").bind(bid).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?;
+            let (stored, t) = row.ok_or("The icon set these were for is no longer in Assets.")?;
+            if stored.contains('/') || stored.contains("..") {
+                return Err("That icon set can't be read.".into());
+            }
+            title = t;
+            Some(std::fs::read_to_string(st.cfg.assets_dir().join(&stored)).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
+    let title = title.as_str();
     let (sprite, preview, problems) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>, Vec<String>), String> {
         use crate::icon_sets as ic;
         let (icons, problems) = ic::cut(&png, &plan)?;
-        if icons.len() < 2 {
+        if icons.len() < if base.is_some() { 1 } else { 2 } {
             return Err("Couldn't find the icons in that image. Make sure it's the sprite sheet with every icon on a plain background.".into());
         }
         let traced = icons.iter().map(|i| Ok((i.name.clone(), i.depicts.clone(), ic::trace(i, &plan)?))).collect::<Result<Vec<_>, String>>()?;
-        let sprite = ic::sprite(&traced, &plan);
+        // Adding to a set: its icons first, then the new ones, in its own style.
+        let sprite = match &base {
+            Some(b) => ic::merged(b, &traced, &plan),
+            None => ic::sprite(&traced, &plan),
+        };
         let surface = brand.color("surface").unwrap_or("#faf8f4");
         let preview = ic::contact_sheet(&sprite, surface, brand.color("ink").unwrap_or("#1b1a17"), surface)?;
         Ok((sprite, preview, problems))
@@ -737,6 +757,10 @@ async fn file_icon_set(st: &AppState, id: &str, conversation: &str, job: &std::p
     jugg_tools::write_meta(&job.join(&svg_name), jugg_core::AssetKind::IconSet, title, Some(&preview_name)).map_err(|e| e.to_string())?;
     crate::assets::sweep(st, conversation, job).await;
     let asset: String = sqlx::query_scalar("SELECT id FROM assets WHERE sha256 = ?").bind(&sha).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.ok_or("That exact icon set is already in Assets.")?;
+    // The grown set replaces the old one (which can be brought back from Assets).
+    if let Some(bid) = &base_id {
+        let _ = sqlx::query("UPDATE assets SET discarded_at = ? WHERE id = ? AND id != ?").bind(jugg_core::now_unix()).bind(bid).bind(&asset).execute(&st.pool).await;
+    }
     if !problems.is_empty() {
         let report: Option<String> = sqlx::query_scalar("SELECT gate_report_json FROM assets WHERE id = ?").bind(&asset).fetch_optional(&st.pool).await.ok().flatten().flatten();
         let mut report: Value = report.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_else(|| json!({}));

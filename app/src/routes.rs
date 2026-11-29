@@ -73,6 +73,9 @@ pub fn router(state: AppState) -> Router {
             "/files/discovery-ref/{id}",
             get(crate::discover::serve_ref).post(crate::discover::upload_ref).layer(axum::extract::DefaultBodyLimit::max(crate::images::MAX_UPLOAD_BYTES + 1024)),
         )
+        .route("/files/brand.json", get(crate::portable::brand_json))
+        .route("/files/brand-import", post(crate::portable::brand_import))
+        .route("/files/assets.zip", get(crate::portable::assets_zip))
         .route("/_preview", get(|st: axum::extract::State<AppState>, req: axum::extract::Request| async move { crate::site::preview(st, axum::extract::Path(String::new()), req).await }))
         .route("/_preview/", get(|st: axum::extract::State<AppState>, req: axum::extract::Request| async move { crate::site::preview(st, axum::extract::Path(String::new()), req).await }))
         .route("/_preview/{*rest}", get(crate::site::preview))

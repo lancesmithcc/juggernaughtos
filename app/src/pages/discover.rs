@@ -46,7 +46,18 @@ enum Phase {
 #[component]
 pub fn DiscoverPage() -> impl IntoView {
     let info = Resource::new(|| (), |_| discovery_start_info());
-    let rebrand = use_query_map().with_untracked(|q| q.get("new").is_some());
+    let query = use_query_map();
+    let rebrand = query.with_untracked(|q| q.get("new").is_some());
+    // A logo tweak (from chat or the Brand page): five new takes on the current logo.
+    if let Some(ask) = query.with_untracked(|q| q.get("tweak")) {
+        return view! {
+            <div class="discover">
+                <crate::app::ThemeSwitch allowed=true/>
+                <TweakRound request=ask/>
+            </div>
+        }
+        .into_any();
+    }
     view! {
         <div class="discover">
             // Before a brand exists, light or dark is the owner's choice.
@@ -76,6 +87,78 @@ pub fn DiscoverPage() -> impl IntoView {
                     }
                 })}
             </Suspense>
+        </div>
+    }
+    .into_any()
+}
+
+/// Five new takes on the current logo, in the same deck as discovery.
+#[component]
+fn TweakRound(request: String) -> impl IntoView {
+    let ask = RwSignal::new(request.clone());
+    let disc = RwSignal::new(None::<DiscoveryView>);
+    let phase = RwSignal::new(if request.trim().is_empty() { Phase::Intro } else { Phase::Making });
+    let error = RwSignal::new(None::<String>);
+    let start = move || {
+        error.set(None);
+        phase.set(Phase::Making);
+        sfx::play(Sfx::Next);
+        let r = ask.get_untracked();
+        leptos::task::spawn_local(async move {
+            match crate::api::start_logo_tweak(r).await {
+                Ok(d) => {
+                    disc.set(Some(d));
+                    sfx::play(Sfx::Reveal);
+                    phase.set(Phase::Reveal);
+                }
+                Err(e) => {
+                    error.set(Some(clean(e)));
+                    phase.set(Phase::Intro);
+                }
+            }
+        });
+    };
+    if !request.trim().is_empty() {
+        Effect::new(move |prev: Option<()>| {
+            if prev.is_none() {
+                start();
+            }
+        });
+    }
+    view! {
+        <div class="disc-shell" class:revealed=move || matches!(phase.get(), Phase::Reveal | Phase::Done)>
+            <header class="disc-top">
+                <a class="disc-back" href="/brand"><Icon name="back" size=16/>"Back to my brand"</a>
+            </header>
+            {move || match phase.get() {
+                Phase::Making => view! {
+                    <section class="disc-card disc-making" role="status" aria-live="polite">
+                        <div class="press" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+                        <h1 class="disc-title">"Sketching five new takes…"</h1>
+                        <p class="disc-lede">"GPT Image draws each one from your current logo and your note. They land in the deck as they finish."</p>
+                    </section>
+                }.into_any(),
+                Phase::Reveal => view! { <Reveal disc=disc phase=phase/> }.into_any(),
+                Phase::Done => view! { <Done disc=disc/> }.into_any(),
+                _ => view! {
+                    <section class="disc-card disc-intro" aria-labelledby="tw-h">
+                        <p class="disc-eyebrow">"Tweak the logo"</p>
+                        <h1 id="tw-h" class="disc-title">"What should change?"</h1>
+                        <p class="disc-lede">"Five new takes on your current logo, drawn by GPT Image. Swipe through them and keep the one you like, or keep what you have."</p>
+                        <div class="fields">
+                            <label>"Your note"
+                                <textarea rows="2" maxlength="300" placeholder="Bolder letters, less detail in the crock, more green"
+                                    prop:value=move || ask.get() on:input=move |ev| ask.set(event_target_value(&ev))></textarea>
+                            </label>
+                        </div>
+                        {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
+                        <div class="disc-actions">
+                            <a class="btn ghost" href="/brand">"Keep my logo"</a>
+                            <button type="button" class="btn primary" on:click=move |_| start()>"Show me five"<Icon name="sparkle" size=16/></button>
+                        </div>
+                    </section>
+                }.into_any(),
+            }}
         </div>
     }
 }
@@ -111,6 +194,7 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
     let name = RwSignal::new(name);
     let what = RwSignal::new(what);
     let location = RwSignal::new(String::new());
+    let folder = RwSignal::new(String::new());
     let avoid = RwSignal::new(String::new());
     let refs = RwSignal::new(Vec::<RefView>::new());
     let refs_note = RwSignal::new(String::new());
@@ -294,6 +378,7 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
                                     prop:value=move || location.get() on:input=move |ev| location.set(event_target_value(&ev))/>
                                 <span class="hint">"We look up your competitors there, so your brand stands apart from them."</span>
                             </label>
+                            <WorkingFolder business=Signal::derive(move || name.get()) path=folder autosave=true/>
                         </div>
                         {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
                         <div class="disc-actions">
@@ -301,7 +386,14 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
                                 <button type="button" class="btn ghost" on:click=move |_| open_latest()>"Back to my last directions"</button>
                             })}
                             <button type="button" class="btn primary disc-go" disabled=move || name.with(|n| n.trim().is_empty())
-                                on:click=move |_| go(Phase::Step(0), Sfx::Next)>"Start"<Icon name="next" size=16/></button>
+                                on:click=move |_| {
+                                    // The folder shown is the one used (saved even if never edited).
+                                    let f = folder.get_untracked();
+                                    if !f.trim().is_empty() {
+                                        leptos::task::spawn_local(async move { let _ = crate::api::set_working_folder(f).await; });
+                                    }
+                                    go(Phase::Step(0), Sfx::Next)
+                                }>"Start"<Icon name="next" size=16/></button>
                         </div>
                     </section>
                 }.into_any(),
@@ -1292,5 +1384,82 @@ fn Done(disc: RwSignal<Option<DiscoveryView>>) -> impl IntoView {
                 <a class="btn primary" href="/" rel="external">"Open my workspace"<Icon name="next" size=16/></a>
             </div>
         </section>
+    }
+}
+
+/// Where the brand's files live on this Mac: chosen when the brand starts, changeable
+/// in Settings. Approved files and brand.json are copied there as they're made.
+#[component]
+pub fn WorkingFolder(#[prop(into)] business: Signal<String>, #[prop(optional)] path: Option<RwSignal<String>>, #[prop(optional)] autosave: bool) -> impl IntoView {
+    let path = path.unwrap_or_else(|| RwSignal::new(String::new()));
+    let saved = RwSignal::new(None::<String>);
+    let native = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    Effect::new(move |_| {
+        let b = business.get();
+        leptos::task::spawn_local(async move {
+            if let Ok((now, suggested, n)) = crate::api::get_working_folder(b).await {
+                native.set(n);
+                if let Some(now) = now.clone() {
+                    saved.set(Some(now.clone()));
+                    path.set(now);
+                } else if saved.get_untracked().is_none() {
+                    path.set(suggested);
+                }
+            }
+        });
+    });
+    let save = move |p: String| {
+        busy.set(true);
+        error.set(None);
+        leptos::task::spawn_local(async move {
+            match crate::api::set_working_folder(p).await {
+                Ok(p) => {
+                    path.set(p.clone());
+                    saved.set(Some(p));
+                }
+                Err(e) => error.set(Some(clean(e))),
+            }
+            busy.set(false);
+        });
+    };
+    let choose = move |_| {
+        error.set(None);
+        let start = path.get_untracked();
+        leptos::task::spawn_local(async move {
+            match crate::api::pick_working_folder(start).await {
+                Ok(Some(p)) => save(p),
+                Ok(None) => {}
+                Err(e) => error.set(Some(clean(e))),
+            }
+        });
+    };
+    let reveal = move |_| {
+        leptos::task::spawn_local(async move {
+            if let Err(e) = crate::api::reveal_working_folder().await {
+                error.set(Some(clean(e)));
+            }
+        });
+    };
+    let _ = autosave;
+    view! {
+        <div class="working-folder">
+            <label for="wf-path">"Where should we keep your brand's files?"</label>
+            <div class="wf-row">
+                <input id="wf-path" prop:value=move || path.get() on:input=move |ev| path.set(event_target_value(&ev))
+                    on:change=move |_| if autosave { save(path.get_untracked()) } spellcheck="false" autocomplete="off"/>
+                {move || native.get().then(|| view! { <button type="button" class="btn ghost small" on:click=choose><Icon name="iconset" size=14/>"Choose…"</button> })}
+                {move || (!autosave && saved.get().as_deref() != Some(path.get().as_str())).then(|| view! {
+                    <button type="button" class="btn primary small" disabled=move || busy.get() on:click=move |_| save(path.get_untracked())>"Use this folder"</button>
+                })}
+                {move || (native.get() && saved.get().is_some()).then(|| view! { <button type="button" class="btn ghost small" on:click=reveal>"Show in Finder"</button> })}
+            </div>
+            <span class="hint">{move || match saved.get() {
+                Some(_) => "Every approved file and your brand standards (brand.json) are copied here, a folder per kind.".to_string(),
+                None => "A folder on this Mac. Every approved file and your brand standards are copied there as they're made.".to_string(),
+            }}</span>
+            {move || error.get().map(|e| view! { <p class="hint err" role="alert">{e}</p> })}
+        </div>
     }
 }

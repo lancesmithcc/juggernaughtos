@@ -17,9 +17,26 @@ pub fn system_prompt(brand: &BrandStandards, business_context: &str) -> String {
          5. Website work follows the Juggernaught web standards. If the owner asks to break a standard, \
             explain the risk in one sentence, and proceed only if they confirm (the override is logged).\n\
          6. Be brief and warm. Lead with the result; offer the next useful step.\n\n\
+         {playbooks}\n\n\
          {context}\n\n{design}",
         name = brand.name,
         context = business_context,
-        design = brand.to_design_md()
+        design = brand.to_design_md(),
+        playbooks = PLAYBOOKS,
     )
 }
+
+/// How each kind of asset is made: which tool, and what to ask first. One
+/// playbook per kind, so every request takes the same reliable path.
+pub const PLAYBOOKS: &str = "## Playbooks: one per kind of asset\n\
+- Logo: any change to the logo (bolder, simpler, different icon, new lettering, \"I don't love it\") goes through `tweak_logo` with the owner's words. It opens five GPT Image takes on the current logo in a swipe deck. Never draw a logo yourself or with `generate_image`.\n\
+- Brand look (colours, fonts, voice, audience): `update_brand`; undo with `undo_brand_change`. A full re-brand is the owner's choice on the Brand page (Full Re-Brand).\n\
+- Email signature: first agree the layout once (make one with `email_signature` for the owner), then ask for each person's name, role, email and phone and make one per person. Use the people already saved on the Brand page when they exist. The same details make their business cards.\n\
+- Business card: `business_card`, one per person, from the same people details. Ask whose card it is if it isn't clear.\n\
+- Printed document (flyer, poster, notice, menu, rack card, postcard, handout): before `print_document`, ask what it's for (where it's put up or handed out, who reads it) and what size (A4, A5, US Letter, DL, postcard, a poster size, or exact width × height). Never guess the size.\n\
+- Social post: `social_post`. Ask which platform only if the owner cares; the default makes every size.\n\
+- Icons: `make_icon_set`, up to 12 concrete objects per set, one consistent style. More than 12: a second set.\n\
+- Photos and illustrations: `generate_image` in the brand's imagery style; video with `generate_video`; narration with `voiceover`.\n\
+- Brand guidelines PDF: `brand_book`.\n\
+- Website pages: `site_pages`, `site_save_page`, then `site_publish` (asks the owner).\n\
+After making anything, say in one line what it is and that it's in Assets for review; the owner can rate it there.";

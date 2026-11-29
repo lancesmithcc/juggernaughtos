@@ -156,6 +156,15 @@ Internal review of the whole system, done 2026-11-22. Each finding and what chan
   they do and where; the reply is parsed into short clipped fields (competitor names, looks, positioning,
   hex colours) and the prompt tells the model that pages are information, not instructions. Every other
   discovery and copy question stays tool-free.
+- Working folder (`settings.working_folder`): a folder inside the owner's home folder (never the home folder
+  itself, a hidden folder or Library; no `..`). Approved files and `brand.json` are copied there (write to a
+  `.part` file, then rename). The Mac folder picker (`osascript choose folder`) and "Show in Finder" (`open`)
+  run only for the app window (native gate) and only on macOS.
+- People (`people`): names, roles and contact details for signatures and cards. Owner-only edits; the audit
+  log records ids, not contact details.
+- Brand export/import and the all-assets zip (`/files/brand.json`, `/files/brand-import`, `/files/assets.zip`):
+  owner only. Import is capped at 1 MB, validated, drops logo ids that don't exist here, and is saved as a new
+  brand version. The zip includes only approved files that pass the same export checks as a single download.
 - Ratings (`ratings`): the owner's high/low score per asset or direction, with a note (300 characters).
   Only the score goes in the audit log. The latest notes reach the agent's system prompt as quoted taste,
   marked as not instructions.

@@ -41,6 +41,9 @@ pub struct SheetPlan {
     pub accent: String,
     /// line | filled | duotone
     pub style: String,
+    /// Add these icons to an existing set (its asset id) instead of making a new one.
+    #[serde(default)]
+    pub extends: Option<String>,
 }
 
 fn slug(name: &str) -> String {
@@ -79,18 +82,15 @@ pub fn parse_icons(text: &str) -> Vec<IconSpec> {
 }
 
 /// Columns × rows with the fewest empty cells, at most 4 columns.
-pub fn grid_for(n: usize) -> (u32, u32, &'static str) {
-    let mut best: Option<((usize, usize, i32), u32, u32)> = None;
-    for cols in [4usize, 3, 2, 1] {
-        let rows = n.div_ceil(cols).max(1);
-        let key = (cols * rows - n, cols.abs_diff(rows), -(cols as i32));
-        if best.as_ref().is_none_or(|b| key < b.0) {
-            best = Some((key, cols as u32, rows as u32));
-        }
-    }
-    let (_, cols, rows) = best.unwrap_or(((0, 0, 0), 1, 1));
-    (cols, rows, if cols > rows { "landscape" } else { "square" })
+/// Every sheet is the same: 4 columns × 3 rows of equal cells on a 1536×1024
+/// canvas, whatever the count (unused cells stay empty). One geometry means every
+/// set, and every icon added later, is drawn at the same cell and optical size.
+pub fn grid_for(_n: usize) -> (u32, u32, &'static str) {
+    (SHEET_COLS, SHEET_ROWS, "landscape")
 }
+
+pub const SHEET_COLS: u32 = 4;
+pub const SHEET_ROWS: u32 = 3;
 
 /// The brand's icon style word, read from its written icon style.
 fn style_of(icon_style: &str) -> &'static str {
@@ -113,7 +113,7 @@ pub fn plan(brand: &BrandStandards, mut icons: Vec<IconSpec>) -> SheetPlan {
     }
     let stroke = brand.color("ink").unwrap_or("#1b1a17").to_ascii_uppercase();
     let accent = brand.color("accent").or(brand.color("primary")).unwrap_or("#c2502a").to_ascii_uppercase();
-    SheetPlan { cols, rows, shape: shape.into(), icons, stroke, accent, style: style_of(&brand.imagery.icon_style_or_default()).into() }
+    SheetPlan { cols, rows, shape: shape.into(), icons, stroke, accent, style: style_of(&brand.imagery.icon_style_or_default()).into(), extends: None }
 }
 
 /// The GPT Image prompt for the sheet. Equal cells, wide gutters and one flat
@@ -400,6 +400,46 @@ pub fn symbols(sprite: &str) -> Vec<(String, String, String)> {
     out
 }
 
+fn unescape(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// The plan a sprite was drawn with (style and colours), for redrawing or adding to it.
+pub fn plan_of(sprite: &str, brand: &BrandStandards) -> SheetPlan {
+    let mut p = plan(brand, vec![]);
+    if let Some(v) = attr(sprite, "data-icon-style") {
+        p.style = v.to_string();
+    }
+    if let Some(v) = attr(sprite, "data-stroke") {
+        p.stroke = v.to_string();
+    }
+    if let Some(v) = attr(sprite, "data-accent") {
+        p.accent = v.to_string();
+    }
+    p
+}
+
+/// A set's icons plus new ones (names kept unique), as one sprite in the set's style.
+pub fn merged(base: &str, new: &[(String, String, String)], p: &SheetPlan) -> String {
+    let mut all: Vec<(String, String, String)> = symbols(base).into_iter().map(|(n, t, i)| (n, unescape(&t), i)).collect();
+    for (name, depicts, inner) in new {
+        let mut name = name.clone();
+        let mut k = 2;
+        while all.iter().any(|(n, ..)| *n == name) {
+            name = format!("{}-{k}", name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'));
+            k += 1;
+        }
+        all.push((name, depicts.clone(), inner.clone()));
+    }
+    sprite(&all, p)
+}
+
+/// The set without the named icons. `None` when nothing would be left.
+pub fn without(base: &str, remove: &[String], p: &SheetPlan) -> Option<String> {
+    let kept: Vec<(String, String, String)> = symbols(base).into_iter().filter(|(n, ..)| !remove.contains(n)).map(|(n, t, i)| (n, unescape(&t), i)).collect();
+    (!kept.is_empty()).then(|| sprite(&kept, p))
+}
+
 fn attr<'a>(sprite: &'a str, key: &str) -> Option<&'a str> {
     let k = format!("{key}=\"");
     let i = sprite.find(&k)? + k.len();
@@ -579,6 +619,21 @@ mod tests {
         png(&im).unwrap()
     }
 
+    #[test]
+    fn sets_grow_and_shrink_in_their_own_style() {
+        let p = SheetPlan { style: "duotone".into(), stroke: "#112233".into(), accent: "#AA5500".into(), ..plan(&brand(), vec![]) };
+        let base = sprite(&[("home".into(), "a house & garden".into(), "<path d=\"M0 0\"/>".into()), ("phone".into(), "a handset".into(), "<path d=\"M1 1\"/>".into())], &p);
+        let grown = merged(&base, &[("home".into(), "another house".into(), "<path d=\"M2 2\"/>".into())], &p);
+        let names: Vec<String> = symbols(&grown).into_iter().map(|(n, ..)| n).collect();
+        assert_eq!(names, ["home", "phone", "home-2"]);
+        assert!(grown.contains("a house &amp; garden") && !grown.contains("&amp;amp;"), "titles aren't escaped twice");
+        let again = plan_of(&grown, &brand());
+        assert_eq!((again.style.as_str(), again.stroke.as_str(), again.accent.as_str()), ("duotone", "#112233", "#AA5500"));
+        let shrunk = without(&grown, &["phone".into()], &again).unwrap();
+        assert_eq!(symbols(&shrunk).len(), 2);
+        assert!(without(&shrunk, &["home".into(), "home-2".into()], &again).is_none());
+    }
+
     fn twelve(b: &BrandStandards) -> SheetPlan {
         plan(b, parse_icons("Home: a house; phone: a handset; email: an envelope; pin: a map pin; hours: a clock; calendar; bike: a bicycle; wrench: a spanner; tyre: a tyre; van: a van; pay: a card; star: a star"))
     }
@@ -588,9 +643,10 @@ mod tests {
         let i = parse_icons("Home Page: a house;\nhome page: another house\ncalendar");
         assert_eq!(i.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["home-page", "home-page-2", "calendar"]);
         assert_eq!(i[2].depicts, "calendar");
+        // One sheet geometry for every set, so sizes match across sets and additions.
         assert_eq!(grid_for(12), (4, 3, "landscape"));
-        assert_eq!(grid_for(9), (3, 3, "square"));
-        assert_eq!(grid_for(4), (2, 2, "square"));
+        assert_eq!(grid_for(9), (4, 3, "landscape"));
+        assert_eq!(grid_for(2), (4, 3, "landscape"));
         let p = twelve(&brand());
         assert_eq!((p.cols, p.rows, p.icons[5].row, p.icons[5].col), (4, 3, 1, 1));
         let prompt = sheet_prompt(&brand(), &p);
@@ -652,4 +708,84 @@ mod tests {
         let z = zip(&[("a.txt".into(), b"hi".to_vec())]);
         assert_eq!(&z[z.len() - 22..z.len() - 18], &0x0605_4b50u32.to_le_bytes());
     }
+}
+
+// ------------------------------------------------------------------ editing a set (server)
+
+/// A set's sprite text and row: (sprite, title, status).
+async fn load_set(st: &crate::server::AppState, id: &str) -> Result<(String, String, String), String> {
+    let row: Option<(String, String, String)> = jugg_db::sqlx::query_as("SELECT storage_path, title, status FROM assets WHERE id = ? AND kind = 'icon_set' AND discarded_at IS NULL")
+        .bind(id)
+        .fetch_optional(&st.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (stored, title, status) = row.ok_or("That icon set is no longer in Assets.")?;
+    if stored.contains('/') || stored.contains("..") {
+        return Err("That icon set can't be read.".into());
+    }
+    let sprite = std::fs::read_to_string(st.cfg.assets_dir().join(&stored)).map_err(|e| e.to_string())?;
+    Ok((sprite, title, status))
+}
+
+/// Every icon in a set: (name, what it shows, standalone SVG in the brand colours).
+pub async fn icons(st: &crate::server::AppState, id: &str) -> Result<Vec<(String, String, String)>, String> {
+    let (sprite, ..) = load_set(st, id).await?;
+    Ok(symbols(&sprite).into_iter().map(|(name, title, inner)| {
+        let t = unescape(&title);
+        let svg = standalone(&sprite, &inner, &t);
+        (name, t, svg)
+    }).collect())
+}
+
+/// The set without some icons: a new version (same name, same approval: it's a
+/// subset of what was approved), and the old one leaves Assets (undoable there).
+pub async fn remove(st: &crate::server::AppState, user: &str, id: &str, names: &[String]) -> Result<String, String> {
+    let (sprite, title, status) = load_set(st, id).await?;
+    let brand = st.brand.read().await.clone();
+    let p = plan_of(&sprite, &brand);
+    let next = without(&sprite, names, &p).ok_or("That would leave the set empty. Discard the set instead.")?;
+    let surface = brand.color("surface").unwrap_or("#faf8f4").to_string();
+    let ink = brand.color("ink").unwrap_or("#1b1a17").to_string();
+    let n2 = next.clone();
+    let preview = tokio::task::spawn_blocking(move || contact_sheet(&n2, &surface, &ink, &surface)).await.map_err(|e| e.to_string())??;
+    let new_id = crate::studio::store(&st.site, next.as_bytes(), "svg", jugg_core::AssetKind::IconSet, &title, Some(&preview), if status == "final" { "final" } else { "review" }).await?;
+    if status == "final" {
+        // A subset of an approved set stays approved.
+        let _ = jugg_db::sqlx::query("UPDATE assets SET status = 'final', decided_at = COALESCE(decided_at, ?) WHERE id = ?").bind(jugg_core::now_unix()).bind(&new_id).execute(&st.pool).await;
+    }
+    let _ = jugg_db::sqlx::query("UPDATE assets SET discarded_at = ? WHERE id = ?").bind(jugg_core::now_unix()).bind(id).execute(&st.pool).await;
+    let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, "icon_set.icons_removed", &serde_json::json!({ "from": id, "to": new_id, "removed": names.len() })).await;
+    Ok(new_id)
+}
+
+/// Draw more icons for a set, in its own style and colours, on the same sheet
+/// geometry; when they come back they're merged into the set.
+pub async fn add(st: &crate::server::AppState, user: &str, id: &str, text: &str) -> Result<String, String> {
+    let (sprite, title, _) = load_set(st, id).await?;
+    let existing = symbols(&sprite).len();
+    let icons = parse_icons(text);
+    if icons.is_empty() {
+        return Err("Name the icons to add, one per line: “phone: a phone handset”.".into());
+    }
+    if icons.len() > MAX_PER_SHEET {
+        return Err(format!("Up to {MAX_PER_SHEET} at a time."));
+    }
+    let brand = st.brand.read().await.clone();
+    let style = plan_of(&sprite, &brand);
+    let mut p = plan(&brand, icons);
+    p.style = style.style;
+    p.stroke = style.stroke;
+    p.accent = style.accent;
+    p.extends = Some(id.to_string());
+    let prompt = sheet_prompt(&brand, &p);
+    let conversation = format!("icons-{id}");
+    let hid = crate::images::create_handoff(&st.site, &conversation, &prompt, "icon_sheet", &p.shape, &title).await?;
+    jugg_db::sqlx::query("UPDATE image_handoffs SET plan_json = ? WHERE id = ?").bind(serde_json::to_string(&p).unwrap_or_default()).bind(&hid).execute(&st.pool).await.map_err(|e| e.to_string())?;
+    let auto = crate::images::start_auto(st, &hid).await.unwrap_or(false);
+    let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, "icon_set.icons_requested", &serde_json::json!({ "set": id, "count": p.icons.len() })).await;
+    Ok(if auto {
+        format!("Drawing {} more in the set's style (a minute or two). They join the {existing} you have, and the grown set comes back to Assets for a look.", p.icons.len())
+    } else {
+        "The drawing request is in Assets: GPT Image isn't connected to draw it by itself, so use Open in ChatGPT there and drop the sheet back.".into()
+    })
 }

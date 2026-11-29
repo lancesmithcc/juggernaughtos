@@ -423,6 +423,85 @@ pub async fn start(st: &AppState, user: &str, interview: Option<String>, answers
     get(st, user, &id).await
 }
 
+/// A logo tweak: five new options built on the current brand and logo, steered by
+/// what the owner asked for, drawn by GPT Image with the current logo as the
+/// reference, and shown in the same swipe deck. Choosing one works like discovery.
+pub async fn tweak(st: &AppState, user: &str, request: &str) -> Result<DiscoveryView, String> {
+    let request: String = request.trim().chars().filter(|c| !c.is_control()).take(300).collect();
+    // Build on the last accepted discovery (its answers and the chosen direction).
+    let last: Option<(String, String, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT answers_json, directions_json, round, steps_json, chosen FROM brand_discoveries WHERE user_id = ? AND status = 'accepted' ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(user)
+    .fetch_optional(&st.pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .map(|(a, d, r, s, c): (String, String, i64, Option<String>, Option<String>)| (a, d, r, s.unwrap_or_else(|| "[]".into()), c));
+    let brand = st.brand.read().await.clone();
+    let (mut ans, prev, round, steps) = match &last {
+        Some((a, d, r, s, _)) => (
+            serde_json::from_str::<Answers>(a).map_err(|e| e.to_string())?,
+            serde_json::from_str::<Vec<Direction>>(d).unwrap_or_default(),
+            *r as u32 + 1,
+            s.clone(),
+        ),
+        None => (Answers { name: brand.name.clone(), what: brand.tagline.clone().unwrap_or_default(), ..Default::default() }, vec![], 0, "[]".to_string()),
+    };
+    if ans.name.trim().is_empty() {
+        ans.name = brand.name.clone();
+    }
+    let favourite = last.as_ref().and_then(|l| l.4.clone()).filter(|c| prev.iter().any(|d| &d.id == c));
+    let fb = Feedback { favourite, nudges: vec![], note: request.clone() };
+    let ds = discovery::directions(&ans, round, Some(&fb), &prev);
+    let id = jugg_core::new_id();
+    let now = jugg_core::now_unix();
+    sqlx::query(
+        "INSERT INTO brand_discoveries (id, user_id, answers_json, round, directions_json, previews_json, steps_json, questions_source, mark_mode, status, research_json, created_at, updated_at) \
+         VALUES (?,?,?,?,?,'{}',?,'tweak','full','open','none',?,?)",
+    )
+    .bind(&id)
+    .bind(user)
+    .bind(serde_json::to_string(&ans).map_err(|e| e.to_string())?)
+    .bind(round as i64)
+    .bind(serde_json::to_string(&ds).map_err(|e| e.to_string())?)
+    .bind(&steps)
+    .bind(now)
+    .bind(now)
+    .execute(&st.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    // The current logo is the reference GPT Image works from.
+    if let Some(svg) = crate::studio::logo_file(&st.site, &brand.logo.primary_asset).await {
+        if let Ok(png) = jugg_print::png_fit(&svg, 1024) {
+            if let Ok(r) = add_ref(st, user, &id, &png).await {
+                ans.refs = vec![discovery::Reference { id: r.id, note: "our current logo".into(), colours: r.colours }];
+            }
+        }
+    }
+    ans.refs_note = if request.is_empty() {
+        "Keep the spirit and style of our current logo; show five fresh takes on it.".into()
+    } else {
+        format!("Keep the spirit of our current logo, and change this: {request}")
+    };
+    // Directions again, now with the reference in the answers (its colours and the drawing brief).
+    let ds = discovery::directions(&ans, round, Some(&fb), &prev);
+    let base = brand.clone();
+    fetch_fonts(st, &base, &ans, &ds).await;
+    let (b2, a2, d2) = (base.clone(), ans.clone(), ds.clone());
+    let previews = tokio::task::spawn_blocking(move || render(&b2, &a2, &d2)).await.map_err(|e| e.to_string())?;
+    sqlx::query("UPDATE brand_discoveries SET answers_json = ?, directions_json = ?, previews_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&ans).map_err(|e| e.to_string())?)
+        .bind(serde_json::to_string(&ds).map_err(|e| e.to_string())?)
+        .bind(serde_json::to_string(&previews).map_err(|e| e.to_string())?)
+        .bind(&id)
+        .execute(&st.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, "brand.logo_tweak_started", &json!({ "id": id })).await;
+    auto_draw(st, user, &id).await;
+    get(st, user, &id).await
+}
+
 /// The latest open discovery for this user, if any (so a reload resumes it).
 pub async fn latest(st: &AppState, user: &str) -> Option<String> {
     sqlx::query_scalar("SELECT id FROM brand_discoveries WHERE user_id = ? AND status = 'open' ORDER BY updated_at DESC LIMIT 1").bind(user).fetch_optional(&st.pool).await.ok().flatten()

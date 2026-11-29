@@ -107,7 +107,7 @@ pub fn GoLivePage() -> impl IntoView {
 
     view! {
         <section class="panel golive">
-            <crate::pages::panels::SectionPlate no="7" title="Go live" lede="Put each website online at its own domain or subdomain. I do the technical parts and tell you when I need you: making an account, paying, or pasting something in."/>
+            <crate::pages::panels::SectionPlate no="6" title="Go live" lede="Put each website online at its own domain or subdomain. I do the technical parts and tell you when I need you: making an account, paying, or pasting something in."/>
             {move || c.state.get().map(|v| {
                 let current = v.site.clone();
                 view! {

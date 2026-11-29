@@ -6,5 +6,6 @@ pub mod discover;
 pub mod golive;
 pub mod login;
 pub mod panels;
+pub mod portable;
 pub mod rate;
 pub mod setup;

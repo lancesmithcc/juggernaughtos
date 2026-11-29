@@ -27,6 +27,98 @@ pub fn SectionPlate(no: &'static str, title: &'static str, lede: &'static str) -
     }
 }
 
+/// The business's people: saved once, used for every email signature and card.
+#[component]
+fn People() -> impl IntoView {
+    use crate::api::{list_people, remove_person, save_person, PersonView};
+    let people = Resource::new(|| (), |_| list_people());
+    let editing = RwSignal::new(None::<PersonView>);
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let save = move || {
+        let Some(p) = editing.get_untracked() else { return };
+        busy.set(true);
+        error.set(None);
+        leptos::task::spawn_local(async move {
+            match save_person(p).await {
+                Ok(_) => {
+                    editing.set(None);
+                    people.refetch();
+                }
+                Err(e) => error.set(Some(e.to_string().replace("error running server function: ", ""))),
+            }
+            busy.set(false);
+        });
+    };
+    let remove = move |id: String| {
+        leptos::task::spawn_local(async move {
+            match remove_person(id).await {
+                Ok(()) => people.refetch(),
+                Err(e) => error.set(Some(e.to_string().replace("error running server function: ", ""))),
+            }
+        });
+    };
+    let ask = |what: &str, name: &str| {
+        let text = format!("Make {what} for {name}");
+        let enc: String = text.bytes().map(|b| match b { b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(), _ => format!("%{b:02X}") }).collect();
+        format!("/?ask={enc}")
+    };
+    let input = move |label: &'static str, get: fn(&PersonView) -> String, set: fn(&mut PersonView, String), kind: &'static str| view! {
+        <label>{label}
+            <input type=kind prop:value=move || editing.with(|e| e.as_ref().map(get).unwrap_or_default())
+                on:input=move |ev| { let v = event_target_value(&ev); editing.update(|e| if let Some(e) = e { set(e, v) }) }/>
+        </label>
+    };
+    view! {
+        <p class="hint">"Save each person once: every email signature and business card uses their details. Ask in chat, or use the buttons."</p>
+        <Suspense fallback=|| view! { <div class="skeleton"></div> }>
+            {move || Suspend::new(async move {
+                let list = people.await.unwrap_or_default();
+                view! {
+                    <ul class="people">
+                        {list.into_iter().map(|p| {
+                            let (sig, card) = (ask("an email signature", &p.name), ask("a business card", &p.name));
+                            let (p2, id) = (p.clone(), p.id.clone());
+                            view! {
+                                <li class="person">
+                                    <div class="person-who"><strong>{p.name.clone()}</strong>{(!p.role.is_empty()).then(|| view! { <span>{p.role.clone()}</span> })}</div>
+                                    <p class="person-contact">{[p.email.clone(), p.phone.clone(), p.website.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")}</p>
+                                    <div class="row-actions">
+                                        <a class="btn ghost small" href=sig>"Email signature"</a>
+                                        <a class="btn ghost small" href=card>"Business card"</a>
+                                        <button type="button" class="btn ghost small" on:click=move |_| editing.set(Some(p2.clone()))>"Edit"</button>
+                                        <button type="button" class="btn ghost small discard" on:click=move |_| remove(id.clone())>"Remove"</button>
+                                    </div>
+                                </li>
+                            }
+                        }).collect_view()}
+                    </ul>
+                }
+            })}
+        </Suspense>
+        {move || match editing.get().is_some() {
+            true => view! {
+                <form class="person-form" on:submit=move |ev| { ev.prevent_default(); save(); }>
+                    <div class="fields two">
+                        {input("Name", |p| p.name.clone(), |p, v| p.name = v, "text")}
+                        {input("Role", |p| p.role.clone(), |p, v| p.role = v, "text")}
+                        {input("Email", |p| p.email.clone(), |p, v| p.email = v, "email")}
+                        {input("Phone", |p| p.phone.clone(), |p, v| p.phone = v, "tel")}
+                        {input("Website", |p| p.website.clone(), |p, v| p.website = v, "text")}
+                        {input("Address", |p| p.address.clone(), |p, v| p.address = v, "text")}
+                    </div>
+                    {move || error.get().map(|e| view! { <p class="hint err" role="alert">{e}</p> })}
+                    <div class="row-actions">
+                        <button type="submit" class="btn primary small" disabled=move || busy.get()>"Save"</button>
+                        <button type="button" class="btn ghost small" on:click=move |_| { error.set(None); editing.set(None) }>"Cancel"</button>
+                    </div>
+                </form>
+            }.into_any(),
+            false => view! { <button type="button" class="btn ghost small" on:click=move |_| editing.set(Some(PersonView::default()))><crate::icons::Icon name="plus" size=14/>"Add a person"</button> }.into_any(),
+        }}
+    }
+}
+
 #[component]
 pub fn BrandPanel() -> impl IntoView {
     let brand = Resource::new(|| (), |_| get_brand());
@@ -47,7 +139,7 @@ pub fn BrandPanel() -> impl IntoView {
                             Some(logo) => view! {
                                 <h2 class="section-h" id="m-logo">"Your logo"</h2>
                                 <div class="brand-logo">
-                                    <a class="brand-logo-art" href=logo.url.clone() target="_blank" rel="noopener">
+                                    <a class="brand-logo-art" href=logo.url.clone() target="_blank" rel="noopener" data-lightbox="" data-title=format!("{} logo", b.name)>
                                         <img src=logo.preview_url.clone().unwrap_or_else(|| logo.url.clone()) alt=format!("{} logo", b.name)/>
                                     </a>
                                     <div class="brand-logo-files">
@@ -55,12 +147,15 @@ pub fn BrandPanel() -> impl IntoView {
                                         <ul class="logo-files">
                                             {b.logo_files.iter().map(|f| {
                                                 let label = f.title.rsplit(" · ").next().unwrap_or(&f.title).to_string();
-                                                view! { <li><a class="btn ghost small" href=format!("{}/download", f.url)>{label}</a></li> }
+                                                view! { <li><a class="btn ghost small" download="" rel="external" href=format!("{}/download", f.url)>{label}</a></li> }
                                             }).collect_view()}
                                         </ul>
                                     </div>
                                 </div>
-                                <p class="logo-redo"><a class="btn ghost small" href="/discover?new=1" title="Start over: a new interview, new logos, new colours and type">"Full Re-Brand"</a></p>
+                                <p class="logo-redo">
+                                    <a class="btn primary small" href="/discover?tweak=" title="Five new takes on this logo to swipe through"><crate::icons::Icon name="sparkle" size=14/>"Tweak the logo"</a>
+                                    <a class="btn ghost small" href="/discover?new=1" title="Start over: a new interview, new logos, new colours and type">"Full Re-Brand"</a>
+                                </p>
                             }.into_any(),
                             None => view! {
                                 <section class="discover-cta">
@@ -68,10 +163,6 @@ pub fn BrandPanel() -> impl IntoView {
                                     <p class="hint">"Answer twelve quick this-or-thats and get five logo directions, each with its own colours, type and voice. Pick one and it becomes your brand."</p>
                                     <a class="btn primary" href="/discover">"Start brand discovery"</a>
                                 </section>
-                                <details class="raw logo-redo">
-                                    <summary>"Or pick a quick logo from your current colours"</summary>
-                                    <crate::pages::setup::LogoPicker/>
-                                </details>
                             }.into_any(),
                         }}
                         <Manual b=b.clone() reload=Callback::new(move |_| brand.refetch())/>
@@ -79,6 +170,10 @@ pub fn BrandPanel() -> impl IntoView {
                     })
                 })}
             </Suspense>
+            <h2 class="section-h">"People"</h2>
+            <People/>
+            <h2 class="section-h">"Back up or move your brand"</h2>
+            <crate::pages::portable::BrandBackup/>
         </Panel>
     }
 }
@@ -236,7 +331,7 @@ pub fn WebsitePanel() -> impl IntoView {
 pub fn SecurityPanel() -> impl IntoView {
     let sec = Resource::new(|| (), |_| get_security());
     view! {
-        <Panel no="5" title="Security" lede="The Steward watches, patches and backs up on its own. You'll hear from it only when something needs you.">
+        <Panel no="" title="Security" lede="The Steward watches, patches and backs up on its own. You'll hear from it only when something needs you.">
             <Suspense fallback=|| view! { <div class="skeleton"></div> }>
                 {move || Suspend::new(async move {
                     sec.await.map(|s| {
@@ -292,12 +387,15 @@ pub fn SettingsPanel() -> impl IntoView {
     let tools = Resource::new(|| (), |_| get_tools());
     let suite = Resource::new(|| (), |_| get_suite());
     view! {
-        <Panel no="6" title="Settings" lede="Connect intelligence, manage how you sign in, and see the tools I can use.">
+        <Panel no="5" title="Settings" lede="Connect intelligence, manage how you sign in, and see the tools I can use.">
             <h2 class="section-h">"Intelligence"</h2>
             <Intelligence/>
+            <h2 class="section-h">"Working folder"</h2>
+            <crate::pages::discover::WorkingFolder business=Signal::derive(String::new)/>
             <MediaSettingsPanel/>
             <h2 class="section-h">"Signing in"</h2>
             <SignIn/>
+            <p class="hint"><a href="/security">"Security, backups and the activity log"</a></p>
             <details class="techie">
             <summary><crate::icons::Icon name="server" size=18/>"Creative apps installed on this machine"</summary>
             <Suspense fallback=|| view! { <div class="skeleton"></div> }>
@@ -949,7 +1047,7 @@ fn Manual(b: crate::api::BrandView, reload: Callback<()>) -> impl IntoView {
                     view! {
                         <div class="examples">
                             {m.examples.iter().map(|c| view! {
-                                <a class="example" href=c.url.clone() target="_blank" rel="noopener"><img src=c.preview_url.clone().unwrap_or_default() alt=c.title.clone() loading="lazy"/><span>{c.title.clone()}</span></a>
+                                <a class="example" href=c.url.clone() target="_blank" rel="noopener" data-lightbox="" data-title=c.title.clone()><img src=c.preview_url.clone().unwrap_or_default() alt=c.title.clone() loading="lazy"/><span>{c.title.clone()}</span></a>
                             }).collect_view()}
                         </div>
                     }.into_any()
@@ -1019,7 +1117,7 @@ fn Manual(b: crate::api::BrandView, reload: Callback<()>) -> impl IntoView {
                     <h3 class="m-h">"Made so far"</h3>
                     <div class="examples">
                         {m.applications.iter().map(|c| view! {
-                            <a class="example" href=c.url.clone() target="_blank" rel="noopener"><img src=c.preview_url.clone().unwrap_or_default() alt=c.title.clone() loading="lazy"/><span>{c.title.clone()}</span></a>
+                            <a class="example" href=c.url.clone() target="_blank" rel="noopener" data-lightbox="" data-title=c.title.clone()><img src=c.preview_url.clone().unwrap_or_default() alt=c.title.clone() loading="lazy"/><span>{c.title.clone()}</span></a>
                         }).collect_view()}
                     </div>
                 })}

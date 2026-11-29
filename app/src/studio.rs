@@ -102,6 +102,7 @@ pub async fn store_from(env: &SiteEnv, bytes: &[u8], ext: &str, kind: AssetKind,
     .execute(&env.pool)
     .await
     .map_err(|e| e.to_string())?;
+    crate::folder::sync_asset(env, &id).await;
     Ok(id)
 }
 
@@ -278,6 +279,9 @@ pub async fn finish_logo(env: &SiteEnv, actor: &str, asset_id: &str) -> Result<(
     // One approval covers the whole set: every format is the same approved logo,
     // so none of them waits for its own review.
     sqlx::query("UPDATE assets SET status = 'final' WHERE parent_id = ? AND discarded_at IS NULL").bind(asset_id).execute(&env.pool).await.map_err(|e| e.to_string())?;
+    for id in std::iter::once(asset_id.to_string()).chain(ids.iter().cloned()) {
+        crate::folder::sync_asset(env, &id).await;
+    }
     let mut updated = brand.clone();
     updated.logo.primary_asset = ids.first().cloned();
     updated.logo.reversed_asset = slots.get(&Variant::Reversed).cloned();
@@ -315,6 +319,7 @@ pub async fn save_brand(env: &SiteEnv, b: &BrandStandards) -> Result<(), String>
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     *env.brand.write().await = b.clone();
+    crate::folder::sync_brand(env).await;
     Ok(())
 }
 
@@ -521,6 +526,99 @@ impl Tool for SocialPost {
     }
 }
 
+/// A card or signature for a saved person: `person` (their name) fills the details,
+/// and `name` is no longer required when it's given.
+fn with_person(mut spec: ToolSpec) -> ToolSpec {
+    spec.input_schema["properties"]["person"] = json!({"type": "string", "description": "a saved person's name (Brand page → People): their role, email, phone, website and address fill in; fields you pass win"});
+    spec.input_schema["required"] = json!([]);
+    spec.description.push_str(" For a saved person, pass person with their name instead of retyping their details.");
+    spec
+}
+
+/// Save (or update) one of the business's people for signatures and cards.
+pub struct SavePerson(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for SavePerson {
+    fn spec(&self) -> ToolSpec {
+        spec("save_person", "Save one of the business's people (the owner or staff) with their role and contact details, so every email signature and business card uses them. Saving a name that exists updates that person. They show on the Brand page under People.",
+            json!({"type":"object","required":["name"],"properties":{
+                "name":{"type":"string"},"role":{"type":"string"},"email":{"type":"string"},"phone":{"type":"string"},
+                "website":{"type":"string"},"address":{"type":"string"}}}), Risk::Modify)
+    }
+    async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let mut p: crate::api::PersonView = serde_json::from_value(args).map_err(|e| ToolError::Args(e.to_string()))?;
+        p.id.clear();
+        let saved = crate::people::save(&self.0.pool, Some(&self.0.signer), "agent", &p).await.map_err(ToolError::Args)?;
+        Ok(ToolOutput { summary: format!("Saved {} to People. Their signature and card can be made now.", saved.name), files: vec![], data: json!({ "id": saved.id }) })
+    }
+}
+
+/// One-page printed documents (flyer, poster, notice, menu, postcard) at the size
+/// the owner names, with bleed for the printer.
+pub struct PrintDocument(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for PrintDocument {
+    fn spec(&self) -> ToolSpec {
+        let sizes: Vec<&str> = jugg_print::PAPER.iter().map(|p| p.0).chain(["custom"]).collect();
+        spec("print_document", "Make a printed one-page document in the brand: flyer, poster, window notice, menu, rack card, postcard, handout. It's a print-ready PDF (3 mm bleed, brand fonts and colours) with a preview. BEFORE calling this, ask the owner two things unless they already said: what it's for (where it will be put up or handed out, who reads it) and what size (A4, A5, US Letter, DL, postcard, an 18×24 poster, or exact width × height). Never guess the size. Keep the headline short; put contact details (address, phone, website, hours) in details. Optional photo: \"asset:<id>\" of an approved image.",
+            json!({"type":"object","required":["purpose","size","headline"],"properties":{
+                "purpose":{"type":"string","description":"what it's for and where it's used, in the owner's words"},
+                "size":{"type":"string","enum":sizes,"description":"named paper size, or custom with width and height"},
+                "orientation":{"type":"string","enum":["portrait","landscape"]},
+                "width":{"type":"number","description":"custom only"},"height":{"type":"number","description":"custom only"},
+                "unit":{"type":"string","enum":["mm","in"],"description":"custom only; mm if left out"},
+                "headline":{"type":"string"},"body":{"type":"string","description":"paragraphs separated by new lines"},"cta":{"type":"string"},
+                "details":{"type":"array","items":{"type":"string"},"maxItems":6},
+                "tone":{"type":"string","enum":["light","dark","accent"]},"photo":{"type":"string"}}}), Risk::Create)
+    }
+    async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let text = |k: &str| args[k].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let purpose = text("purpose").ok_or_else(|| ToolError::Args("ask the owner what it's for, then pass purpose".into()))?;
+        let headline = text("headline").filter(|h| h.chars().count() <= 140).ok_or_else(|| ToolError::Args("headline is required (keep it short)".into()))?;
+        let landscape = args["orientation"].as_str() == Some("landscape");
+        let size = text("size").ok_or_else(|| ToolError::Args("ask the owner what size, then pass size".into()))?;
+        let (label, w, h) = if size == "custom" {
+            let k = if args["unit"].as_str() == Some("in") { 25.4 } else { 1.0 };
+            let (w, h) = (args["width"].as_f64().unwrap_or(0.0) as f32 * k, args["height"].as_f64().unwrap_or(0.0) as f32 * k);
+            let (w, h) = if landscape && h > w { (h, w) } else { (w, h) };
+            (format!("{w:.0} × {h:.0} mm"), w, h)
+        } else {
+            jugg_print::paper(&size, landscape).ok_or_else(|| ToolError::Args(format!("unknown size {size}")))?
+        };
+        let mut input = jugg_print::DocumentInput {
+            purpose: purpose.clone(),
+            headline: headline.clone(),
+            body: text("body"),
+            cta: text("cta"),
+            details: args["details"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(str::to_string)).collect(),
+            tone: text("tone"),
+            photo: None,
+            logo: Some(logo_kit(&self.0).await.0),
+        };
+        if let Some(id) = args["photo"].as_str().and_then(|p| p.strip_prefix("asset:")) {
+            match checked_source(&self.0, id).await {
+                Ok((bytes, mime)) if mime.starts_with("image/") && !mime.contains("svg") => input.photo = Some((bytes, mime)),
+                Ok(_) => return Err(ToolError::Args("photo must be a raster image asset".into())),
+                Err(why) => return Err(ToolError::Args(format!("that photo can't be used: {why}"))),
+            }
+        }
+        let b = self.0.brand.read().await.clone();
+        let doc = tokio::task::spawn_blocking(move || jugg_print::document(&b, &input, w, h)).await.map_err(|e| ToolError::Failed(e.to_string()))?.map_err(print_err)?;
+        let slug: String = headline.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|s| !s.is_empty()).take(6).collect::<Vec<_>>().join("-");
+        let (pdf, png) = (format!("print-{slug}.pdf"), format!("print-{slug}.png"));
+        std::fs::write(job_path(ctx, &pdf)?, &doc.pdf).map_err(|e| ToolError::Failed(e.to_string()))?;
+        std::fs::write(job_path(ctx, &png)?, &doc.preview_png).map_err(|e| ToolError::Failed(e.to_string()))?;
+        jugg_tools::write_meta(&job_path(ctx, &pdf)?, AssetKind::Poster, &format!("{headline} · {label}"), Some(&png))?;
+        Ok(ToolOutput {
+            summary: format!("Made a print-ready {label} PDF for “{purpose}” (3 mm bleed on every side; the printer trims it). It's in Assets for review."),
+            files: vec![pdf.into()],
+            data: Value::Null,
+        })
+    }
+}
+
 /// Text that can't fit goes back to the agent as an argument problem (what to
 /// shorten), not a crash.
 fn print_err(e: jugg_print::PrintError) -> ToolError {
@@ -537,9 +635,10 @@ pub struct BusinessCardTool(pub Arc<SiteEnv>);
 #[async_trait]
 impl Tool for BusinessCardTool {
     fn spec(&self) -> ToolSpec {
-        jugg_tools::builtin::business_card_spec()
+        with_person(jugg_tools::builtin::business_card_spec())
     }
-    async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn run(&self, mut args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        crate::people::fill(&self.0.pool, &mut args).await.map_err(ToolError::Args)?;
         let kit = logo_kit(&self.0).await.0;
         jugg_tools::builtin::make_business_card(args, ctx, Some(kit)).await
     }
@@ -552,9 +651,10 @@ pub struct EmailSignatureTool(pub Arc<SiteEnv>);
 #[async_trait]
 impl Tool for EmailSignatureTool {
     fn spec(&self) -> ToolSpec {
-        jugg_tools::builtin::EmailSignature.spec()
+        with_person(jugg_tools::builtin::EmailSignature.spec())
     }
     async fn run(&self, mut args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        crate::people::fill(&self.0.pool, &mut args).await.map_err(ToolError::Args)?;
         let mut note = None;
         if args["logo_url"].as_str().map(str::trim).unwrap_or_default().is_empty() {
             let domain = self.0.cfg.domain.as_ref().filter(|_| !self.0.cfg.dev).cloned();
@@ -770,6 +870,37 @@ impl Tool for Voiceover {
 }
 
 // ------------------------------------------------------------------ icon sets
+
+/// Logo tweaks always go through the swipe deck: five GPT Image takes on the current
+/// logo, steered by the owner's words. The tool hands back the link that starts them.
+pub struct TweakLogo(pub Arc<SiteEnv>);
+
+/// `text` percent-encoded for a URL query value.
+fn query_value(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[async_trait]
+impl Tool for TweakLogo {
+    fn spec(&self) -> ToolSpec {
+        spec("tweak_logo", "The owner wants to change or tweak their logo (\"make the logo bolder\", \"try it without the jar\", \"different lettering\", \"I don't love the logo\"). Always use this instead of drawing a logo yourself: it opens five new GPT Image takes on the current logo, steered by their words, in a swipe deck where they like or pass each one and make one theirs. Pass their request in their own words. Then reply in one sentence with the link from the result, as a markdown link.",
+            json!({"type":"object","required":["request"],"properties":{"request":{"type":"string","description":"what to change, in the owner's words"}}}), Risk::Create)
+    }
+    async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let request: String = args["request"].as_str().unwrap_or_default().trim().chars().filter(|c| !c.is_control()).take(300).collect();
+        let url = format!("/discover?tweak={}", query_value(&request));
+        Ok(ToolOutput {
+            summary: format!("Ready: [Open five new takes on the logo]({url}). They draw in about a minute; the owner swipes through and keeps one (or keeps the current logo)."),
+            files: vec![],
+            data: json!({ "url": url }),
+        })
+    }
+}
 
 pub struct MakeIconSet(pub Arc<SiteEnv>);
 

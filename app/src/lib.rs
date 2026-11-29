@@ -19,6 +19,8 @@ pub mod discover;
 #[cfg(feature = "ssr")]
 pub mod export;
 #[cfg(feature = "ssr")]
+pub mod folder;
+#[cfg(feature = "ssr")]
 pub mod golive;
 #[cfg(feature = "ssr")]
 pub mod hosting;
@@ -32,6 +34,10 @@ pub mod images;
 pub mod keys;
 #[cfg(feature = "ssr")]
 pub mod native;
+#[cfg(feature = "ssr")]
+pub mod people;
+#[cfg(feature = "ssr")]
+pub mod portable;
 #[cfg(feature = "ssr")]
 pub mod provenance;
 #[cfg(feature = "ssr")]

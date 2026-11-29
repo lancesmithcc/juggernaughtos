@@ -1671,3 +1671,53 @@ html.hydrated #boot { opacity: 0; visibility: hidden; transition-delay: 900ms; p
 .writing-pick ul { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; max-height: 360px; overflow: auto; }
 .writing-pick li { display: grid; grid-template-columns: 110px 1fr; gap: 10px; align-items: start; font-size: 14px; }
 .writing-pick select { font-size: 13px; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--surface); }
+
+/* ------------------------------------------------------------ lightbox (in-app viewer) */
+.lightbox { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 24px; background: color-mix(in srgb, #000 62%, transparent); backdrop-filter: blur(4px); animation: fade-in 160ms var(--ease) both; }
+.lightbox-card { display: grid; gap: 14px; width: min(1100px, 100%); max-height: calc(100vh - 48px); padding: 18px; border: 2px solid var(--ink); border-radius: var(--r-lg); background: var(--raised); color: var(--ink); box-shadow: 8px 8px 0 var(--ink); animation: modal-in 240ms var(--spring) both; overflow: auto; }
+.lightbox-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.lightbox-head h2 { margin: 0; font: 800 20px/1.2 var(--font); overflow-wrap: anywhere; }
+.lightbox-stage { position: relative; display: grid; place-items: center; margin: 0; min-height: 260px; height: min(62vh, 720px); border-radius: var(--r); background:
+  repeating-conic-gradient(color-mix(in srgb, var(--ink) 5%, var(--surface)) 0 25%, var(--surface) 0 50%) 0 0 / 22px 22px; overflow: hidden; }
+.lightbox-stage.dark { background: #161615; }
+.lightbox-stage img, .lightbox-stage video { max-width: 92%; max-height: 92%; object-fit: contain; }
+.lightbox-stage figcaption { position: absolute; left: 12px; bottom: 12px; padding: 5px 10px; border-radius: 999px; background: var(--raised); font: 700 12px/1 var(--font); }
+.lightbox-thumbs { list-style: none; margin: 0; padding: 0; display: flex; gap: 8px; flex-wrap: wrap; }
+.lightbox-thumbs button { display: grid; place-items: center; width: 72px; height: 72px; padding: 6px; border: 2px solid var(--line-strong); border-radius: 50%; background: var(--surface); cursor: pointer; }
+.lightbox-thumbs button.dark { background: #161615; }
+.lightbox-thumbs button[aria-pressed="true"] { border-color: var(--ink); box-shadow: 3px 3px 0 var(--ink); }
+.lightbox-thumbs img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.lightbox-downloads { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.lightbox-label { display: inline-flex; gap: 6px; align-items: center; margin-right: 4px; font: 700 12px/1 var(--font); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-soft); }
+@media (max-width: 640px) { .lightbox { padding: 10px; } .lightbox-card { padding: 12px; } .lightbox-stage { height: 52vh; } }
+@media (prefers-reduced-motion: reduce) { .lightbox, .lightbox-card { animation: none; } }
+
+/* Working folder */
+.working-folder { display: grid; gap: 6px; }
+.working-folder > label { font-weight: 700; }
+.wf-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.wf-row input { flex: 1 1 260px; min-width: 0; font-family: var(--mono); font-size: 13px; }
+.wf-row .btn { display: inline-flex; gap: 6px; align-items: center; }
+.disc-back { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); font-weight: 700; text-decoration: none; }
+.disc-back:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* People (signatures and cards) */
+.people { list-style: none; margin: 0 0 10px; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 10px; }
+.people:empty { display: none; }
+.person { display: grid; gap: 6px; padding: 12px 14px; border: 1.5px solid var(--line-strong); border-radius: var(--r); background: var(--raised); }
+.person-who { display: grid; gap: 2px; }
+.person-who span { color: var(--ink-soft); font-size: 13px; }
+.person-contact { margin: 0; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.person-form { display: grid; gap: 10px; padding: 14px; border: 2px solid var(--ink); border-radius: var(--r-lg); background: var(--raised); }
+.fields.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 10px; }
+.assets-export { margin: -6px 0 16px; }
+
+/* Icon set sheet */
+.icon-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
+.icon-cell { position: relative; display: grid; gap: 6px; justify-items: center; width: 100%; padding: 14px 8px 10px; border: 1.5px solid var(--line-strong); border-radius: var(--r); background: var(--surface); color: var(--ink); cursor: pointer; font: 600 12px/1.2 var(--font); }
+.icon-cell img { width: 48px; height: 48px; }
+.icon-cell span { overflow-wrap: anywhere; text-align: center; }
+.icon-cell .icon-x { position: absolute; top: 6px; right: 6px; display: none; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--err); color: #fff; }
+.icon-cell.on { border-color: var(--err); box-shadow: inset 0 0 0 1px var(--err); opacity: .7; }
+.icon-cell.on .icon-x { display: grid; }
+.icon-add { display: grid; gap: 6px; font-weight: 700; }

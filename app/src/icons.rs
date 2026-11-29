@@ -83,9 +83,8 @@ pub fn section_icon(no: &str) -> &'static str {
         "2" => "assets",
         "3" => "website",
         "4" => "brand",
-        "5" => "security",
-        "6" => "settings",
-        "7" => "golive",
+        "5" => "settings",
+        "6" => "golive",
         _ => "sparkle",
     }
 }
@@ -167,6 +166,6 @@ mod tests {
         assert_eq!(icon_for_words("a poster for the gym"), "doc");
         assert_eq!(icon_for_words("a short video"), "video");
         assert_eq!(icon_for_words("Make an icon set for my services"), "iconset");
-        assert_eq!(section_icon("7"), "golive");
+        assert_eq!(section_icon("6"), "golive");
     }
 }

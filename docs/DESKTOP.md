@@ -18,7 +18,7 @@ somewhere else, such as Cloudflare Pages, a static host or a VPS.
    - Same-origin navigation stays in the window.
    - Other `http(s)`/`mailto` links open in the default browser; any other scheme is blocked.
    - `target=_blank` never makes an unmanaged popup (it would skip these rules). The app's own pages load in the main window.
-6. **Downloads.** Only from the app's own origin, into `~/Downloads`, never overwriting a file.
+6. **Downloads.** Only from the app's own origin, into `~/Downloads`, never overwriting a file. Download links carry a `download` attribute (and `rel="external"`), or the in-app router would swallow them; pictures open in the in-app viewer instead of replacing the window.
 7. **Permissions.** The microphone is allowed only when the window shows one of the app's own admin pages (not `/_preview`, `/_site`, `/files/`, `/pkg/`, `/api/` or `/native/`). Every camera or other permission request is refused (`on_permission_request`). WKWebView ignores the server's `Permissions-Policy`, so this handler is the real gate. `desktop/Info.plist` carries the `NSMicrophoneUsageDescription` macOS asks for.
 8. **Agent bridge.** Agent CLIs call `<exe> mcp-proxy --socket …`, so the desktop binary answers `mcp-proxy` itself. If the data path is too deep for a Unix socket (104 bytes on macOS), the socket moves to the temp dir.
 9. **One server per workspace.** Both `juggernaught serve` and the app lock `<data>/run/serve.lock`. A second one refuses to start rather than race the job queue or replace the agent socket.
@@ -44,6 +44,7 @@ What "native" unlocks today:
 - **Sign-in shortcuts.** The desktop runs `Config::desktop()`: development semantics plus restrictions.
   - Tokenless first-run setup and the on-screen sign-in link (with no mail server) work **only in the app's window**. A browser or another local page on the same port gets the normal behaviour: no link shown, and no hint about whether an email has an account.
 - **No passkeys in the window.** WKWebView needs an Apple entitlement for them (`api::native_host()`). The login and setup pages hide passkeys there, and setup defaults to authenticator + email. In Settings, "Add a passkey" becomes a note pointing to Safari or Chrome. The "add a passkey" prompt after sign-in isn't shown in the window.
+- **Working folder.** The first discovery screen and Settings offer the Mac folder picker; approved files and `brand.json` are copied into the chosen folder (a folder per kind, one sub-folder per logo with its formats).
 - **Microphone policy.** Admin pages send `Permissions-Policy: microphone=(self)`. `/_preview`, `/_site`, `/files/`, `/pkg/`, `/api/` and every browser keep `microphone=()`.
 - **Voice input** (below).
 
@@ -58,9 +59,14 @@ The chat composer in the app window has a mic button. Browsers never show it, an
 
 **Engine.** The app looks for `JUGG_WHISPER_CLI`, then Homebrew's `whisper-cli` (`brew install whisper-cpp`). It looks for a model in `JUGG_WHISPER_MODEL`, then `<data>/models/whisper/`, `~/.cache/whisper` and `~/.cache/hyperframes/whisper/models`, smaller English models first. With no engine, the mic button explains what is missing and typed chat works as before. `ggml-small.en` transcribes a short request in about 0.3 s on an M4 Max.
 
-**Not in this slice:**
+**Remaining voice work**
+
 - live partial text while you speak;
-- the Haru-4B duplex voice;
+- [ ] **Optional Haru-4B live two-way voice in the native desktop app.**
+  The first release already supports Whisper dictation into the editable draft and macOS readback.
+  Keep the web app unchanged. The configured AI backend continues to propose tool calls, and
+  Juggernaught handles execution and owner approvals through its existing flow.
+  See the [Haru voice handoff](HARU-VOICE-HANDOFF.md).
 - reading back job and approval outcomes that finish after the reply.
 
 Tests:

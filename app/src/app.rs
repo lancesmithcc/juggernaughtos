@@ -177,6 +177,8 @@ pub fn App() -> impl IntoView {
 #[component]
 fn Workspace() -> impl IntoView {
     let (open, set_open) = signal(false);
+    let lightbox = LightboxCtx(RwSignal::new(None));
+    provide_context(lightbox);
     let overview = Resource::new(|| (), |_| crate::api::get_overview());
     // Panels (e.g. Settings → Intelligence) refetch this to update the sidebar pill.
     provide_context(overview);
@@ -202,7 +204,9 @@ fn Workspace() -> impl IntoView {
         path
     });
     view! {
-        <div class="workspace" class:sidebar-open=open on:keydown=move |ev| if ev.key() == "Escape" && open.get_untracked() { set_open.set(false) }>
+        <div class="workspace" class:sidebar-open=open on:keydown=move |ev| if ev.key() == "Escape" && open.get_untracked() { set_open.set(false) }
+            // Any link marked data-lightbox opens in the viewer instead of taking over the window.
+            on:click=move |ev| open_marked_link(&ev, lightbox)>
             <aside class="sidebar" aria-label="Main">
                 <div class="sidebar-top">
                     <A href="/" attr:class="mark-link">
@@ -228,10 +232,11 @@ fn Workspace() -> impl IntoView {
                     <NavItem href="/assets" no="2" label="Assets"/>
                     <NavItem href="/website" no="3" label="Website"/>
                     <NavItem href="/brand" no="4" label="Brand"/>
-                    <NavItem href="/security" no="5" label="Security"/>
-                    <NavItem href="/settings" no="6" label="Settings"/>
-                    <A href="/go-live" attr:class="nav-item" attr:aria-keyshortcuts="7">
-                        <span class="nav-no" aria-hidden="true">"7"</span>
+                    // No Security section: the app opens signed in. Sign-in methods and
+                    // the audit log stay reachable from Settings (for browser sign-in).
+                    <NavItem href="/settings" no="5" label="Settings"/>
+                    <A href="/go-live" attr:class="nav-item" attr:aria-keyshortcuts="6">
+                        <span class="nav-no" aria-hidden="true">"6"</span>
                         <crate::icons::Icon name="golive" size=20/>
                         <span class="nav-label">"Go live"</span>
                         <Suspense fallback=|| ()>
@@ -262,13 +267,152 @@ fn Workspace() -> impl IntoView {
                 <button class="icon-btn menu-btn only-mobile" aria-label="Open menu" on:click=move |_| set_open.set(true)><crate::icons::Icon name="menu" size=20/></button>
                 <Outlet/>
             </main>
+            <Lightbox/>
             <crate::pages::account::PasskeyNudge/>
             <a class="app-mark" href="/settings" title="Juggernaught" aria-label="Juggernaught settings"><crate::icons::AppMark size=26/></a>
         </div>
     }
 }
 
-/// One manual section. Its number is also its keyboard shortcut (press 1–7).
+/// One picture (or video) in the viewer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shot {
+    pub label: String,
+    pub src: String,
+    /// Shown on a dark ground (reversed logos).
+    pub dark: bool,
+    pub video: bool,
+}
+
+/// What the viewer shows: a title, one or more pictures, and downloads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub title: String,
+    pub shots: Vec<Shot>,
+    /// (label, url) — each a real download.
+    pub downloads: Vec<(String, String)>,
+}
+
+/// The workspace's one viewer; any page can open it.
+#[derive(Clone, Copy)]
+pub struct LightboxCtx(pub RwSignal<Option<Shown>>);
+
+impl LightboxCtx {
+    pub fn show(&self, s: Shown) {
+        self.0.set(Some(s));
+    }
+}
+
+/// `<a data-lightbox href=… data-title=… data-src=…>`: open it in the viewer.
+fn open_marked_link(ev: &leptos::ev::MouseEvent, lb: LightboxCtx) {
+    #[cfg(feature = "hydrate")]
+    {
+        use leptos::wasm_bindgen::JsCast;
+        if ev.default_prevented() || ev.meta_key() || ev.ctrl_key() || ev.shift_key() || ev.button() != 0 {
+            return;
+        }
+        let Some(a) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|el| el.closest("a[data-lightbox]").ok().flatten()) else { return };
+        let Some(src) = a.get_attribute("data-src").or_else(|| a.get_attribute("href")) else { return };
+        ev.prevent_default();
+        let title = a.get_attribute("data-title").unwrap_or_default();
+        let video = a.get_attribute("data-lightbox").as_deref() == Some("video");
+        let downloads = a.get_attribute("data-download").map(|d| vec![("Download".to_string(), d)]).unwrap_or_default();
+        lb.show(Shown { title: title.clone(), shots: vec![Shot { label: title, src, dark: false, video }], downloads });
+    }
+    #[cfg(not(feature = "hydrate"))]
+    let _ = (ev, lb);
+}
+
+/// A calm in-app viewer: the picture large on a dimmed page, other versions as
+/// thumbnails, downloads underneath. Esc, the close button or the backdrop close it.
+#[component]
+fn Lightbox() -> impl IntoView {
+    let lb = expect_context::<LightboxCtx>();
+    let at = RwSignal::new(0usize);
+    Effect::new(move |_| {
+        if lb.0.with(|s| s.is_some()) {
+            at.set(0);
+            #[cfg(feature = "hydrate")]
+            set_timeout(
+                || {
+                    use leptos::wasm_bindgen::JsCast;
+                    if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.query_selector(".lightbox-close").ok().flatten()).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+                        let _ = el.focus();
+                    }
+                },
+                std::time::Duration::from_millis(20),
+            );
+        }
+    });
+    let close = move || lb.0.set(None);
+    let count = move || lb.0.with(|s| s.as_ref().map(|s| s.shots.len()).unwrap_or(0));
+    let on_key = move |ev: leptos::ev::KeyboardEvent| match ev.key().as_str() {
+        "Escape" => {
+            ev.stop_propagation();
+            close()
+        }
+        "ArrowRight" if count() > 1 => at.update(|a| *a = (*a + 1) % count()),
+        "ArrowLeft" if count() > 1 => at.update(|a| *a = (*a + count() - 1) % count()),
+        _ => {}
+    };
+    move || {
+        lb.0.get().map(|s| {
+            let shots = s.shots.clone();
+            let many = shots.len() > 1;
+            let shots2 = shots.clone();
+            view! {
+                <div class="lightbox" role="dialog" aria-modal="true" aria-label=s.title.clone() on:keydown=on_key
+                    on:click=move |ev| {
+                        #[cfg(feature = "hydrate")]
+                        {
+                            use leptos::wasm_bindgen::JsCast;
+                            if ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|el| el.class_list().contains("lightbox")) {
+                                close();
+                            }
+                        }
+                        #[cfg(not(feature = "hydrate"))]
+                        let _ = ev;
+                    }>
+                    <div class="lightbox-card">
+                        <header class="lightbox-head">
+                            <h2>{s.title.clone()}</h2>
+                            <button type="button" class="icon-btn lightbox-close" aria-label="Close" on:click=move |_| close()><crate::icons::Icon name="close" size=20/></button>
+                        </header>
+                        {move || {
+                            let shot = shots.get(at.get()).cloned().unwrap_or_default();
+                            view! {
+                                <figure class="lightbox-stage" class:dark=shot.dark>
+                                    {if shot.video {
+                                        view! { <video src=shot.src.clone() controls=true autoplay=true playsinline=true></video> }.into_any()
+                                    } else {
+                                        view! { <img src=shot.src.clone() alt=shot.label.clone()/> }.into_any()
+                                    }}
+                                    {(many && !shot.label.is_empty()).then(|| view! { <figcaption>{shot.label.clone()}</figcaption> })}
+                                </figure>
+                            }
+                        }}
+                        {many.then(|| view! {
+                            <ul class="lightbox-thumbs" aria-label="Versions">
+                                {shots2.into_iter().enumerate().map(|(i, sh)| view! {
+                                    <li><button type="button" class:dark=sh.dark aria-pressed=move || (at.get() == i).to_string() aria-label=sh.label.clone() title=sh.label.clone()
+                                        on:click=move |_| at.set(i)><img src=sh.src.clone() alt=""/></button></li>
+                                }).collect_view()}
+                            </ul>
+                        })}
+                        {(!s.downloads.is_empty()).then(|| view! {
+                            <div class="lightbox-downloads">
+                                <span class="lightbox-label"><crate::icons::Icon name="download" size=16/>"Download"</span>
+                                {s.downloads.iter().map(|(label, url)| view! { <a class="btn ghost small" download="" rel="external" href=url.clone()>{label.clone()}</a> }).collect_view()}
+                            </div>
+                        })}
+                    </div>
+                </div>
+            }
+        })
+    }
+}
+
+/// One manual section. Its number is also its keyboard shortcut (press 1–6).
 #[component]
 fn NavItem(href: &'static str, no: &'static str, label: &'static str) -> impl IntoView {
     view! {
@@ -280,7 +424,7 @@ fn NavItem(href: &'static str, no: &'static str, label: &'static str) -> impl In
     }
 }
 
-/// Section numbers double as shortcuts, like a manual's tabs: 1 Chat … 7 Go live.
+/// Section numbers double as shortcuts, like a manual's tabs: 1 Chat … 6 Go live.
 /// Ignored while typing, and with any modifier held.
 fn section_shortcuts(navigate: impl Fn(&str, leptos_router::NavigateOptions) + Clone + 'static) {
     #[cfg(not(feature = "hydrate"))]
@@ -304,9 +448,8 @@ fn section_shortcuts(navigate: impl Fn(&str, leptos_router::NavigateOptions) + C
                 "2" => "/assets",
                 "3" => "/website",
                 "4" => "/brand",
-                "5" => "/security",
-                "6" => "/settings",
-                "7" => "/go-live",
+                "5" => "/settings",
+                "6" => "/go-live",
                 _ => return,
             };
             ev.prevent_default();

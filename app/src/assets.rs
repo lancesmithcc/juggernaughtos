@@ -587,7 +587,10 @@ pub async fn list(st: &AppState, kind: Option<String>, query: Option<String>) ->
 pub async fn discard(st: &AppState, user: &str, id: &str, undo: bool) -> Result<(), String> {
     if !undo {
         let b = st.brand.read().await;
-        let in_use = [&b.logo.primary_asset, &b.logo.mark_asset, &b.logo.mono_asset, &b.logo.reversed_asset].iter().any(|a| a.as_deref() == Some(id));
+        let used: Vec<String> = [&b.logo.primary_asset, &b.logo.mark_asset, &b.logo.mono_asset, &b.logo.reversed_asset].iter().filter_map(|a| a.as_ref().cloned()).collect();
+        // The logo itself, or the logo its in-use files were made from.
+        let children: Vec<String> = sqlx::query_scalar("SELECT id FROM assets WHERE parent_id = ?").bind(id).fetch_all(&st.pool).await.unwrap_or_default();
+        let in_use = used.iter().any(|u| u == id || children.contains(u));
         if in_use {
             return Err("That's your current logo. Choose a different logo first, then discard this one.".into());
         }
@@ -602,6 +605,12 @@ pub async fn discard(st: &AppState, user: &str, id: &str, undo: bool) -> Result<
     if n == 0 {
         return Err("Asset not found.".into());
     }
+    // A logo's formats go (and come back) with it.
+    let _ = sqlx::query("UPDATE assets SET discarded_at = ? WHERE parent_id = ? AND kind IN ('logo', 'logo_vector')")
+        .bind((!undo).then(jugg_core::now_unix))
+        .bind(id)
+        .execute(&st.pool)
+        .await;
     let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, if undo { "asset.restored" } else { "asset.discarded" }, &json!({ "id": id })).await;
     Ok(())
 }
@@ -651,6 +660,9 @@ pub async fn decide(st: &AppState, user: &str, id: &str, approve: bool, reason: 
             .map_err(|e| e.to_string())?;
     }
     let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, if approve { "asset.approved" } else { "asset.rejected" }, &json!({ "id": id, "was": status })).await;
+    if approve {
+        crate::folder::sync_asset(&st.site, id).await;
+    }
     card(st, id).await.ok_or_else(|| "Asset not found.".into())
 }
 

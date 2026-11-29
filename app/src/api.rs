@@ -544,6 +544,47 @@ pub async fn native_host() -> Result<bool, ServerFnError> {
     Ok(crate::native::is_native(&st, &ctx::headers().await))
 }
 
+/// The brand's working folder on this Mac: (current, suggested for the business, app window).
+#[server]
+pub async fn get_working_folder(business: String) -> Result<(Option<String>, String, bool), ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    let native = crate::native::is_native(&st, &ctx::headers().await);
+    let now = crate::folder::get(&st.site).await.map(|p| p.display().to_string());
+    let name = if business.trim().is_empty() { st.brand.read().await.name.clone() } else { business };
+    Ok((now, crate::folder::suggested(&name), native))
+}
+
+/// The Mac's folder picker, in the app window only. `None` when cancelled.
+#[server]
+pub async fn pick_working_folder(start: String) -> Result<Option<String>, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    if !crate::native::is_native(&st, &ctx::headers().await) {
+        return Err(ServerFnError::new("Choosing a folder works in the Juggernaught app."));
+    }
+    crate::folder::pick(&start).await.map_err(ServerFnError::new)
+}
+
+/// Set the working folder (made if missing; approved files are copied in).
+#[server]
+pub async fn set_working_folder(path: String) -> Result<String, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::folder::set(&st.site, &user, &path).await.map_err(ServerFnError::new)
+}
+
+/// Show the working folder in Finder (app window only).
+#[server]
+pub async fn reveal_working_folder() -> Result<(), ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    if !crate::native::is_native(&st, &ctx::headers().await) {
+        return Err(ServerFnError::new("Opening the folder works in the Juggernaught app."));
+    }
+    crate::folder::reveal(&st.site).await.map_err(ServerFnError::new)
+}
+
 /// Voice input in the chat: shown only in the desktop window (`native`), and
 /// usable there when a local speech-to-text engine was found (`reason` says why not).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1694,6 +1735,87 @@ pub async fn set_discovery_mark_mode(id: String, mode: String) -> Result<Discove
     let st = ctx::state()?;
     let user = ctx::user(&st).await?;
     crate::discover::set_mode(&st, &user, &id, &mode).await.map_err(ServerFnError::new)
+}
+
+/// One icon in a set: its name, what it shows, and its picture (a data URL of a standalone SVG in the brand colours).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IconView {
+    pub name: String,
+    pub title: String,
+    pub svg: String,
+}
+
+#[server]
+pub async fn icon_set_icons(id: String) -> Result<Vec<IconView>, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    let icons = crate::icon_sets::icons(&st, &id).await.map_err(ServerFnError::new)?;
+    use base64::Engine;
+    Ok(icons.into_iter().map(|(name, title, svg)| IconView { name, title, svg: format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())) }).collect())
+}
+
+/// Remove icons (names, comma-separated) from a set. Returns the new set's id.
+#[server]
+pub async fn remove_icons(id: String, names: String) -> Result<String, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    let names: Vec<String> = names.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+    crate::icon_sets::remove(&st, &user, &id, &names).await.map_err(ServerFnError::new)
+}
+
+/// Draw more icons for a set ("name: what it shows", one per line).
+#[server]
+pub async fn add_icons(id: String, text: String) -> Result<String, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::icon_sets::add(&st, &user, &id, &text).await.map_err(ServerFnError::new)
+}
+
+/// One of the business's people, for signatures and business cards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PersonView {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub website: String,
+    #[serde(default)]
+    pub address: String,
+}
+
+#[server]
+pub async fn list_people() -> Result<Vec<PersonView>, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    Ok(crate::people::list(&st.pool).await)
+}
+
+#[server]
+pub async fn save_person(person: PersonView) -> Result<PersonView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::people::save(&st.pool, Some(&st.signer), &user, &person).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn remove_person(id: String) -> Result<(), ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::people::remove(&st.pool, Some(&st.signer), &user, &id).await.map_err(ServerFnError::new)
+}
+
+/// Five new logo options built on the current logo and what the owner asked for.
+#[server]
+pub async fn start_logo_tweak(request: String) -> Result<DiscoveryView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::discover::tweak(&st, &user, &request).await.map_err(ServerFnError::new)
 }
 
 /// Rate something Juggernaught made, high (1) or low (-1), with a note on what's

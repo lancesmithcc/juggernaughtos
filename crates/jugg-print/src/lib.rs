@@ -8,6 +8,8 @@
 
 mod book;
 mod card;
+mod document;
+pub use document::{document, paper, Document, DocumentInput, BLEED_MM, PAPER};
 mod eps;
 pub use eps::eps_from_svg;
 pub mod logo;

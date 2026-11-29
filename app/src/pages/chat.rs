@@ -682,7 +682,7 @@ fn Message(msg: Msg) -> impl IntoView {
                     let url = format!("/files/chat-image/{}", image.id);
                     let preview = url.clone();
                     let title = image.name.clone();
-                    view! { <a href=url target="_blank" rel="noopener" title=title>
+                    view! { <a href=url target="_blank" rel="noopener" data-lightbox="" data-title=title.clone() title=title>
                         <img src=preview alt=image.name loading="lazy"/>
                     </a> }
                 }).collect_view()}

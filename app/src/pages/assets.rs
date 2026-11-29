@@ -102,6 +102,20 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
     let stamped = RwSignal::new(false);
     let renaming = RwSignal::new(None::<String>);
     let tweak_here = use_context::<TweakTarget>();
+    let lightbox = use_context::<crate::app::LightboxCtx>();
+    let icon_sheet = RwSignal::new(false);
+    // Open the card's picture in the workspace viewer. A logo opens as a sheet of its
+    // lockups (main, reversed, one colour, icon, the original drawing) with every format.
+    let view_it = move |ev: leptos::ev::MouseEvent| {
+        let Some(lb) = lightbox else { return };
+        let c = card.get_untracked();
+        ev.prevent_default();
+        if c.kind == "icon_set" {
+            icon_sheet.set(true);
+            return;
+        }
+        lb.show(shown_for(&c));
+    };
     let save_title = move || {
         let Some(t) = renaming.get_untracked() else { return };
         renaming.set(None);
@@ -191,7 +205,8 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
             }
             view! {
                 <article class="asset" data-status=status.clone()>
-                    <a class="asset-media" href=if c.kind == "icon_set" && c.mime.starts_with("image/svg") { c.preview_url.clone().unwrap_or_else(|| c.url.clone()) } else { c.url.clone() } target="_blank" rel="noopener">
+                    <a class="asset-media" href=if c.kind == "icon_set" && c.mime.starts_with("image/svg") { c.preview_url.clone().unwrap_or_else(|| c.url.clone()) } else { c.url.clone() } target="_blank" rel="noopener"
+                        on:click=view_it title=if c.formats.is_empty() { "View it" } else { "See every version and format" }>
                         {match preview {
                             Some(p) => view! { <img src=p alt=c.title.clone() loading="lazy"/> }.into_any(),
                             None => view! { <span class="asset-icon" aria-hidden="true"><crate::icons::Icon name=kind_icon(&c.kind) size=56 stroke=1.5/><span>{format_of(&c.mime)}</span></span> }.into_any(),
@@ -293,8 +308,8 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                 view! { <a class="btn ghost small" href=c.url.clone() target="_blank" rel="noopener" title="Open it to review. It downloads once you approve it.">"Open"</a> }.into_any()
                             } else if c.kind == "icon_set" && c.mime.starts_with("image/svg") {
                                 view! {
-                                    <a class="btn ghost small" href=format!("{}/icons.zip", c.url) title="Every icon as SVG, PNG at 24, 48, 96 and 512 px, and the sprite">"Download set (.zip)"</a>
-                                    <a class="btn ghost small" href=format!("{}/download", c.url) title="One SVG sprite: <use href=\"#icon-name\"/>">"Sprite"</a>
+                                    <a class="btn ghost small" download="" rel="external" href=format!("{}/icons.zip", c.url) title="Every icon as SVG, PNG at 24, 48, 96 and 512 px, and the sprite">"Download set (.zip)"</a>
+                                    <a class="btn ghost small" download="" rel="external" href=format!("{}/download", c.url) title="One SVG sprite: <use href=\"#icon-name\"/>">"Sprite"</a>
                                 }.into_any()
                             } else if !c.formats.is_empty() {
                                 // One approved logo, every format made from it.
@@ -302,13 +317,13 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                     <details class="formats">
                                         <summary class="btn ghost small"><crate::icons::Icon name="download" size=14/>"Download"</summary>
                                         <ul>
-                                            <li><a href=format!("{}/download", c.url)>"Original drawing"</a></li>
-                                            {c.formats.iter().map(|(label, id)| view! { <li><a href=format!("/files/asset/{id}/download")>{label.clone()}</a></li> }).collect_view()}
+                                            <li><a download="" rel="external" href=format!("{}/download", c.url)>"Original drawing"</a></li>
+                                            {c.formats.iter().map(|(label, id)| view! { <li><a download="" rel="external" href=format!("/files/asset/{id}/download")>{label.clone()}</a></li> }).collect_view()}
                                         </ul>
                                     </details>
                                 }.into_any()
                             } else {
-                                view! { <a class="btn ghost small" href=format!("{}/download", c.url)>"Download"</a> }.into_any()
+                                view! { <a class="btn ghost small" download="" rel="external" href=format!("{}/download", c.url)>"Download"</a> }.into_any()
                             }}
                             {undecided.then(|| if rejected {
                                 view! { <button class="btn ghost small warn" disabled=move || working.get() on:click=move |_| decide(true)
@@ -352,6 +367,13 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                             </div>
                         })}
                         <crate::pages::rate::RateBar target=format!("asset:{}", c.id) score=c.score note=c.score_note.clone()/>
+                        {(c.kind == "icon_set").then(|| {
+                            let (id, title) = (StoredValue::new(c.id.clone()), StoredValue::new(c.title.clone()));
+                            // Above the page, not inside the card (cards are transformed, which traps fixed overlays).
+                            view! { <Show when=move || icon_sheet.get()>
+                                <leptos::portal::Portal><IconSetSheet id=id.get_value() title=title.get_value() open=icon_sheet/></leptos::portal::Portal>
+                            </Show> }
+                        })}
                         {move || note.get().map(|n| view! { <p class="hint err" role="alert">{n}</p> })}
                     </div>
                     {move || making.get().then(|| view! {
@@ -364,7 +386,7 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                 <ul>
                                     {files.into_iter().map(|f| {
                                         let label = f.title.rsplit(" · ").next().unwrap_or(&f.title).to_string();
-                                        view! { <li><a class="btn ghost small" href=format!("{}/download", f.url)>{label}</a></li> }
+                                        view! { <li><a class="btn ghost small" download="" rel="external" href=format!("{}/download", f.url)>{label}</a></li> }
                                     }).collect_view()}
                                 </ul>
                             </div>
@@ -375,6 +397,124 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
             }.into_any()
         }}
     }
+}
+
+/// An icon set, opened: every icon, remove the ones you don't want, draw more.
+#[component]
+fn IconSetSheet(id: String, title: String, open: RwSignal<bool>) -> impl IntoView {
+    let id = StoredValue::new(id);
+    let icons = Resource::new(move || id.get_value(), crate::api::icon_set_icons);
+    let picked = RwSignal::new(Vec::<String>::new());
+    let more = RwSignal::new(String::new());
+    let msg = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let remove = move |_| {
+        let names = picked.get_untracked().join(",");
+        if names.is_empty() {
+            return;
+        }
+        busy.set(true);
+        msg.set(None);
+        leptos::task::spawn_local(async move {
+            match crate::api::remove_icons(id.get_value(), names).await {
+                // A new version of the set: reload Assets to show it.
+                Ok(_) => {
+                    #[cfg(feature = "hydrate")]
+                    if let Some(w) = web_sys::window() {
+                        let _ = w.location().reload();
+                    }
+                }
+                Err(e) => msg.set(Some(server_msg(e))),
+            }
+            busy.set(false);
+        });
+    };
+    let add = move |_| {
+        let text = more.get_untracked();
+        busy.set(true);
+        msg.set(None);
+        leptos::task::spawn_local(async move {
+            match crate::api::add_icons(id.get_value(), text).await {
+                Ok(m) => {
+                    more.set(String::new());
+                    msg.set(Some(m));
+                }
+                Err(e) => msg.set(Some(server_msg(e))),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <div class="lightbox" role="dialog" aria-modal="true" aria-label=title.clone()
+            on:keydown=move |ev| if ev.key() == "Escape" { open.set(false) }>
+            <div class="lightbox-card icon-sheet">
+                <header class="lightbox-head">
+                    <h2>{title.clone()}</h2>
+                    <button type="button" class="icon-btn lightbox-close" aria-label="Close" on:click=move |_| open.set(false)><crate::icons::Icon name="close" size=20/></button>
+                </header>
+                <p class="hint">"Tap icons to select the ones you don't want, then remove them. Or describe more to add: they're drawn in the same style and size."</p>
+                <Suspense fallback=|| view! { <div class="skeleton"></div> }>
+                    {move || Suspend::new(async move {
+                        let list = icons.await.unwrap_or_default();
+                        view! {
+                            <ul class="icon-grid">{list.into_iter().map(|i| {
+                                let name = i.name.clone();
+                                let n2 = name.clone();
+                                let on = move || picked.with(|p| p.contains(&n2));
+                                view! {
+                                    <li><button type="button" class="icon-cell" class:on=on.clone() aria-pressed=move || on().to_string() title=i.title.clone()
+                                        on:click=move |_| picked.update(|p| if let Some(k) = p.iter().position(|x| x == &name) { p.remove(k); } else { p.push(name.clone()); })>
+                                        <img src=i.svg.clone() alt=i.title.clone()/>
+                                        <span>{i.name.clone()}</span>
+                                        <i class="icon-x" aria-hidden="true"><crate::icons::Icon name="close" size=12/></i>
+                                    </button></li>
+                                }
+                            }).collect_view()}</ul>
+                        }
+                    })}
+                </Suspense>
+                <div class="row-actions">
+                    <button type="button" class="btn ghost small discard" disabled=move || busy.get() || picked.with(|p| p.is_empty()) on:click=remove>
+                        {move || match picked.with(|p| p.len()) { 0 => "Remove selected".to_string(), 1 => "Remove 1 icon".to_string(), n => format!("Remove {n} icons") }}</button>
+                </div>
+                <label class="icon-add">"Add icons (one per line: name: what it shows)"
+                    <textarea rows="3" placeholder="delivery: a delivery van\ngift: a gift box" prop:value=move || more.get() on:input=move |ev| more.set(event_target_value(&ev))></textarea>
+                </label>
+                <div class="row-actions">
+                    <button type="button" class="btn primary small" disabled=move || busy.get() || more.with(|m| m.trim().is_empty()) on:click=add><crate::icons::Icon name="sparkle" size=14/>"Draw these"</button>
+                </div>
+                {move || msg.get().map(|m| view! { <p class="hint" role="status">{m}</p> })}
+            </div>
+        </div>
+    }
+}
+
+/// What the viewer shows for an asset card.
+fn shown_for(c: &AssetCard) -> crate::app::Shown {
+    use crate::app::{Shot, Shown};
+    let final_ = c.status == "final";
+    let picture = c.preview_url.clone().filter(|_| !c.mime.starts_with("image/")).unwrap_or_else(|| c.url.clone());
+    let video = c.mime.starts_with("video/");
+    if c.formats.is_empty() {
+        return Shown {
+            title: c.title.clone(),
+            shots: vec![Shot { label: c.title.clone(), src: if video { c.url.clone() } else { picture }, dark: false, video }],
+            downloads: if final_ { vec![("Download".into(), format!("{}/download", c.url))] } else { vec![] },
+        };
+    }
+    // The lockups, in the order people reach for them.
+    let mut shots = Vec::new();
+    for (want, label) in [("Vector (SVG)", "Main logo"), ("Reversed", "On dark backgrounds"), ("One colour", "One colour"), ("Icon", "Icon")] {
+        if let Some((_, id)) = c.formats.iter().find(|(l, _)| l.starts_with(want)) {
+            shots.push(Shot { label: label.into(), src: format!("/files/asset/{id}"), dark: want == "Reversed", video: false });
+        }
+    }
+    if c.mime.starts_with("image/") && !c.mime.contains("svg") {
+        shots.push(Shot { label: "Original drawing".into(), src: c.url.clone(), dark: false, video: false });
+    }
+    let mut downloads: Vec<(String, String)> = c.formats.iter().map(|(l, id)| (l.clone(), format!("/files/asset/{id}/download"))).collect();
+    downloads.push(("Original drawing".into(), format!("{}/download", c.url)));
+    Shown { title: c.title.clone(), shots, downloads }
 }
 
 const KINDS: &[(&str, &str)] = &[
@@ -404,6 +544,7 @@ pub fn AssetsPanel() -> impl IntoView {
     view! {
         <section class="panel">
             <crate::pages::panels::SectionPlate no="2" title="Assets" lede="Everything we've made. Each piece is checked against your brand first; approve it to make it final."/>
+            <p class="assets-export"><a class="btn ghost small" download="" rel="external" href="/files/assets.zip" title="Every approved file, a folder per kind, with brand.json"><crate::icons::Icon name="download" size=14/>"Download everything (.zip)"</a></p>
             <Suspense fallback=|| ()>
                 {move || Suspend::new(async move {
                     let running = jobs.await.unwrap_or_default();
