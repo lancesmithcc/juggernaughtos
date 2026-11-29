@@ -22,8 +22,15 @@ fn main() {
         std::process::exit(mcp_proxy(&args[2..]));
     }
 
+    #[cfg(target_os = "macos")]
+    adopt_login_path();
+
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    // Opened from Finder there's no terminal: keep the log in ~/Library/Logs.
+    match log_file() {
+        Some(file) => tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::sync::Mutex::new(file)).init(),
+        None => tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init(),
+    }
 
     tauri::Builder::default()
         .setup(|app| {
@@ -35,6 +42,82 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("Juggernaught desktop failed to start");
+}
+
+/// `~/Library/Logs/Juggernaught/desktop.log`, appended to, when stderr isn't a
+/// terminal (the app was opened from Finder or the Dock).
+fn log_file() -> Option<std::fs::File> {
+    use std::io::IsTerminal;
+    if std::io::stderr().is_terminal() {
+        return None;
+    }
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/Juggernaught");
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::OpenOptions::new().create(true).append(true).open(dir.join("desktop.log")).ok()
+}
+
+/// Apps opened from Finder get launchd's minimal PATH, not the one the owner's
+/// shell sets up, so `claude`, `codex` (and the `node` it runs on) and
+/// `whisper-cli` wouldn't be found. Use the login shell's PATH first, then the
+/// current one, then the usual install folders.
+#[cfg(target_os = "macos")]
+fn adopt_login_path() {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut add = |d: PathBuf| {
+        if !d.as_os_str().is_empty() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    if let Some(p) = login_shell_path() {
+        std::env::split_paths(&p).for_each(&mut add);
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        std::env::split_paths(&p).for_each(&mut add);
+    }
+    add("/opt/homebrew/bin".into());
+    add("/usr/local/bin".into());
+    if let Some(home) = std::env::var_os("HOME") {
+        add(PathBuf::from(home).join(".local/bin"));
+    }
+    if let Ok(p) = std::env::join_paths(&dirs) {
+        std::env::set_var("PATH", p);
+    }
+}
+
+/// PATH as an interactive login shell sets it (nvm, Homebrew, ~/.local/bin…).
+/// `None` if the shell fails or takes more than a few seconds.
+#[cfg(target_os = "macos")]
+fn login_shell_path() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    const MARK: &str = "__JUGG_PATH__";
+    let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
+    let mut child = Command::new(shell)
+        .args(["-ilc", &format!("printf '\\n{MARK}%s{MARK}\\n' \"$PATH\"")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // A slow shell profile mustn't hold up the window.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(40)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let start = out.find(MARK)? + MARK.len();
+    let end = start + out[start..].find(MARK)?;
+    Some(out[start..end].to_string()).filter(|p| !p.trim().is_empty())
 }
 
 /// Where the workspace lives: `JUGG_DEV_ROOT` when set (to open an existing

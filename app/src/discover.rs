@@ -18,6 +18,10 @@ type Row = (String, String, i64, String, String, String, Option<String>);
 /// How long the owner waits for the AI before we carry on without it.
 const QUESTIONS_SECS: u64 = 45;
 const BRIEF_SECS: u64 = 50;
+/// Competitor research runs while the owner answers the interview.
+const RESEARCH_SECS: u64 = 150;
+/// How long the directions wait for research that's still running.
+const RESEARCH_WAIT_SECS: u64 = 45;
 
 /// Which kind of AI mark the owner is looking at: "icon" or "full".
 async fn mark_mode(st: &AppState, id: &str) -> String {
@@ -27,6 +31,11 @@ async fn mark_mode(st: &AppState, id: &str) -> String {
 /// One tool-free question to the connected AI. `None` when there's no AI, it
 /// fails, or it's too slow: discovery always has a way forward without it.
 pub(crate) async fn ask_ai(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64) -> Option<String> {
+    ask(st, job, system, prompt, secs, false).await
+}
+
+/// [`ask_ai`], optionally letting the model search the web (research only).
+async fn ask(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64, web: bool) -> Option<String> {
     let provider = st.provider().await;
     if provider.kind() == jugg_ai::ProviderKind::Offline {
         return None;
@@ -34,7 +43,7 @@ pub(crate) async fn ask_ai(st: &AppState, job: &str, system: &str, prompt: &str,
     let dir = st.cfg.data_dir.join("jobs").join(job);
     std::fs::create_dir_all(&dir).ok()?;
     let sandbox = crate::server::cli_sandbox(&st.cfg, &dir);
-    let req = jugg_ai::Completion { system, prompt, cwd: &dir, sandbox: sandbox.as_ref() };
+    let req = jugg_ai::Completion { system, prompt, cwd: &dir, sandbox: sandbox.as_ref(), web };
     let started = std::time::Instant::now();
     let out = match tokio::time::timeout(std::time::Duration::from_secs(secs), provider.complete(req)).await {
         Ok(Ok(t)) => Some(t),
@@ -78,28 +87,55 @@ pub async fn questions(st: &AppState, user: &str, seed: Answers) -> Result<(Stri
         None => vec![],
     };
     let source = if tailored.is_empty() { "standard" } else { "ai" };
-    let mut rest = if tailored.is_empty() { discovery::standard_steps() } else { tailored };
-    rest.push(discovery::mark_step());
+    let rest = if tailored.is_empty() { discovery::standard_steps() } else { tailored };
     let mut all = discovery::seed_steps();
     all.extend(rest.iter().cloned());
     let now = jugg_core::now_unix();
     // One unfinished interview per owner: a restart replaces the last one.
     let _ = sqlx::query("DELETE FROM brand_discoveries WHERE user_id = ? AND status = 'interview'").bind(user).execute(&st.pool).await;
     sqlx::query(
-        "INSERT INTO brand_discoveries (id, user_id, answers_json, round, directions_json, steps_json, questions_source, status, created_at, updated_at) \
-         VALUES (?,?,?,0,'[]',?,?,'interview',?,?)",
+        "INSERT INTO brand_discoveries (id, user_id, answers_json, round, directions_json, steps_json, questions_source, status, research_json, created_at, updated_at) \
+         VALUES (?,?,?,0,'[]',?,?,'interview',?,?,?)",
     )
     .bind(&id)
     .bind(user)
     .bind(serde_json::to_string(&ans).map_err(|e| e.to_string())?)
     .bind(serde_json::to_string(&all).map_err(|e| e.to_string())?)
     .bind(source)
+    .bind(if source == "ai" { "running" } else { "none" })
     .bind(now)
     .bind(now)
     .execute(&st.pool)
     .await
     .map_err(|e| e.to_string())?;
+    // While the owner answers, look into the competition (the same AI, allowed to search).
+    if source == "ai" {
+        let (st2, id2) = (st.clone(), id.clone());
+        tokio::spawn(async move { research(&st2, &id2, &ans).await });
+    }
     Ok((id, rest.into_iter().map(step_view).collect(), source.into()))
+}
+
+/// Research the competition and store what was found ('none' when nothing was).
+async fn research(st: &AppState, id: &str, ans: &Answers) {
+    let (system, prompt) = discovery::research_prompt(ans);
+    let found = ask(st, &format!("discovery-{id}-research"), &system, &prompt, RESEARCH_SECS, true).await.and_then(|r| discovery::parse_research(&r));
+    let json = found.as_ref().and_then(|r| serde_json::to_string(r).ok()).unwrap_or_else(|| "none".into());
+    tracing::info!(discovery = %id, competitors = found.as_ref().map(|r| r.competitors.len()).unwrap_or(0), "discovery: research done");
+    let _ = sqlx::query("UPDATE brand_discoveries SET research_json = ? WHERE id = ?").bind(json).bind(id).execute(&st.pool).await;
+}
+
+/// The research for an interview, waiting a little if it's still running.
+async fn research_for(st: &AppState, id: &str) -> Option<discovery::Research> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(RESEARCH_WAIT_SECS);
+    loop {
+        let v: Option<String> = sqlx::query_scalar("SELECT research_json FROM brand_discoveries WHERE id = ?").bind(id).fetch_optional(&st.pool).await.ok().flatten().flatten();
+        match v.as_deref() {
+            Some("running") if std::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(800)).await,
+            Some(j) => return serde_json::from_str(j).ok(),
+            None => return None,
+        }
+    }
 }
 
 fn data_url(svg: &str) -> String {
@@ -342,6 +378,7 @@ pub async fn start(st: &AppState, user: &str, interview: Option<String>, answers
     for r in &ans.refs {
         let _ = sqlx::query("UPDATE discovery_refs SET note = ? WHERE id = ? AND user_id = ?").bind(&r.note).bind(&r.id).bind(user).execute(&st.pool).await;
     }
+    ans.research = research_for(st, &id).await;
     // The brief: written by the AI when it wrote the questions, else from their own words.
     let brief = if source == "ai" {
         let (system, prompt) = discovery::brief_prompt(&ans, &steps);
@@ -372,9 +409,9 @@ pub async fn start(st: &AppState, user: &str, interview: Option<String>, answers
     .bind(serde_json::to_string(&ds).map_err(|e| e.to_string())?)
     .bind(serde_json::to_string(&previews).map_err(|e| e.to_string())?)
     .bind(serde_json::to_string(&steps).map_err(|e| e.to_string())?)
-    // References are usually whole logos (lettering, badge, illustration), so with
-    // references the AI draws complete logos rather than a bare icon.
-    .bind(if ans.refs.is_empty() { "icon" } else { "full" })
+    // GPT Image always draws the complete logo (lettering too): every option is a
+    // real drawing, never a vector stand-in.
+    .bind("full")
     .bind(now)
     .bind(now)
     .execute(&st.pool)
@@ -431,6 +468,7 @@ pub async fn get(st: &AppState, user: &str, id: &str) -> Result<DiscoveryView, S
         })
         .collect();
     let refs_view: Vec<RefView> = refs(st, &id).await.into_iter().map(|(r, _)| r).collect();
+    let ratings = crate::ratings::for_discovery(st, user, &id).await;
     Ok(DiscoveryView {
         id,
         name: ans.name.clone(),
@@ -442,6 +480,7 @@ pub async fn get(st: &AppState, user: &str, id: &str) -> Result<DiscoveryView, S
         ai: if codex { "codex".into() } else if api { "api".into() } else { "off".into() },
         mark_mode: mode,
         refs: refs_view,
+        ratings,
         brief: ans.brief.as_ref().map(|b| BriefView {
             audience: b.audience.clone(),
             need: b.need.clone(),
@@ -451,6 +490,8 @@ pub async fn get(st: &AppState, user: &str, id: &str) -> Result<DiscoveryView, S
             promise: b.promise.clone(),
             values: b.values.clone(),
             source: b.source.clone(),
+            competitors: b.competitors.iter().map(|c| crate::api::CompetitorView { name: c.name.clone(), look: c.look.clone(), position: c.position.clone() }).collect(),
+            stand_out: b.stand_out.clone(),
         }),
     })
 }
@@ -487,7 +528,21 @@ pub async fn feedback(st: &AppState, user: &str, id: &str, fb: Feedback) -> Resu
     }
     let ans: Answers = serde_json::from_str(&answers).map_err(|e| e.to_string())?;
     let prev: Vec<Direction> = serde_json::from_str(&dirs).map_err(|e| e.to_string())?;
-    let fb = Feedback { note: fb.note.trim().chars().filter(|c| !c.is_control()).take(300).collect(), ..fb };
+    // The swipe ratings steer the round too: the best-liked direction anchors it when
+    // no favourite was hearted, and every note goes into the brief.
+    let rated = crate::ratings::for_discovery(st, user, &id).await;
+    let title = |dir: &str| prev.iter().find(|d| d.id == dir).map(|d| d.title.clone());
+    let mut notes: Vec<String> = rated
+        .iter()
+        .filter(|(_, _, n)| !n.trim().is_empty())
+        .filter_map(|(dir, score, n)| title(dir).map(|t| format!("{} {t}: {}", if *score > 0 { "Liked" } else { "Didn't like" }, n.trim())))
+        .collect();
+    let favourite = fb.favourite.clone().or_else(|| rated.iter().rev().find(|(dir, score, _)| *score > 0 && title(dir).is_some()).map(|(dir, ..)| dir.clone()));
+    let own: String = fb.note.trim().chars().filter(|c| !c.is_control()).take(300).collect();
+    if !own.is_empty() {
+        notes.insert(0, own);
+    }
+    let fb = Feedback { favourite, note: notes.join("; ").chars().take(700).collect(), ..fb };
     let next_round = round as u32 + 1;
     // Nudges stick: the levers they move are the owner's answers from now on.
     let moved = discovery::nudged(&ans, &fb.nudges);
@@ -593,26 +648,31 @@ async fn queue_marks(st: &AppState, user: &str, id: &str, only: Option<String>) 
     Ok(())
 }
 
-/// Make the chosen direction the brand. With `use_mark`, the AI-drawn mark is
-/// traced and set above the name; otherwise the vector concept is adopted.
-pub async fn accept(st: &AppState, user: &str, id: &str, direction: &str, use_mark: bool, dark: bool) -> Result<String, String> {
+/// Make the chosen direction the brand, with its GPT Image logo. Choosing it is
+/// the owner's approval: the palette is re-tuned to the logo's own colours, the
+/// logo becomes the brand logo with every file format made from that one drawing,
+/// and the other drawings from this discovery are discarded.
+pub async fn accept(st: &AppState, user: &str, id: &str, direction: &str, dark: bool) -> Result<String, String> {
     let (id, answers, _round, dirs, _pv, status, _) = load(st, user, id).await?;
     if status != "open" {
         return Err("This discovery is already finished.".into());
     }
     let ans: Answers = serde_json::from_str(&answers).map_err(|e| e.to_string())?;
     let ds: Vec<Direction> = serde_json::from_str(&dirs).map_err(|e| e.to_string())?;
-    let d = ds.iter().find(|d| d.id == direction).ok_or("That direction isn't in this round.")?.clone();
+    let mut d = ds.iter().find(|d| d.id == direction).ok_or("That direction isn't in this round.")?.clone();
     let mode = mark_mode(st, &id).await;
     let full = mode == "full";
-    let mark_asset = if use_mark {
-        let m = marks(st, &id, &mode).await.remove(&d.id).filter(|m| m.status == "done").ok_or("The AI drawing for this direction isn't ready yet.")?;
-        Some(m.url.and_then(|u| u.rsplit('/').next().map(str::to_string)).ok_or("The AI mark is missing.")?)
-    } else {
-        None
-    };
+    let m = marks(st, &id, &mode).await.remove(&d.id).filter(|m| m.status == "done").ok_or("GPT Image is still drawing this logo. Give it a moment, or choose one that's finished.")?;
+    let mark_asset = m.url.and_then(|u| u.rsplit('/').next().map(str::to_string)).ok_or("The logo drawing is missing.")?;
+    let stored: String = sqlx::query_scalar("SELECT storage_path FROM assets WHERE id = ?").bind(&mark_asset).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.ok_or("The logo is no longer in Assets.")?;
+    if stored.contains('/') || stored.contains("..") {
+        return Err("That file can't be read.".into());
+    }
+    let bytes = std::fs::read(st.cfg.assets_dir().join(&stored)).map_err(|e| format!("couldn't read the logo: {e}"))?;
 
-    // 1. Palette, type, voice and logo concept.
+    // 1. Palette (from the logo itself), type and voice.
+    let colours = main_colours(&bytes);
+    discovery::retune_to_logo(&mut d, &colours);
     let base = st.brand.read().await.clone();
     let mut brand = brand_for(&base, &d, &ans);
     // A dark mode version of the same palette, if the owner wants one (or none).
@@ -624,45 +684,49 @@ pub async fn accept(st: &AppState, user: &str, id: &str, direction: &str, use_ma
     let _ = st.site.fonts(&brand).await;
     crate::studio::save_brand(&st.site, &brand).await?;
 
-    // 2. The logo kit.
-    let summary = match mark_asset {
-        None => {
-            let concept = crate::studio::parse_concept(&d.concept).ok_or("Unknown logo type.")?;
-            crate::studio::adopt(&st.site, concept).await?.0
-        }
-        Some(asset) => {
-            let stored: String = sqlx::query_scalar("SELECT storage_path FROM assets WHERE id = ?").bind(&asset).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.ok_or("The AI mark is no longer in Assets.")?;
-            if stored.contains('/') || stored.contains("..") {
-                return Err("That file can't be read.".into());
-            }
-            let bytes = std::fs::read(st.cfg.assets_dir().join(&stored)).map_err(|e| format!("couldn't read the mark: {e}"))?;
+    // 2. The logo and its file set. On any failure the old brand comes back, so a
+    // half-made brand never sticks.
+    let made = async {
+        if full {
+            // The drawing already carries the lettering: it is the one source every format comes from.
+            sqlx::query("UPDATE assets SET status = 'final', discarded_at = NULL WHERE id = ?").bind(&mark_asset).execute(&st.pool).await.map_err(|e| e.to_string())?;
+            Ok::<(String, String), String>((crate::studio::finish_logo(&st.site, user, &mark_asset).await?.0, mark_asset.clone()))
+        } else {
+            // An icon: the name is typeset beside it in the brand font, and that lockup is the source.
             let b2 = brand.clone();
             let lockup = tokio::task::spawn_blocking(move || -> Result<String, String> {
                 let mut settings = vectorverter_core::Preset::Logo.settings();
                 settings.background = vectorverter_core::Background::Knockout;
                 let traced = vectorverter_core::trace_bytes(&bytes, &settings).map_err(|e| format!("couldn't trace the mark: {e}"))?;
                 let trimmed = jugg_print::trim_to_artwork(&traced.svg, 0.02).map_err(|e| e.to_string())?;
-                // A complete AI logo already carries its lettering; an icon gets the
-                // name typeset in the brand font.
-                if full { Ok(trimmed) } else { jugg_print::logo::lockup_with_mark(&b2, &trimmed).map_err(|e| e.to_string()) }
+                jugg_print::logo::lockup_with_mark(&b2, &trimmed).map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| e.to_string())??;
             let preview = jugg_print::logo::preview(&lockup, None, 1000).ok();
-            let lid = crate::studio::store(&st.site, lockup.as_bytes(), "svg", AssetKind::LogoVector, &format!("{} logo source ({})", brand.name, if full { "traced AI logo" } else { "traced mark" }), preview.as_deref(), "final").await?;
-            let (s, _ids) = crate::studio::finish_logo(&st.site, user, &lid).await?;
-            // The intermediate lockup is now the Vector (SVG) file: keep it out of the download list.
-            let _ = sqlx::query("UPDATE assets SET discarded_at = ? WHERE id = ?").bind(jugg_core::now_unix()).bind(&lid).execute(&st.pool).await;
-            // finish_logo clears the concept (it's a drawn logo now); keep the direction's type for the record.
-            let mut b = st.brand.read().await.clone();
-            b.logo.concept = Some(d.concept.clone());
-            crate::studio::save_brand(&st.site, &b).await?;
-            s
+            let lid = crate::studio::store(&st.site, lockup.as_bytes(), "svg", AssetKind::LogoVector, &format!("{} logo", brand.name), preview.as_deref(), "final").await?;
+            // The owner chose it: that is the approval.
+            sqlx::query("UPDATE assets SET status = 'final' WHERE id = ?").bind(&lid).execute(&st.pool).await.map_err(|e| e.to_string())?;
+            Ok((crate::studio::finish_logo(&st.site, user, &lid).await?.0, lid))
+        }
+    }
+    .await;
+    let (summary, source) = match made {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = crate::studio::save_brand(&st.site, &base).await;
+            return Err(format!("Couldn't make the logo files: {e}"));
         }
     };
+    // finish_logo clears the concept (it's a drawn logo now); keep the direction's type for the record.
+    let mut b = st.brand.read().await.clone();
+    b.logo.concept = Some(d.concept.clone());
+    crate::studio::save_brand(&st.site, &b).await?;
     cancel_pending(st, &id).await;
-    sqlx::query("UPDATE brand_discoveries SET status = 'accepted', chosen = ?, updated_at = ? WHERE id = ?")
+    discard_unchosen(st, &id, &source).await;
+    sqlx::query("UPDATE brand_discoveries SET status = 'accepted', chosen = ?, directions_json = ?, updated_at = ? WHERE id = ?")
         .bind(&d.id)
+        .bind(serde_json::to_string(&ds.iter().map(|x| if x.id == d.id { d.clone() } else { x.clone() }).collect::<Vec<_>>()).map_err(|e| e.to_string())?)
         .bind(jugg_core::now_unix())
         .bind(&id)
         .execute(&st.pool)
@@ -670,6 +734,35 @@ pub async fn accept(st: &AppState, user: &str, id: &str, direction: &str, use_ma
         .map_err(|e| e.to_string())?;
     // The business line feeds the agent's context and the starter pages.
     let _ = sqlx::query("UPDATE settings SET value_json = json_set(value_json, '$.what_you_do', ?) WHERE key = 'business'").bind(&ans.what).execute(&st.pool).await;
-    let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, "brand.discovery_accepted", &json!({ "id": id, "direction": d.id, "title": d.title, "ai_mark": use_mark, "mode": mode })).await;
-    Ok(format!("{} is now your brand: {} palette, {} headings, {} logo. {summary}", d.title, d.palette[0].name.to_lowercase(), d.heading_font, d.concept))
+    if !ans.location.is_empty() {
+        let _ = sqlx::query("UPDATE settings SET value_json = json_set(value_json, '$.location', ?) WHERE key = 'business'").bind(&ans.location).execute(&st.pool).await;
+    }
+    let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, "brand.discovery_accepted", &json!({ "id": id, "direction": d.id, "title": d.title, "logo": mark_asset, "mode": mode })).await;
+    let colour = d.palette.iter().find(|s| s.slug == "primary").map(|s| s.name.to_lowercase()).unwrap_or_default();
+    Ok(format!("{} is now your brand: {colour} from your logo, {} headings. {summary}", d.title, d.heading_font))
+}
+
+/// Only the chosen logo stays: every other drawing from this discovery (every
+/// round), and every other logo in Assets with its files, is discarded (the owner
+/// can bring any back from Assets).
+async fn discard_unchosen(st: &AppState, id: &str, keep: &str) {
+    let now = jugg_core::now_unix();
+    let _ = sqlx::query(
+        "UPDATE assets SET discarded_at = ? WHERE id != ? AND discarded_at IS NULL \
+         AND id IN (SELECT h.asset_id FROM discovery_marks m JOIN image_handoffs h ON h.id = m.handoff_id WHERE m.discovery_id = ? AND h.asset_id IS NOT NULL)",
+    )
+    .bind(now)
+    .bind(keep)
+    .bind(id)
+    .execute(&st.pool)
+    .await;
+    let _ = sqlx::query(
+        "UPDATE assets SET discarded_at = ? WHERE discarded_at IS NULL AND kind IN ('logo', 'logo_vector') \
+         AND id != ? AND (parent_id IS NULL OR parent_id != ?)",
+    )
+    .bind(now)
+    .bind(keep)
+    .bind(keep)
+    .execute(&st.pool)
+    .await;
 }

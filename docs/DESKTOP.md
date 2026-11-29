@@ -34,6 +34,13 @@ somewhere else, such as Cloudflare Pages, a static host or a VPS.
 | Forged / old cookie | n/a | Wrong secret (new per launch) | No |
 
 What "native" unlocks today:
+- **No sign-in in the app.** The window is the owner on their own Mac.
+  - Redeeming the claim signs the owner in with a session of method `native` (migration `0022`).
+  - On first run, it also creates the workspace (named "Juggernaught", owner email `owner@juggernaught.localhost`), then opens brand discovery. There's no setup wizard.
+  - Discovery opens by itself only on that first launch (the `onboarding` setting remembers it). After that it's the owner's choice: Brand → **Full Re-Brand** (`/discover?new=1`). Once a brand is chosen, `/discover` without `?new=1` says so instead of starting the quiz.
+  - A window page load without a session gets one renewed in place. `/login` and `/setup` send the window to the workspace. Only GET page loads are redirected, never assets or server functions, and never to `//host`.
+  - A browser on the same port still needs a real session (`native::tests::router_claim_and_policy`).
+  - Anyone signed in to this Mac account can open the app, as with any Mac app. To sign in from a browser too, set a real owner email (`juggernaught owner set-email`) and add a sign-in method in Settings.
 - **Sign-in shortcuts.** The desktop runs `Config::desktop()`: development semantics plus restrictions.
   - Tokenless first-run setup and the on-screen sign-in link (with no mail server) work **only in the app's window**. A browser or another local page on the same port gets the normal behaviour: no link shown, and no hint about whether an email has an account.
 - **No passkeys in the window.** WKWebView needs an Apple entitlement for them (`api::native_host()`). The login and setup pages hide passkeys there, and setup defaults to authenticator + email. In Settings, "Add a passkey" becomes a note pointing to Safari or Chrome. The "add a passkey" prompt after sign-in isn't shown in the window.
@@ -91,7 +98,12 @@ JUGG_DEV_ROOT=$PWD/.jugg-dev cargo run -p juggernaught-desktop
 
 The last command opens your existing development workspace instead of a new one. Stop the dev server first, so two servers don't share one database.
 
-A signed `.app`/`.dmg` needs `cargo install tauri-cli --version '^2' --locked`, then `cargo tauri build` in `desktop/`. `tauri.conf.json` bundles `target/site` as the app's `site/` resource.
+A signed `.app`/`.dmg` needs `cargo install tauri-cli --version '^2' --locked`, then `cargo leptos build --release` and `cargo tauri build` in `desktop/`. `tauri.conf.json` bundles `target/site` as the app's `site/` resource. The bundle lands in `target/release/bundle/macos/Juggernaught.app`; copy it to `/Applications`.
+
+**Opened from Finder or the Dock**:
+- **No shell PATH.** On start, the app takes PATH from your login shell (`$SHELL -ilc`, 4 s limit), then adds `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. That's how it finds `claude`, `codex` (and nvm's `node`) and `whisper-cli`.
+- **Logs.** With no terminal attached, logs go to `~/Library/Logs/Juggernaught/desktop.log`.
+- **Workspace.** It's `~/Library/Application Support/com.genexmarketing.juggernaught`, unless `JUGG_DEV_ROOT` is set.
 
 ## Known gaps
 

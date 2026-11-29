@@ -489,12 +489,35 @@ pub const NATIVE_PERMISSIONS: &str = "camera=(), microphone=(self), geolocation=
 pub async fn auth_gate(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let owner = st.owner_exists.load(Ordering::Relaxed);
+    let signed_in = session_user(&st, req.headers()).await.is_some();
+    let sign_page = matches!(path, "/login" | "/setup");
+    let public = sign_page
+        || matches!(path, "/native/claim" | "/native/voice/transcribe" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
+        || ["/auth/", "/pkg/", "/fonts/", "/brand-fonts/", "/api/", "/files/"].iter().any(|p| path.starts_with(p));
+    // The desktop app's own window never signs in: it's the owner, on their own Mac
+    // (the native cookie can't be had by a browser or a page). Page loads there
+    // renew a missing or expired session; sign-in and setup pages go to the workspace.
+    if req.method() == axum::http::Method::GET && (sign_page || (!public && !signed_in)) && crate::native::is_native(&st, req.headers()) {
+        // Same page again (never `//host`, which a browser reads as another site).
+        let back = req.uri().path_and_query().map(|p| p.to_string()).filter(|p| !sign_page && p.starts_with('/') && !p.starts_with("//") && !p.contains('\\')).unwrap_or_else(|| "/".into());
+        if signed_in {
+            return Redirect::to(&back).into_response();
+        }
+        match crate::native::sign_in(&st, req.headers()).await {
+            Ok(cookie) => {
+                let mut res = Redirect::to(&back).into_response();
+                if let Ok(v) = cookie.parse() {
+                    res.headers_mut().insert(header::SET_COOKIE, v);
+                }
+                return res;
+            }
+            Err(e) => tracing::error!(error = %e, "native sign-in failed"),
+        }
+    }
     if path == "/setup" && owner {
         return Redirect::to("/").into_response();
     }
-    let public = matches!(path, "/login" | "/setup" | "/native/claim" | "/native/voice/transcribe" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
-        || ["/auth/", "/pkg/", "/fonts/", "/brand-fonts/", "/api/", "/files/"].iter().any(|p| path.starts_with(p));
-    if public || session_user(&st, req.headers()).await.is_some() {
+    if public || signed_in {
         return next.run(req).await;
     }
     Redirect::to(if owner { "/login" } else { "/setup" }).into_response()
@@ -550,14 +573,14 @@ pub async fn brand_css(State(st): State<AppState>) -> impl IntoResponse {
     let fam = |s: &str| if s.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-') { s.to_string() } else { String::new() };
     let (h, body) = (fam(&b.typography.heading.family), fam(&b.typography.body.family));
     if !h.is_empty() {
-        css.push_str(&format!(".workspace .bf-h{{font-family:'{h}',\"Archivo\",sans-serif;font-stretch:100%}}"));
+        css.push_str(&format!(".workspace .bf-h{{font-family:'{h}',\"Plus Jakarta Sans\",sans-serif;font-stretch:100%}}"));
     }
     if !body.is_empty() {
-        // The workspace reads in the business's own body font (Archivo stays as the
+        // The workspace reads in the business's own body font (Plus Jakarta Sans stays as the
         // fallback while it loads, and for any letter the brand font lacks).
         css.push_str(&format!(
-            ".workspace{{--font:'{body}',\"Archivo\",ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",sans-serif;font-family:var(--font)}}\
-             .workspace .bf-b{{font-family:'{body}',\"Archivo\",sans-serif;font-stretch:100%}}"
+            ".workspace{{--font:'{body}',\"Plus Jakarta Sans\",ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",sans-serif;font-family:var(--font)}}\
+             .workspace .bf-b{{font-family:'{body}',\"Plus Jakarta Sans\",sans-serif;font-stretch:100%}}"
         ));
     }
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], css)
@@ -901,10 +924,11 @@ async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<Agent
         let _ = out.send(AgentEvent::Done).await;
         return;
     }
+    let taste = crate::ratings::taste(&st).await;
     let req = AgentRequest {
         system: match &tweak {
-            Some(t) => format!("{}\n\n{}", jugg_ai::prompt::system_prompt(&brand, &business.clone().unwrap_or_default()), crate::assets::tweak_context(&st, t).await),
-            None => jugg_ai::prompt::system_prompt(&brand, &business.unwrap_or_default()),
+            Some(t) => format!("{}{taste}\n\n{}", jugg_ai::prompt::system_prompt(&brand, &business.clone().unwrap_or_default()), crate::assets::tweak_context(&st, t).await),
+            None => format!("{}{taste}", jugg_ai::prompt::system_prompt(&brand, &business.unwrap_or_default())),
         },
         history,
         user,

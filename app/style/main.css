@@ -5,15 +5,15 @@
    loading, and until /brand.css (scoped to .workspace) brings in the business's brand. */
 
 @font-face {
-  font-family: "Archivo";
-  src: url("/fonts/Archivo-Variable.woff2") format("woff2");
-  font-weight: 100 900;
-  font-stretch: 62% 125%;
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/PlusJakartaSans-Variable.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: normal;
   font-display: swap;
 }
 
 :root {
-  --font: "Archivo", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   /* Pages */
@@ -67,7 +67,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --ink: #f2f2ef;
     --ink-soft: #b9b9b4;
     --ink-faint: #93938e;
@@ -87,6 +87,26 @@
     --shadow-2: 0 18px 40px -16px rgb(0 0 0 / 0.7), 0 2px 6px rgb(0 0 0 / 0.4);
   }
 }
+/* The same, when the owner picks dark with the switch. */
+:root[data-theme="dark"] {
+    --ink: #f2f2ef;
+    --ink-soft: #b9b9b4;
+    --ink-faint: #93938e;
+    --surface: #151515;
+    --surface-sunk: #0f0f0f;
+    --raised: #1c1c1c;
+    --line: #2d2d2b;
+    --line-strong: #444441;
+    --rail: #000000;
+    --rail-line: #222222;
+    --primary: var(--brand-text-dark);
+    --primary-ink: #111111;
+    --primary-soft: color-mix(in srgb, var(--brand) 18%, var(--surface));
+    --ok: #5cc28a;
+    --warn: #e0a64b;
+    --err: #ff8a80;
+    --shadow-2: 0 18px 40px -16px rgb(0 0 0 / 0.7), 0 2px 6px rgb(0 0 0 / 0.4);
+  }
 
 /* Derived tokens resolve where they're declared, so the workspace re-derives them
    from the brand that /brand.css sets on it. */
@@ -95,16 +115,23 @@
   --primary-soft: color-mix(in srgb, var(--brand) 16%, var(--surface));
 }
 @media (prefers-color-scheme: dark) {
-  .workspace {
+  :root:not([data-theme="light"]) .workspace {
     --primary: var(--brand-text-dark);
     --primary-soft: color-mix(in srgb, var(--brand) 18%, var(--surface));
   }
 }
+/* The same, when the owner picks dark with the switch. */
+:root[data-theme="dark"] .workspace {
+    --primary: var(--brand-text-dark);
+    --primary-soft: color-mix(in srgb, var(--brand) 18%, var(--surface));
+  }
 
 /* ------------------------------------------------------------ base and browser surfaces */
 *, *::before, *::after { box-sizing: border-box; }
 html, body { height: 100%; }
 html { color-scheme: light dark; }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 body {
   margin: 0;
   font-family: var(--font);
@@ -143,7 +170,9 @@ h1, h2, h3 { text-wrap: balance; }
 .mark-link:hover { text-decoration: none; }
 .mark { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r); background: var(--brand); color: var(--brand-ink); font-weight: 800; }
 .wordmark { font-weight: 750; font-stretch: 112%; font-size: 16px; line-height: 1.2; letter-spacing: -0.005em; overflow-wrap: anywhere; }
-.mark-img { width: 72px; height: 72px; border-radius: calc(var(--r) * 2); display: block; flex: none; background: #fff; object-fit: contain; padding: 6px; box-shadow: 0 2px 10px rgb(0 0 0 / .25); }
+/* The business's own logo: bare (no plate), as wide as the column allows. */
+.mark-link:has(.mark-img) { flex: 1; align-self: stretch; align-items: stretch; }
+.mark-img { display: block; flex: none; width: 100%; height: auto; max-height: 180px; object-fit: contain; object-position: left center; }
 .mark-logo { display: block; width: 56px; height: 56px; flex: none; color: var(--rail-ink); }
 
 .new-chat {
@@ -173,7 +202,13 @@ h1, h2, h3 { text-wrap: balance; }
 .nav-note { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #e0a64b; }
 .nav-note::before { content: ""; width: 7px; height: 7px; background: currentColor; }
 .nav-item[aria-current="page"] .nav-note { color: var(--brand-ink); }
-.sidebar-foot { margin-top: auto; padding: calc(var(--g) * 2) calc(var(--g) * 2.5) 0; }
+.sidebar-foot { margin-top: auto; padding: calc(var(--g) * 2) calc(var(--g) * 2.5) 0; display: flex; align-items: center; gap: 10px; }
+/* Light/dark switch: bottom left (sidebar foot; fixed on full-screen pages). */
+.theme-switch { flex: none; display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border-radius: 50%; cursor: pointer;
+  border: 1.5px solid currentColor; background: transparent; color: inherit; opacity: .8; transition: opacity var(--fast) var(--ease), transform var(--base) var(--spring); }
+.theme-switch:hover { opacity: 1; transform: rotate(-12deg); }
+.sidebar .theme-switch { color: var(--rail-ink); }
+.discover > .theme-switch { position: fixed; left: 16px; bottom: 16px; z-index: 5; color: var(--ink); background: var(--surface); }
 .pill {
   display: inline-flex; align-items: center; gap: 8px;
   padding: 5px 10px; border-radius: 2px;
@@ -448,27 +483,33 @@ input::placeholder, textarea::placeholder { color: var(--ink-faint); }
 .primary-method { border-color: var(--ink); }
 
 /* ------------------------------------------------------------ sign-in, setup, loading: Juggernaught's own manual */
-/* The manual's cover: Juggernaught's own green plate, the page title set on it,
-   the form on the white page below. Always Juggernaught, never the business's brand. */
-.setup { min-height: 100vh; min-height: 100dvh; background: var(--surface); }
+/* The manual's cover: a charcoal plate with Juggernaught's mark, the form on the
+   page below. Black and white: the only colour comes later, from the business's brand. */
+/* One continuous charcoal surface (no band, no rule), white type and icons. */
+.setup { min-height: 100vh; min-height: 100dvh; color-scheme: dark;
+  --ink: #ffffff; --ink-soft: #c9c9c4; --ink-faint: #9d9d98; --surface: #1c1c1b; --surface-sunk: #151514; --raised: #242423;
+  --line: #333331; --line-strong: #4b4b48; background: var(--surface); color: var(--ink); }
 .setup-card { position: relative; width: 100%; padding-top: 220px; }
 .setup-head {
   position: absolute; inset: 0 0 auto 0; height: 220px;
   display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
-  padding: 24px var(--inset); background: #9fcf6b; color: #111111;
+  padding: 24px var(--inset); background: transparent; color: #ffffff;
 }
-.setup-head::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: #111111; transform-origin: left; animation: rule-draw 700ms var(--ease) 80ms both; }
-.setup-head .mark-logo { width: 56px; height: 56px; filter: brightness(0) saturate(100%); opacity: 0.88; }
-.setup-head .pill { background: transparent; border-color: rgb(0 0 0 / 0.35); color: #111111; }
+.setup-head::after { display: none; content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: #000000; transform-origin: left; animation: rule-draw 700ms var(--ease) 80ms both; }
+.setup-head .mark-logo { width: 56px; height: 56px; filter: brightness(0) invert(1); }
+.setup-head .pill { background: transparent; border-color: rgb(255 255 255 / 0.45); color: #ffffff; }
 .steps { display: flex; gap: 4px; list-style: none; margin: 0; padding: 0; }
-.steps li { width: 26px; height: 4px; border-radius: 1px; background: rgb(0 0 0 / 0.2); transition: background var(--base) var(--ease), width var(--slow) var(--ease); }
-.steps li.done { background: rgb(0 0 0 / 0.5); }
-.steps li.current { background: #111111; width: 42px; }
+.steps li { width: 26px; height: 4px; border-radius: 1px; background: rgb(255 255 255 / 0.2); transition: background var(--base) var(--ease), width var(--slow) var(--ease); }
+.steps li.done { background: rgb(255 255 255 / 0.5); }
+.steps li.current { background: #ffffff; width: 42px; }
+/* No green on these pages either. */
+.setup { --brand: var(--ink); --brand-ink: var(--surface); --brand-text: var(--ink); --primary: var(--ink-soft); --primary-ink: var(--surface);
+  --primary-soft: color-mix(in srgb, var(--ink) 10%, var(--surface)); }
 .setup-body { padding: calc(var(--g) * 4) var(--inset) 8px; max-width: calc(620px + 2 * var(--inset)); min-height: 340px; }
 .setup-card.narrow .setup-body { max-width: calc(480px + 2 * var(--inset)); }
 .setup-title {
   position: absolute; top: 120px; left: var(--inset); right: var(--inset); margin: 0;
-  color: #111111; font-size: clamp(34px, 5vw, 64px); font-weight: 800; font-stretch: 125%; letter-spacing: -0.03em; line-height: 0.98;
+  color: #ffffff; font-size: clamp(34px, 5vw, 64px); font-weight: 800; font-stretch: 125%; letter-spacing: -0.03em; line-height: 0.98;
 }
 .setup-foot { display: flex; justify-content: space-between; gap: 12px; padding: 18px var(--inset) 40px; max-width: calc(620px + 2 * var(--inset)); }
 .setup-foot.end { justify-content: flex-end; }
@@ -997,7 +1038,7 @@ html.went .parade-item { animation: deal 560ms var(--spring) calc(var(--i, 0) * 
 .site-url:hover .icon { transform: rotate(180deg); }
 
 /* Sign-in cover: what Juggernaught makes, drawn across the green plate. */
-.cover-art { position: absolute; right: var(--inset); bottom: 22px; display: flex; gap: clamp(6px, 1.4vw, 18px); color: #111111; }
+.cover-art { position: absolute; right: var(--inset); bottom: 22px; display: flex; gap: clamp(6px, 1.4vw, 18px); color: #ffffff; }
 .cover-art { visibility: hidden; }
 .hydrated .cover-art { visibility: visible; }
 .cover-art span { display: block; }
@@ -1006,16 +1047,21 @@ html.went .parade-item { animation: deal 560ms var(--spring) calc(var(--i, 0) * 
 .cover-art span:hover .icon { transform: rotate(-8deg) translateY(-4px); }
 .hydrated .cover-art .spot { animation: register 800ms var(--spring) calc(var(--i, 0) * 120ms + 900ms) both; }
 .hydrated .cover-art .ink { stroke-dasharray: 1; animation: draw 1200ms var(--ease) calc(var(--i, 0) * 120ms + 160ms) both; }
-.cover-art .spot { fill: #3b6b1f; opacity: 0.35; transform: translate(2px, 2px); }
+.cover-art .spot { fill: #ffffff; opacity: 0.18; transform: translate(2px, 2px); }
 @media (max-width: 640px) { .cover-art { display: none; } }
 
 /* Dark pages: spots print in the brand's light twin, strongly enough to read as two-tone. */
 @media (prefers-color-scheme: dark) {
-  .workspace .icon .spot { fill: color-mix(in srgb, var(--primary) 68%, transparent); }
-  .workspace .sidebar .icon .spot { fill: color-mix(in srgb, var(--brand-text-dark) 75%, transparent); }
-  .workspace .nav-item[aria-current="page"] .icon .spot { fill: color-mix(in srgb, var(--brand-ink) 24%, transparent); }
-  .workspace .plate-art .spot { fill: currentColor; }
+  :root:not([data-theme="light"]) .workspace .icon .spot { fill: color-mix(in srgb, var(--primary) 68%, transparent); }
+  :root:not([data-theme="light"]) .workspace .sidebar .icon .spot { fill: color-mix(in srgb, var(--brand-text-dark) 75%, transparent); }
+  :root:not([data-theme="light"]) .workspace .nav-item[aria-current="page"] .icon .spot { fill: color-mix(in srgb, var(--brand-ink) 24%, transparent); }
+  :root:not([data-theme="light"]) .workspace .plate-art .spot { fill: currentColor; }
 }
+/* The same, when the owner picks dark with the switch. */
+:root[data-theme="dark"] .workspace .icon .spot { fill: color-mix(in srgb, var(--primary) 68%, transparent); }
+:root[data-theme="dark"] .workspace .sidebar .icon .spot { fill: color-mix(in srgb, var(--brand-text-dark) 75%, transparent); }
+:root[data-theme="dark"] .workspace .nav-item[aria-current="page"] .icon .spot { fill: color-mix(in srgb, var(--brand-ink) 24%, transparent); }
+:root[data-theme="dark"] .workspace .plate-art .spot { fill: currentColor; }
 
 /* ================================================================ brand discovery
    A this-or-that interview on chunky levers and cards, then five directions.
@@ -1026,7 +1072,11 @@ html.went .parade-item { animation: deal 560ms var(--spring) calc(var(--i, 0) * 
 .disc-shell { max-width: 1180px; margin: 0 auto; padding: 18px var(--inset) 96px; }
 .disc-top { display: flex; align-items: center; gap: 18px; margin-bottom: clamp(24px, 6vh, 64px); }
 .disc-exit img { display: block; filter: brightness(0) saturate(100%); opacity: .85; }
-@media (prefers-color-scheme: dark) { .disc-exit img { filter: brightness(0) invert(1); } }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .disc-exit img { filter: brightness(0) invert(1); }
+}
+/* The same, when the owner picks dark with the switch. */
+:root[data-theme="dark"] .disc-exit img { filter: brightness(0) invert(1); }
 .disc-lights { list-style: none; display: flex; gap: 6px; margin: 0 auto 0 0; padding: 0; }
 .disc-lights li { width: 12px; height: 12px; background: var(--line); box-shadow: inset 0 -2px 0 rgb(0 0 0 / .12); transition: background var(--base) var(--ease), transform var(--base) var(--spring); }
 .disc-lights li.lit { background: var(--brand); }
@@ -1154,9 +1204,19 @@ html.went .brief-grid div { animation: deal var(--slow) var(--spring) calc(var(-
 .dir-plate { position: relative; display: grid; place-items: center; aspect-ratio: 16 / 10; background: var(--paper); border-radius: var(--r); overflow: hidden; }
 .dir-plate img { position: absolute; inset: 12% 10%; width: 80%; height: 76%; object-fit: contain; }
 .dir-plate .dir-mark { inset: 4%; width: 92%; height: 92%; mix-blend-mode: multiply; }
-.dir-flip { position: absolute; right: 8px; bottom: 8px; display: flex; border: 1.5px solid var(--dink); border-radius: var(--r); overflow: hidden; background: var(--paper); }
-.dir-flip button { border: 0; background: transparent; color: var(--dink); font: 600 12px/1 var(--font); padding: 6px 9px; cursor: pointer; }
-.dir-flip button[aria-pressed="true"] { background: var(--dink); color: var(--paper); }
+/* While GPT Image draws: a pen at work, never a stand-in logo. */
+.dir-wait { display: grid; gap: 10px; place-items: center; padding: 16px; text-align: center; color: var(--dink); }
+.dir-wait p { margin: 0; font: 600 13px/1.35 var(--font); opacity: .8; max-width: 30ch; }
+.dir-wait.bad p { color: var(--err); opacity: 1; }
+.drawing { position: relative; display: flex; gap: 8px; }
+.drawing i { width: 12px; height: 12px; border-radius: 50%; background: var(--dink); animation: draw-dot 1.2s var(--ease) infinite; }
+.drawing i:nth-child(2) { animation-delay: .15s; }
+.drawing i:nth-child(3) { animation-delay: .3s; }
+@keyframes draw-dot { 0%, 100% { transform: translateY(0) scale(.7); opacity: .35; } 40% { transform: translateY(-8px) scale(1); opacity: 1; } }
+.dir-plate:has(.dir-wait:not(.bad))::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / .45) 50%, transparent 70%) 0 0 / 200% 100%; animation: shimmer 1.6s linear infinite; pointer-events: none; }
+.ctx.skel::after { content: ""; position: absolute; inset: 28% 22%; border-radius: 999px; background: color-mix(in srgb, var(--dink) 12%, transparent); }
+.ctx.sign.skel::after { background: color-mix(in srgb, var(--paper) 22%, transparent); }
+@media (prefers-reduced-motion: reduce) { .drawing i, .dir-plate::after { animation: none !important; } }
 .dir-badge { position: absolute; left: 8px; top: 8px; display: inline-flex; align-items: center; gap: 8px; font: 700 12px/1 var(--font); padding: 6px 9px; border-radius: var(--r); background: var(--dink); color: var(--paper); }
 .dir-badge.bad { background: var(--err); color: #fff; }
 .dir-head { display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: baseline; }
@@ -1234,8 +1294,10 @@ html.went .brief-grid div { animation: deal var(--slow) var(--spring) calc(var(-
   .brief { padding: 18px 16px 14px; }
 }
 @media (prefers-color-scheme: dark) {
-  .lever-knob { --hw: #0a0a0a; }
+  :root:not([data-theme="light"]) .lever-knob { --hw: #0a0a0a; }
 }
+/* The same, when the owner picks dark with the switch. */
+:root[data-theme="dark"] .lever-knob { --hw: #0a0a0a; }
 @media (prefers-reduced-motion: reduce) {
   .lever-knob, .pole, .pick, .dir { transition: none; }
   .dir, .pick, .press i, .confetti i, .heart[aria-pressed="true"], .quill i, .say-chip, .disc-tailor, .brief, .brief-grid div { animation: none !important; }
@@ -1256,6 +1318,79 @@ html.went .brief-grid div { animation: deal var(--slow) var(--spring) calc(var(-
 .seg button[aria-checked="true"] span { color: var(--brand-ink); }
 .mark-progress { margin: 0; min-height: 1.4em; font-size: 14px; color: var(--ink-soft); }
 .mark-progress.bad { color: var(--err); min-height: 0; max-width: 62ch; }
+.mark-progress a { color: inherit; font-weight: 700; }
+.starting-point { display: flex; gap: 8px; align-items: flex-start; margin: 0 0 10px; max-width: 62ch; padding: 10px 14px; border-radius: 999px; background: var(--surface-sunk); font-size: 14px; line-height: 1.4; }
+.starting-point .icon { flex: none; margin-top: 2px; }
+.view-switch { margin-top: 14px; border-radius: 999px; }
+.view-switch button { display: inline-flex; align-items: center; gap: 8px; padding: 9px 18px; }
+.view-switch button strong { font-size: 14px; }
+
+/* Competitors, in the brief */
+.rivals { display: grid; gap: 8px; margin: 4px 0 12px; }
+.rivals ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 8px; }
+.rivals li { display: grid; gap: 3px; padding: 10px 12px; border: 1.5px solid var(--line-strong); border-radius: var(--r); font-size: 13px; line-height: 1.4; }
+.rivals li strong { font-size: 14px; }
+.rivals li span { color: var(--ink-soft); }
+.rivals-out { margin: 0; font-size: 14px; }
+
+/* The swipe deck */
+.deck { display: grid; justify-items: center; gap: 14px; margin: 8px auto 28px; max-width: 520px; outline: none; }
+.deck:focus-visible { outline: 3px solid var(--ink); outline-offset: 8px; border-radius: var(--r-lg); }
+.deck-count { font: 700 13px/1 var(--mono); letter-spacing: .08em; color: var(--ink-soft); }
+.deck-card { position: relative; width: 100%; touch-action: pan-y; user-select: none; cursor: grab; transform: translateX(var(--dx, 0)) rotate(var(--rot, 0)); transition: transform 180ms var(--ease); }
+.deck-card:active { cursor: grabbing; transition: none; }
+.deck-card .dir { animation: none; }
+.deck-card .dir:hover { transform: none; }
+.deck-card.leaving-right { transform: translateX(140%) rotate(18deg); opacity: 0; transition: transform 280ms var(--ease), opacity 280ms var(--ease); }
+.deck-card.leaving-left { transform: translateX(-140%) rotate(-18deg); opacity: 0; transition: transform 280ms var(--ease), opacity 280ms var(--ease); }
+.deck-stamp { position: absolute; top: 22px; z-index: 3; padding: 6px 14px; border: 3px solid currentColor; border-radius: 999px; font: 900 22px/1 var(--font); letter-spacing: .08em; text-transform: uppercase; background: var(--raised); pointer-events: none; }
+.deck-stamp.yes { left: 22px; color: var(--ink); opacity: var(--yes, 0); transform: rotate(-12deg); }
+.deck-stamp.no { right: 22px; color: var(--ink-soft); opacity: var(--no, 0); transform: rotate(12deg); }
+/* The card is tall: the decision stays in reach at the bottom of the window. */
+.deck-actions { position: sticky; bottom: 14px; z-index: 4; display: flex; align-items: center; justify-content: center; gap: 18px; padding: 8px 14px; border-radius: 999px; background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(6px); }
+.deck-note { position: sticky; bottom: 14px; z-index: 4; box-shadow: 6px 6px 0 var(--ink); }
+.deck-actions .hint { font-size: 13px; }
+.deck-btn { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; border: 2px solid var(--ink); background: var(--raised); color: var(--ink); cursor: pointer; box-shadow: 4px 4px 0 var(--ink); transition: transform var(--fast) var(--spring), box-shadow var(--fast) var(--ease); }
+.deck-btn:hover { transform: translate(-1px, -2px) scale(1.04); box-shadow: 5px 6px 0 var(--ink); }
+.deck-btn:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--ink); }
+.deck-btn.yes { background: var(--ink); color: var(--surface); }
+.deck-btn.yes svg { fill: currentColor; }
+.deck-btn:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+.deck-note { display: grid; gap: 8px; width: 100%; padding: 16px; border: 2px solid var(--ink); border-radius: var(--r-lg); background: var(--raised); animation: disc-rise 260ms var(--spring) both; }
+.deck-note label { font: 800 18px/1.2 var(--font); }
+.deck-note .disc-actions { margin-top: 4px; }
+.deck-end { display: grid; gap: 12px; width: 100%; padding: 22px; border: 2px solid var(--ink); border-radius: var(--r-lg); background: var(--raised); box-shadow: 6px 6px 0 var(--ink); }
+.deck-end h2 { margin: 0; font: 800 28px/1.1 var(--font); }
+.deck-liked { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.deck-liked li { display: grid; grid-template-columns: 64px 1fr auto; gap: 12px; align-items: center; }
+.deck-thumb { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; overflow: hidden; background: var(--paper, var(--surface)); border: 1.5px solid var(--line-strong); }
+.deck-thumb img { width: 88%; height: 88%; object-fit: contain; mix-blend-mode: multiply; }
+.cf-mark { display: block; width: 160px; height: 160px; margin: 0 auto 12px; object-fit: contain; border-radius: 50%; background: var(--surface); border: 1.5px solid var(--line-strong); }
+@media (max-width: 520px) { .deck-liked li { grid-template-columns: 52px 1fr; } .deck-liked li .btn { grid-column: 1 / -1; } .deck-thumb { width: 52px; height: 52px; } }
+@media (prefers-reduced-motion: reduce) { .deck-card, .deck-card.leaving-right, .deck-card.leaving-left { transition: opacity 200ms linear; } }
+
+/* High / low ratings */
+.rate { display: grid; gap: 6px; flex: 1 1 100%; }
+.rate-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rate-label { font: 700 11px/1 var(--font); letter-spacing: .1em; text-transform: uppercase; color: var(--ink-soft); margin-right: 2px; }
+.rate-btn { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; border: 1.5px solid var(--line-strong); background: var(--raised); color: var(--ink); cursor: pointer; transition: transform var(--fast) var(--spring), background var(--fast) var(--ease); }
+.rate-btn:hover { transform: scale(1.08); border-color: var(--ink); }
+.rate-btn[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.rate-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.rate-edit { border: 0; background: none; padding: 2px 4px; font: 500 13px/1.3 var(--font); color: var(--ink-soft); text-align: left; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rate-note { display: flex; gap: 6px; align-items: flex-end; flex-wrap: wrap; }
+.rate-note label { display: grid; gap: 4px; flex: 1 1 200px; font: 600 13px/1.2 var(--font); }
+.rate-note input { font-size: 14px; padding: 7px 10px; }
+.rate-saved { font-size: 12px; color: var(--ink-soft); }
+.dir-foot .rate { order: -1; }
+
+/* A logo's file formats, on its one card */
+.formats { position: relative; }
+.formats summary { list-style: none; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.formats summary::-webkit-details-marker { display: none; }
+.formats ul { position: absolute; z-index: 5; left: 0; top: calc(100% + 4px); min-width: 230px; list-style: none; margin: 0; padding: 6px; border: 1.5px solid var(--ink); border-radius: var(--r); background: var(--raised); box-shadow: 4px 4px 0 var(--ink); display: grid; gap: 2px; }
+.formats a { display: block; padding: 7px 10px; border-radius: calc(var(--r) - 2px); color: var(--ink); text-decoration: none; font-size: 13px; }
+.formats a:hover, .formats a:focus-visible { background: var(--surface-sunk); }
 .dir-byhand { display: grid; gap: 8px; padding: 12px; border-radius: var(--r); background: var(--surface-sunk); }
 .byhand-why { margin: 0; font-size: 13px; color: var(--ink-soft); }
 .byhand-row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
@@ -1300,6 +1435,9 @@ html.went .brief-grid div { animation: deal var(--slow) var(--spring) calc(var(-
 .discover .pick.on .icon .spot { fill: var(--surface); }
 .discover .press i, .discover .confetti i { box-shadow: none; }
 .discover .disc-sound { box-shadow: none; }
+.disc-connect .intelligence { margin: 4px 0 14px; }
+.discover .provider-status .dot { border-radius: 50%; }
+.discover .provider-status[data-ready="true"] .dot { background: var(--ink); }
 .discover .disc-sound:active { box-shadow: none; }
 
 /* ------------------------------------------------------------ tweaks, rename, search */

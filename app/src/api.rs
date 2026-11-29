@@ -16,6 +16,10 @@ pub struct Overview {
     /// Go live has a step waiting on the owner.
     #[serde(default)]
     pub go_live_needs_you: bool,
+    /// Show the light/dark switch: until a brand is chosen, and after that only
+    /// when the brand has a dark version (otherwise pages stay light).
+    #[serde(default)]
+    pub theme_switch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -56,6 +60,14 @@ pub struct AssetCard {
     /// An image the owner added that doesn't say where it's from yet.
     #[serde(default)]
     pub needs_rights: bool,
+    /// A logo's file set: (format label, asset id), all made from this one approved logo.
+    #[serde(default)]
+    pub formats: Vec<(String, String)>,
+    /// The owner's rating: 1 high, -1 low, 0 not rated; with their note.
+    #[serde(default)]
+    pub score: i8,
+    #[serde(default)]
+    pub score_note: String,
 }
 
 /// What to do when posting an AI-made file by hand (shown on its card).
@@ -643,12 +655,16 @@ pub async fn get_overview() -> Result<Overview, ServerFnError> {
     let signed_in = ctx::user(&st).await.is_ok();
     let brand = st.brand.read().await.name.clone();
     if !signed_in {
-        return Ok(Overview { business: brand, has_logo: false, setup_complete, signed_in, provider: String::new(), provider_ready: false, suggestions: vec![], go_live_needs_you: false });
+        return Ok(Overview { business: brand, has_logo: false, setup_complete, signed_in, provider: String::new(), provider_ready: false, suggestions: vec![], go_live_needs_you: false, theme_switch: false });
     }
     let provider = st.provider().await;
     let provider_ready = provider.health().await.is_ok();
-    let has_logo = st.brand.read().await.logo.mark_asset.is_some();
+    let (has_logo, has_dark) = {
+        let b = st.brand.read().await;
+        (b.logo.mark_asset.is_some(), !b.dark.is_empty())
+    };
     Ok(Overview {
+        theme_switch: !has_logo || has_dark,
         business: brand,
         has_logo,
         setup_complete,
@@ -1452,6 +1468,19 @@ pub struct DiscoveryAnswers {
     pub refs: Vec<(String, String)>,
     #[serde(default)]
     pub refs_note: String,
+    /// Where they trade (town, region or "online"): steers the competitor research.
+    #[serde(default)]
+    pub location: String,
+}
+
+/// A competitor the research found.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CompetitorView {
+    pub name: String,
+    #[serde(default)]
+    pub look: String,
+    #[serde(default)]
+    pub position: String,
 }
 
 /// The strategy brief written from the interview.
@@ -1466,6 +1495,11 @@ pub struct BriefView {
     pub values: Vec<String>,
     /// ai | answers
     pub source: String,
+    /// Who they're up against, and how the brand stands apart.
+    #[serde(default)]
+    pub competitors: Vec<CompetitorView>,
+    #[serde(default)]
+    pub stand_out: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1545,6 +1579,9 @@ pub struct DiscoveryView {
     /// The owner's design references (image URLs and notes).
     #[serde(default)]
     pub refs: Vec<RefView>,
+    /// The owner's swipe ratings: (direction id, 1 | -1, note).
+    #[serde(default)]
+    pub ratings: Vec<(String, i8, String)>,
 }
 
 /// A design reference the owner shared.
@@ -1581,14 +1618,17 @@ pub async fn set_dark_mode(on: bool) -> Result<BrandView, ServerFnError> {
 
 /// The opening questions, plus what we already know (name, what they do) to prefill.
 #[server]
-pub async fn discovery_start_info() -> Result<(Vec<StepView>, String, String, Option<String>), ServerFnError> {
+pub async fn discovery_start_info() -> Result<(Vec<StepView>, String, String, Option<String>, bool), ServerFnError> {
     let st = ctx::state()?;
     let user = ctx::user(&st).await?;
     let steps = jugg_brand::discovery::seed_steps().into_iter().map(crate::discover::step_view).collect();
     let b = st.brand.read().await.clone();
     let what: Option<String> = jugg_db::sqlx::query_scalar("SELECT json_extract(value_json, '$.what_you_do') FROM settings WHERE key = 'business'").fetch_optional(&st.pool).await.ok().flatten().flatten();
     let name = if b.name == "Juggernaught" { String::new() } else { b.name.clone() };
-    Ok((steps, name, what.or(b.tagline).unwrap_or_default(), crate::discover::latest(&st, &user).await))
+    // A brand already chosen: the quiz runs again only as a Full Re-Brand.
+    let accepted: i64 = jugg_db::sqlx::query_scalar("SELECT count(*) FROM brand_discoveries WHERE status = 'accepted'").fetch_one(&st.pool).await.unwrap_or(0);
+    let has_brand = accepted > 0 || b.logo.primary_asset.is_some();
+    Ok((steps, name, what.or(b.tagline).unwrap_or_default(), crate::discover::latest(&st, &user).await, has_brand))
 }
 
 #[cfg(feature = "ssr")]
@@ -1604,6 +1644,9 @@ fn answers_in(a: DiscoveryAnswers) -> jugg_brand::discovery::Answers {
         // Colours are filled in by the server from the stored images.
         refs: a.refs.into_iter().map(|(id, note)| jugg_brand::discovery::Reference { id, note, colours: vec![] }).collect(),
         refs_note: a.refs_note,
+        location: a.location,
+        // Set by the server from its own research, never by the browser.
+        research: None,
     }
 }
 
@@ -1653,9 +1696,19 @@ pub async fn set_discovery_mark_mode(id: String, mode: String) -> Result<Discove
     crate::discover::set_mode(&st, &user, &id, &mode).await.map_err(ServerFnError::new)
 }
 
+/// Rate something Juggernaught made, high (1) or low (-1), with a note on what's
+/// good or what isn't; 0 clears it. `target` is "asset:<id>" or
+/// "direction:<discovery>:<direction>".
 #[server]
-pub async fn accept_discovery(id: String, direction: String, use_mark: bool, dark: bool) -> Result<String, ServerFnError> {
+pub async fn rate(target: String, score: i8, note: String) -> Result<(), ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::ratings::rate(&st, &user, &target, score, &note).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn accept_discovery(id: String, direction: String, dark: bool) -> Result<String, ServerFnError> {
     let st = ctx::state()?;
     let user = ctx::owner(&st).await?;
-    crate::discover::accept(&st, &user, &id, &direction, use_mark, dark).await.map_err(ServerFnError::new)
+    crate::discover::accept(&st, &user, &id, &direction, dark).await.map_err(ServerFnError::new)
 }

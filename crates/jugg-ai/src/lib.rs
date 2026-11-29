@@ -119,6 +119,9 @@ pub struct Completion<'a> {
     pub prompt: &'a str,
     pub cwd: &'a std::path::Path,
     pub sandbox: Option<&'a cli::CliSandbox>,
+    /// Let the model search the web (read-only search, no fetching, no other tools).
+    /// Only for research questions; providers without search answer from what they know.
+    pub web: bool,
 }
 
 /// Used until the owner connects a provider in the setup wizard.

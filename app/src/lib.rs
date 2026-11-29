@@ -35,6 +35,8 @@ pub mod native;
 #[cfg(feature = "ssr")]
 pub mod provenance;
 #[cfg(feature = "ssr")]
+pub mod ratings;
+#[cfg(feature = "ssr")]
 pub mod routes;
 #[cfg(feature = "ssr")]
 pub mod speech;

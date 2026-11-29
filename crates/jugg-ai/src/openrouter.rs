@@ -18,16 +18,8 @@ impl OpenRouter {
     pub fn new(api_key: SecretString, model: impl Into<String>) -> Self {
         Self { api_key, model: model.into(), base_url: "https://openrouter.ai/api/v1".into(), http: reqwest::Client::new() }
     }
-}
 
-#[async_trait]
-impl ChatBackend for OpenRouter {
-    async fn complete(&self, messages: &[Value], tools: &[Value]) -> Result<ChatTurn, AiError> {
-        let mut body = json!({ "model": self.model, "messages": messages });
-        // Some upstreams reject an empty tool list: leave it out entirely.
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
+    async fn send_completion(&self, body: Value) -> Result<ChatTurn, AiError> {
         let resp: Value = self
             .http
             .post(format!("{}/chat/completions", self.base_url))
@@ -58,6 +50,26 @@ impl ChatBackend for OpenRouter {
             output_tokens: resp["usage"]["completion_tokens"].as_u64().unwrap_or(0),
         })
     }
+}
+
+fn request_body(model: &str, messages: &[Value], tools: &[Value], web: bool) -> Value {
+    let mut body = json!({ "model": model, "messages": messages });
+    // Some upstreams reject an empty tool list: leave it out entirely.
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    if web {
+        // The plugin supports models without tool calling.
+        body["plugins"] = json!([{ "id": "web" }]);
+    }
+    body
+}
+
+#[async_trait]
+impl ChatBackend for OpenRouter {
+    async fn complete(&self, messages: &[Value], tools: &[Value]) -> Result<ChatTurn, AiError> {
+        self.send_completion(request_body(&self.model, messages, tools, false)).await
+    }
 
     fn model(&self) -> &str {
         &self.model
@@ -82,9 +94,33 @@ impl Provider for OpenRouter {
     }
     async fn complete(&self, req: Completion<'_>) -> Result<String, AiError> {
         let messages = [json!({"role": "system", "content": req.system}), json!({"role": "user", "content": req.prompt})];
-        Ok(ChatBackend::complete(self, &messages, &[]).await?.text)
+        let body = request_body(&self.model, &messages, &[], req.web);
+        Ok(self.send_completion(body).await?.text)
     }
     async fn run(&self, req: AgentRequest, tx: mpsc::Sender<AgentEvent>) -> Result<(), AiError> {
         run_chat_loop(self, req, tx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_search_plugin_is_opt_in_for_tool_free_requests() {
+        let model = "openrouter/auto";
+        let messages = [
+            json!({ "role": "system", "content": "Research competitors" }),
+            json!({ "role": "user", "content": "Find local competitors" }),
+        ];
+
+        assert_eq!(
+            request_body(model, &messages, &[], false),
+            json!({ "model": model, "messages": messages }),
+        );
+        assert_eq!(
+            request_body(model, &messages, &[], true),
+            json!({ "model": model, "messages": messages, "plugins": [{ "id": "web" }] }),
+        );
     }
 }

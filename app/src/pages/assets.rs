@@ -155,8 +155,14 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                 card.set(c);
                 if raster_logo {
                     making.set(true);
-                    let r = finish_logo(id).await.map_err(|e| e.to_string().replace("error running server function: ", ""));
+                    let r = finish_logo(id.clone()).await.map_err(|e| e.to_string().replace("error running server function: ", ""));
                     making.set(false);
+                    // The card now carries the file set as its formats.
+                    if r.is_ok() {
+                        if let Ok(c) = crate::api::get_asset_card(id).await {
+                            card.set(c);
+                        }
+                    }
                     pack.set(Some(r));
                 }
             }
@@ -290,6 +296,17 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                     <a class="btn ghost small" href=format!("{}/icons.zip", c.url) title="Every icon as SVG, PNG at 24, 48, 96 and 512 px, and the sprite">"Download set (.zip)"</a>
                                     <a class="btn ghost small" href=format!("{}/download", c.url) title="One SVG sprite: <use href=\"#icon-name\"/>">"Sprite"</a>
                                 }.into_any()
+                            } else if !c.formats.is_empty() {
+                                // One approved logo, every format made from it.
+                                view! {
+                                    <details class="formats">
+                                        <summary class="btn ghost small"><crate::icons::Icon name="download" size=14/>"Download"</summary>
+                                        <ul>
+                                            <li><a href=format!("{}/download", c.url)>"Original drawing"</a></li>
+                                            {c.formats.iter().map(|(label, id)| view! { <li><a href=format!("/files/asset/{id}/download")>{label.clone()}</a></li> }).collect_view()}
+                                        </ul>
+                                    </details>
+                                }.into_any()
                             } else {
                                 view! { <a class="btn ghost small" href=format!("{}/download", c.url)>"Download"</a> }.into_any()
                             }}
@@ -334,6 +351,7 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                 </div>
                             </div>
                         })}
+                        <crate::pages::rate::RateBar target=format!("asset:{}", c.id) score=c.score note=c.score_note.clone()/>
                         {move || note.get().map(|n| view! { <p class="hint err" role="alert">{n}</p> })}
                     </div>
                     {move || making.get().then(|| view! {

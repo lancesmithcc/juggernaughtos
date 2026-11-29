@@ -1,4 +1,6 @@
-//! First-run wizard: builds the brand, then the owner's passwordless sign-in.
+//! First-run wizard (browsers; the desktop app needs none): the business, then the
+//! owner's passwordless sign-in. The look is never asked here: brand discovery
+//! builds it from strategy.
 
 use crate::api::{adopt_logo_concept, complete_setup, logo_concept_previews, BrandKitView, WizardInput};
 use crate::pages::assets::AssetTile;
@@ -6,33 +8,10 @@ use crate::pages::account::{AddPasskey, RecoveryCodes, TotpEnroll};
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
 
-const TRAITS: &[&str] = &["Warm", "Bold", "Calm", "Playful", "Premium", "Down-to-earth", "Technical", "Rebellious", "Trustworthy", "Minimal"];
-const SWATCHES: &[(&str, &str)] = &[
-    ("#c2502a", "Terracotta"),
-    ("#1f6f5c", "Forest"),
-    ("#2b4acb", "Cobalt"),
-    ("#7a3fa8", "Plum"),
-    ("#b8860b", "Ochre"),
-    ("#1b1a17", "Ink"),
-];
-const PAIRINGS: &[(&str, &str, &str)] = &[
-    ("Plus Jakarta Sans", "Plus Jakarta Sans", "Clean & friendly"),
-    ("Fraunces", "Inter", "Editorial"),
-    ("Space Grotesk", "Inter", "Modern tech"),
-    ("DM Serif Display", "DM Sans", "Classic"),
-    ("Syne", "Manrope", "Expressive"),
-];
-
 #[component]
 pub fn SetupPage() -> impl IntoView {
     let step = RwSignal::new(0usize);
-    let form = RwSignal::new(WizardInput {
-        primary: SWATCHES[0].0.into(),
-        heading_font: PAIRINGS[0].0.into(),
-        body_font: PAIRINGS[0].1.into(),
-        methods: vec!["passkey".into(), "magic_link".into()],
-        ..Default::default()
-    });
+    let form = RwSignal::new(WizardInput { methods: vec!["passkey".into(), "magic_link".into()], ..Default::default() });
     // Desktop window: no passkeys (see the login page); default to authenticator + email.
     let native = RwSignal::new(false);
     Effect::new(move |_| {
@@ -56,13 +35,11 @@ pub fn SetupPage() -> impl IntoView {
     });
     let finished = move || save.value().with(|v| matches!(v, Some(Ok(_))));
 
-    let titles = ["Your business", "Who it's for", "The look", "Your logo", "Signing in"];
+    let titles = ["Your business", "Signing in"];
     let can_next = move || {
         form.with(|f| match step.get() {
             0 => !f.business.trim().is_empty(),
-            1 => !f.traits.is_empty(),
-            4 => f.owner_email.contains('@') && !f.methods.is_empty(),
-            _ => true,
+            _ => f.owner_email.contains('@') && !f.methods.is_empty(),
         })
     };
 
@@ -80,7 +57,7 @@ fn WizardCard(
     step: RwSignal<usize>,
     form: RwSignal<WizardInput>,
     save: Action<WizardInput, Result<crate::api::SetupResult, ServerFnError>>,
-    titles: [&'static str; 5],
+    titles: [&'static str; 2],
     can_next: impl Fn() -> bool + Copy + Send + Sync + 'static,
     native: RwSignal<bool>,
 ) -> impl IntoView {
@@ -116,80 +93,6 @@ fn WizardCard(
                                 </label>
                             </div>
                         }.into_any(),
-                        1 => view! {
-                            <div class="fields" style="--enter:2">
-                                <label>"Who are your customers?"
-                                    <input placeholder="Neighbours, office workers, weekend food lovers"
-                                        prop:value=move || form.with(|f| f.audience.clone())
-                                        on:input=move |ev| form.update(|f| f.audience = event_target_value(&ev))/>
-                                </label>
-                                <fieldset>
-                                    <legend>"Pick up to three words for your personality"</legend>
-                                    <div class="chips">
-                                        {TRAITS.iter().map(|t| {
-                                            let t = t.to_string();
-                                            let t2 = t.clone();
-                                            let on = move || form.with(|f| f.traits.contains(&t2));
-                                            view! {
-                                                <button type="button" class="chip" class:on=on.clone() aria-pressed=move || on().to_string()
-                                                    on:click=move |_| form.update(|f| {
-                                                        if let Some(p) = f.traits.iter().position(|x| x == &t) { f.traits.remove(p); }
-                                                        else if f.traits.len() < 3 { f.traits.push(t.clone()); }
-                                                    })>{t.clone()}</button>
-                                            }
-                                        }).collect_view()}
-                                    </div>
-                                </fieldset>
-                            </div>
-                        }.into_any(),
-                        2 => view! {
-                            <div class="fields" style="--enter:2">
-                                <fieldset>
-                                    <legend>"Signature colour"</legend>
-                                    <div class="swatches">
-                                        {SWATCHES.iter().map(|(hex, name)| {
-                                            let hex = hex.to_string();
-                                            let h2 = hex.clone();
-                                            view! {
-                                                <button type="button" class="swatch" style=format!("--c:{hex}")
-                                                    class:on=move || form.with(|f| f.primary == h2)
-                                                    aria-label=*name on:click=move |_| form.update(|f| f.primary = hex.clone())></button>
-                                            }
-                                        }).collect_view()}
-                                        <label class="swatch custom" title="Custom colour">
-                                            <input type="color" prop:value=move || form.with(|f| f.primary.clone())
-                                                on:input=move |ev| form.update(|f| f.primary = event_target_value(&ev))/>
-                                            <span class="sr-only">"Custom colour"</span>
-                                        </label>
-                                    </div>
-                                </fieldset>
-                                <fieldset>
-                                    <legend>"Type"</legend>
-                                    <div class="pairings">
-                                        {PAIRINGS.iter().map(|(h, b, label)| {
-                                            let (h, b) = (h.to_string(), b.to_string());
-                                            let h2 = h.clone();
-                                            view! {
-                                                <button type="button" class="pairing" class:on=move || form.with(|f| f.heading_font == h2)
-                                                    on:click={let (h, b) = (h.clone(), b.clone()); move |_| form.update(|f| { f.heading_font = h.clone(); f.body_font = b.clone(); })}>
-                                                    <strong>{h.clone()}</strong><span>{format!("{label} · body {b}")}</span>
-                                                </button>
-                                            }
-                                        }).collect_view()}
-                                    </div>
-                                    <p class="hint">"Every Google Font is available later — just ask in chat."</p>
-                                </fieldset>
-                            </div>
-                        }.into_any(),
-                        3 => view! {
-                            <div class="fields logo-step" style="--enter:2">
-                                <div class="logo-preview" style=move || form.with(|f| format!("--c:{}", f.primary))>
-                                    <span>{move || form.with(|f| f.business.chars().next().unwrap_or('J').to_uppercase().to_string())}</span>
-                                </div>
-                                <p>"Once an intelligence provider is connected, I'll sketch four logo concepts in your colour and personality. Pick one, refine it in chat, and I'll vectorize it into a crisp SVG with light, dark and icon versions."</p>
-                                <p class="hint">"Already have a logo? Drop it in chat any time and I'll vectorize and file it."</p>
-                            </div>
-                        }.into_any(),
                         _ => view! {
                             <div class="fields" style="--enter:2">
                                 <label>"Your email"
@@ -216,7 +119,7 @@ fn WizardCard(
 
                 <footer class="setup-foot">
                     <button class="btn ghost" on:click=move |_| step.update(|s| *s = s.saturating_sub(1)) disabled=move || step.get() == 0>"Back"</button>
-                    {move || if step.get() < 4 {
+                    {move || if step.get() + 1 < titles.len() {
                         view! { <button class="btn primary" disabled=move || !can_next() on:click=move |_| step.update(|s| *s += 1)>"Continue"</button> }.into_any()
                     } else {
                         view! { <button class="btn primary" disabled=move || !can_next() || save.pending().get() on:click=move |_| { save.dispatch(form.get_untracked()); }>
@@ -249,7 +152,7 @@ fn SecureStep(save: Action<WizardInput, Result<crate::api::SetupResult, ServerFn
                     <section class="secure-block"><h2>"Recovery codes"</h2><RecoveryCodes codes=codes/></section>
                     <section class="secure-block discover-cta">
                         <h2>"Find your look"</h2>
-                        <p class="hint">"Twelve quick this-or-thats, then five logo directions with colours, type and voice to react to. About two minutes."</p>
+                        <p class="hint">"Connect your AI, answer a few questions about who you serve and what sets you apart, and get five complete brand directions built from that. About two minutes."</p>
                         <a class="btn primary" href="/discover">"Start brand discovery"</a>
                     </section>
                     {form.with_untracked(|f| f.methods.iter().any(|m| m == "magic_link")).then(|| view! {

@@ -29,52 +29,46 @@ colors:
   dark-rail: "#000000"
 typography:
   plate:
-    fontFamily: "Archivo, ui-sans-serif, system-ui, sans-serif"
+    fontFamily: "Plus Jakarta Sans, ui-sans-serif, system-ui, sans-serif"
     fontSize: "clamp(34px, 4.6vw, 60px)"
     fontWeight: 800
     lineHeight: 0.98
     letterSpacing: "-0.03em"
-    fontVariation: "'wdth' 125"
   plate-number:
-    fontFamily: "Archivo, ui-sans-serif, system-ui, sans-serif"
+    fontFamily: "Plus Jakarta Sans, ui-sans-serif, system-ui, sans-serif"
     fontSize: "clamp(34px, 4.6vw, 60px)"
     fontWeight: 300
     lineHeight: 0.98
     letterSpacing: "-0.02em"
-    fontVariation: "'wdth' 125"
   plate-slim:
-    fontFamily: "Archivo, ui-sans-serif, system-ui, sans-serif"
+    fontFamily: "Plus Jakarta Sans, ui-sans-serif, system-ui, sans-serif"
     fontSize: "clamp(24px, 2.6vw, 34px)"
     fontWeight: 800
     lineHeight: 0.98
     letterSpacing: "-0.03em"
-    fontVariation: "'wdth' 125"
   headline:
-    fontFamily: "Archivo, ui-sans-serif, system-ui, sans-serif"
+    fontFamily: "Plus Jakarta Sans, ui-sans-serif, system-ui, sans-serif"
     fontSize: "22px"
     fontWeight: 800
     lineHeight: 1.15
-    fontVariation: "'wdth' 112"
   title:
-    fontFamily: "Archivo, ui-sans-serif, system-ui, sans-serif"
+    fontFamily: "Plus Jakarta Sans, ui-sans-serif, system-ui, sans-serif"
     fontSize: "18px"
     fontWeight: 750
     letterSpacing: "-0.01em"
-    fontVariation: "'wdth' 108"
   section-head:
-    fontFamily: "Archivo, ui-sans-serif, system-ui, sans-serif"
+    fontFamily: "Plus Jakarta Sans, ui-sans-serif, system-ui, sans-serif"
     fontSize: "13px"
     fontWeight: 750
     letterSpacing: "0.06em"
-    fontVariation: "'wdth' 110"
   body:
-    fontFamily: "Archivo, ui-sans-serif, system-ui, sans-serif"
+    fontFamily: "Plus Jakarta Sans, ui-sans-serif, system-ui, sans-serif"
     fontSize: "15px"
     fontWeight: 400
     lineHeight: 1.55
     fontFeature: "'tnum'"
   label:
-    fontFamily: "Archivo, ui-sans-serif, system-ui, sans-serif"
+    fontFamily: "Plus Jakarta Sans, ui-sans-serif, system-ui, sans-serif"
     fontSize: "12px"
     fontWeight: 750
     letterSpacing: "0.06em"
@@ -162,9 +156,9 @@ components:
 
 **Creative North Star: "The Standards Manual"**
 
-The workspace is the business's own standards manual, opened to the page you need. White manual pages carry ink text and 1px rules. Work is read as spec sheets: ruled rows, label left, value right, tabular figures. An ink-black rail holds the seven numbered sections. Each section opens on a full-width plate flooded with the brand's primary colour, set in heavy, wide Archivo. Juggernaught frames the business's work and does not compete with it.
+The workspace is the business's own standards manual, opened to the page you need. White manual pages carry ink text and 1px rules. Work is read as spec sheets: ruled rows, label left, value right, tabular figures. An ink-black rail holds the seven numbered sections. Each section opens on a full-width plate flooded with the brand's primary colour, set in heavy Plus Jakarta Sans. Juggernaught frames the business's work and does not compete with it.
 
-There are two states. Before a business brand exists, and always on sign-in, setup and loading, the manual is Juggernaught's own: a green plate (#9fcf6b) with ink text and the tree-of-life mark (`public/juggernaught.svg`). Once the brand exists, `/brand.css` takes over the `.workspace` scope. The brand primary fills the plate. Text on the plate is black or white, whichever reads better. Brand-as-text is mixed toward black (light theme) or white (dark theme) until it clears WCAG AA 4.5:1. The plate heading uses the brand's heading font when there is one. Contrast is protected whatever colour the owner picks.
+There are two states. Before a business brand exists, the manual is Juggernaught's own: a green plate (#9fcf6b) with ink text and the tree-of-life mark (`public/juggernaught.svg`). Sign-in, setup and brand discovery are black and white, so the first colour the owner sees is their own brand: sign-in and setup are one continuous charcoal surface (#1c1c1b) with white type, icons and mark, no band and no rule; discovery uses ink on the page with round dots and handles. Once the brand exists, `/brand.css` takes over the `.workspace` scope. The brand primary fills the plate. Text on the plate is black or white, whichever reads better. Brand-as-text is mixed toward black (light theme) or white (dark theme) until it clears WCAG AA 4.5:1. The plate heading uses the brand's heading font when there is one. Contrast is protected whatever colour the owner picks.
 
 The density is calm and moderate: one reading column hangs from a fluid page inset, and prose keeps a 68ch measure. This rejects the soft-card SaaS chat look of bubbles, pastel accents and floating shadowed cards.
 
@@ -181,7 +175,7 @@ The density is calm and moderate: one reading column hangs from a fluid page ins
 Ink on white paper with one flood colour. The brand gets the plate and the current rail item; everything else is ink, paper and rule.
 
 ### Primary
-- **Tree-of-Life Green** (juggernaught-green): the plate fill, the current rail item, the New chat plus tile, the modal title band, and the selection/focus wash. This is Juggernaught's colour only before a brand exists. After that, `--brand` is the business primary, set at runtime. Never hardcode a brand hex into workspace components. Sign-in and setup are the exception: they always use this green.
+- **Tree-of-Life Green** (juggernaught-green): the plate fill, the current rail item, the New chat plus tile, the modal title band, and the selection/focus wash. This is Juggernaught's colour only before a brand exists. After that, `--brand` is the business primary, set at runtime. Never hardcode a brand hex into workspace components. Sign-in, setup and discovery never use it (see above).
 - **Deep Leaf** (juggernaught-green-text): the brand used as text, links, rules and hover fills on a light page. It is the AA-safe twin of the plate colour (`--brand-text`).
 - **Pale Leaf** (juggernaught-green-text-dark): the brand used as text on the dark page (`--brand-text-dark`).
 
@@ -204,19 +198,19 @@ Ink on white paper with one flood colour. The brand gets the plate and the curre
 
 ## Typography
 
-**Display Font:** Archivo variable, self-hosted (`public/fonts/Archivo-Variable.woff2`, wdth 62–125, wght 100–900), with ui-sans-serif/system-ui fallback. The brand heading font replaces it on plate headings and the type specimen when a brand exists, at 100% width.
-**Body Font:** Archivo at regular width.
+**Display Font:** Plus Jakarta Sans variable, self-hosted (`public/fonts/PlusJakartaSans-Variable.woff2`, wght 200–800, no width axis), with ui-sans-serif/system-ui fallback. The brand heading font replaces it on plate headings and the type specimen when a brand exists.
+**Body Font:** Plus Jakarta Sans.
 **Label/Mono Font:** ui-monospace stack for tool names, codes, secrets and nameserver values.
 
 **Character:** One family doing two jobs. It is stretched wide and heavy for the plates, like a manual's section dividers, and set plain and regular for reading.
 
 ### Hierarchy
-- **Plate** (800, wdth 125, clamp(34px, 4.6vw, 60px), 0.98): the section title or chat greeting on the plate. There is one per page.
-- **Plate Number** (300, wdth 125, same size, 0.98, 55% opacity): the section number set before the plate title.
+- **Plate** (800, clamp(34px, 4.6vw, 60px), 0.98): the section title or chat greeting on the plate. There is one per page.
+- **Plate Number** (300, same size, 0.98, 55% opacity): the section number set before the plate title.
 - **Plate Slim** (800, clamp(24px, 2.6vw, 34px)): the compact plate once a chat thread has started.
-- **Headline** (800, wdth 112, 22px): modal titles and empty-state headings.
-- **Title** (750, wdth 108, 18px): Go live step titles. The site URL is set at 20px.
-- **Section Head** (750, wdth 110, 13px, uppercase, 0.06em): a sub-section heading under a 2px ink rule. A 12.5px variant sits under a 1px rule. These are real headings (`h2`/`h3`) and name their content.
+- **Headline** (800, 22px): modal titles and empty-state headings.
+- **Title** (750, 18px): Go live step titles. The site URL is set at 20px.
+- **Section Head** (750, 13px, uppercase, 0.06em): a sub-section heading under a 2px ink rule. A 12.5px variant sits under a 1px rule. These are real headings (`h2`/`h3`) and name their content.
 - **Body** (400, 15px, 1.55, tabular figures): all running text, kept to a 68ch measure. Ledes are 16px.
 - **Label** (750, 12px, uppercase, 0.06em): the You / Juggernaught role labels in the chat thread's left column, and spec table headers.
 
@@ -257,7 +251,7 @@ The corners are square. Most elements use a 4px radius: buttons, inputs, chips, 
 Every section opens on it. It is a full-width brand-flood block, 176px minimum height (140px on mobile), with content aligned to the bottom. The light-weight section number is followed by the heavy wide title, and the lede sits on the page below in ink-soft at 16px. A 4px rule in `currentColor` (90% opacity) runs along the foot and draws in left to right with `scaleX` (700ms, `cubic-bezier(0.16, 1, 0.3, 1)`, 80ms delay). The section's pictogram stroke-draws in at the right (1.1s) and its spot settles off-register; the number rolls up. Hovering the plate makes the pictogram boing. All decorative. The chat page uses a slim plate once the thread has messages. Sign-in and setup use the same plate in fixed Juggernaught green, 220px tall, with the mark knocked to ink.
 
 ### Navigation (the rail)
-The rail is ink cover stock. At the top are the mark and business name (750, wdth 112, 14px), followed by a bordered New chat row with a brand-filled plus tile. Below that are seven ruled rows: a section number (700, wdth 112, 13px) in a 34px column, then the label. Hover lightens the text and background (#181818). The current section fills with `--brand` and `--brand-ink`. A "needs you" note shows as a warn-marker square and text. The provider status pill sits at the foot. Number keys 1–7 jump between sections.
+The rail is ink cover stock. At the top are the mark and business name (750, 14px), followed by a bordered New chat row with a brand-filled plus tile. Below that are seven ruled rows: a section number (700, 13px) in a 34px column, then the label. Hover lightens the text and background (#181818). The current section fills with `--brand` and `--brand-ink`. A "needs you" note shows as a warn-marker square and text. The provider status pill sits at the foot. Number keys 1–7 jump between sections.
 
 ### Buttons
 - **Shape:** square-cornered (4px), 42px tall, 1.5px border, weight 650.
@@ -301,7 +295,7 @@ The icon set is authored SVG (`app/src/icons.rs`): a 24px grid, 2px stroke, squa
 ## Do's and Don'ts
 
 ### Do:
-- **Do** open every section with the Section Plate: brand flood, light number and heavy wide title at wdth 125, lede on the page below.
+- **Do** open every section with the Section Plate: brand flood, light number and heavy title, lede on the page below.
 - **Do** take plate text colour from `--brand-ink` and brand-as-text from `--primary` (`--brand-text` / `--brand-text-dark`), so any brand colour stays AA-readable in both themes.
 - **Do** present made work as spec sheets: ruled rows, tabular figures, label left and value right.
 - **Do** hang every column from `--inset` and build spacing in multiples of the 8px grid.

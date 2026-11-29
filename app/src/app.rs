@@ -8,14 +8,17 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
     // Per-request CSP nonce minted by the security middleware; Leptos stamps it
     // on its hydration scripts so the admin CSP needs no 'unsafe-inline'.
     #[cfg(feature = "ssr")]
-    if let Some(parts) = use_context::<http::request::Parts>() {
+    let theme = use_context::<http::request::Parts>().and_then(|parts| {
         if let Some(n) = parts.extensions.get::<crate::server::CspNonce>() {
             provide_context(leptos::nonce::Nonce::from_value(n.0.clone()));
         }
-    }
+        theme_from_cookies(&parts.headers)
+    });
+    #[cfg(not(feature = "ssr"))]
+    let theme: Option<&'static str> = None;
     view! {
         <!DOCTYPE html>
-        <html lang="en">
+        <html lang="en" data-theme=theme>
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1"/>
@@ -29,6 +32,93 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
             </body>
         </html>
     }
+}
+
+/// The light/dark choice from the switch (`jugg_theme` cookie), so the page is
+/// drawn in it from the first paint. `None` follows the system setting.
+#[cfg(feature = "ssr")]
+fn theme_from_cookies(headers: &http::HeaderMap) -> Option<&'static str> {
+    headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == THEME_COOKIE)
+        .and_then(|(_, v)| match v {
+            "light" => Some("light"),
+            "dark" => Some("dark"),
+            _ => None,
+        })
+}
+
+const THEME_COOKIE: &str = "jugg_theme";
+
+/// The light/dark switch (bottom left). `allowed` false (a brand without a dark
+/// version) hides it and keeps pages light.
+#[component]
+pub fn ThemeSwitch(#[prop(into)] allowed: Signal<bool>) -> impl IntoView {
+    let dark = RwSignal::new(false);
+    Effect::new(move |_| dark.set(theme_is_dark()));
+    // Callers create the switch once they know the answer (after the overview loads).
+    Effect::new(move |_| {
+        if !allowed.get() {
+            set_theme("light");
+            dark.set(false);
+        }
+    });
+    let flip = move |_| {
+        let next = !dark.get_untracked();
+        set_theme(if next { "dark" } else { "light" });
+        dark.set(next);
+    };
+    view! {
+        <Show when=move || allowed.get()>
+            <button type="button" class="theme-switch" on:click=flip aria-pressed=move || dark.get().to_string()
+                title=move || if dark.get() { "Switch to light mode" } else { "Switch to dark mode" }>
+                <span class="sr-only">"Dark mode"</span>
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    {move || if dark.get() {
+                        view! { <path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/> }.into_any()
+                    } else {
+                        view! { <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/> }.into_any()
+                    }}
+                </svg>
+            </button>
+        </Show>
+    }
+}
+
+/// Is the page dark now (the switch's choice, else the system setting)?
+fn theme_is_dark() -> bool {
+    #[cfg(feature = "hydrate")]
+    {
+        let win = web_sys::window();
+        let attr = win.as_ref().and_then(|w| w.document()).and_then(|d| d.document_element()).and_then(|e| e.get_attribute("data-theme"));
+        match attr.as_deref() {
+            Some("dark") => return true,
+            Some("light") => return false,
+            _ => {}
+        }
+        win.and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten()).is_some_and(|m| m.matches())
+    }
+    #[cfg(not(feature = "hydrate"))]
+    false
+}
+
+/// Apply a theme now and remember it for the next page load (a year).
+fn set_theme(theme: &str) {
+    #[cfg(feature = "hydrate")]
+    {
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+        if let Some(el) = doc.document_element() {
+            let _ = el.set_attribute("data-theme", theme);
+        }
+        let cookie = format!("{THEME_COOKIE}={theme}; Path=/; Max-Age=31536000; SameSite=Strict");
+        let _ = js_sys::Reflect::set(&doc, &"cookie".into(), &cookie.into());
+    }
+    #[cfg(not(feature = "hydrate"))]
+    let _ = theme;
 }
 
 /// Adds a class to `<html>` in the browser (no-op on the server).
@@ -52,7 +142,7 @@ pub fn App() -> impl IntoView {
     view! {
         <Stylesheet id="leptos" href="/pkg/juggernaught.css"/>
         <Stylesheet id="brand" href="/brand.css"/>
-        <Link rel="preload" href="/fonts/Archivo-Variable.woff2" as_="font" type_="font/woff2" crossorigin="anonymous"/>
+        <Link rel="preload" href="/fonts/PlusJakartaSans-Variable.woff2" as_="font" type_="font/woff2" crossorigin="anonymous"/>
         <Link rel="icon" href="/juggernaught.svg" type_="image/svg+xml"/>
         <Meta name="robots" content="noindex, nofollow"/>
         <Title text="Juggernaught"/>
@@ -156,6 +246,7 @@ fn Workspace() -> impl IntoView {
                         {move || Suspend::new(async move {
                             match overview.await {
                                 Ok(o) => view! {
+                                    <ThemeSwitch allowed=o.theme_switch/>
                                     <A href="/settings" attr:class="pill" attr:data-ready=o.provider_ready.to_string()>
                                         <span class="dot" aria-hidden="true"></span>{o.provider}
                                     </A>
@@ -223,5 +314,23 @@ fn section_shortcuts(navigate: impl Fn(&str, leptos_router::NavigateOptions) + C
         });
         let _ = win.add_event_listener_with_callback("keydown", handler.as_ref().unchecked_ref());
         handler.forget();
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_cookie_is_light_dark_or_system() {
+        let h = |v: &str| {
+            let mut m = http::HeaderMap::new();
+            m.insert(http::header::COOKIE, v.parse().unwrap());
+            m
+        };
+        assert_eq!(theme_from_cookies(&h("a=b; jugg_theme=dark")), Some("dark"));
+        assert_eq!(theme_from_cookies(&h("jugg_theme=light")), Some("light"));
+        assert_eq!(theme_from_cookies(&h("jugg_theme=\"><script>")), None, "only the two values");
+        assert_eq!(theme_from_cookies(&h("other=dark")), None);
     }
 }

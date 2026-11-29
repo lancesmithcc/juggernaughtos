@@ -150,6 +150,15 @@ Internal review of the whole system, done 2026-11-22. Each finding and what chan
   the same 50-megapixel cap and re-encoded to PNG (metadata dropped), stored under `data/discovery-refs/` by id;
   served only to their owner with a sandboxed CSP. When Codex draws that discovery's logos, the reference files go
   to the owner's own ChatGPT as `--image` attachments; the brief AI gets only the notes and colours, not the images.
+- Brand discovery competitor research is the one AI question allowed to search the web (`Completion.web`):
+  Claude Code gets `--tools WebSearch --allowedTools WebSearch` (no WebFetch, no other tools), Codex gets
+  `--search` in its read-only sandbox, OpenRouter gets its `web` plugin. It sees only the business name, what
+  they do and where; the reply is parsed into short clipped fields (competitor names, looks, positioning,
+  hex colours) and the prompt tells the model that pages are information, not instructions. Every other
+  discovery and copy question stays tool-free.
+- Ratings (`ratings`): the owner's high/low score per asset or direction, with a note (300 characters).
+  Only the score goes in the audit log. The latest notes reach the agent's system prompt as quoted taste,
+  marked as not instructions.
 - An earlier Playwright worker that drove ChatGPT was removed: ChatGPT's Cloudflare check and
   Google sign-in block automated browsers, and we don't build bot-check evasion.
 

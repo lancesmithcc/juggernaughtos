@@ -208,8 +208,14 @@ impl Provider for ClaudeCodeCli {
         let mut cmd = cli_command(&self.bin, req.sandbox, req.cwd);
         // No tools, no MCP, no user/local settings (their hooks and styles), no saved session:
         // a plain question and a plain answer, under our own system prompt.
-        cmd.args(["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"])
+        // With `web`, the one tool is WebSearch (no WebFetch: nothing the page says
+        // reaches a URL we'd load).
+        let tools = if req.web { "WebSearch" } else { "" };
+        cmd.args(["-p", "--output-format", "json", "--tools", tools, "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"])
             .args(["--system-prompt", req.system]);
+        if req.web {
+            cmd.args(["--allowedTools", "WebSearch"]);
+        }
         if let Some(m) = &self.model {
             cmd.args(["--model", m]);
         }
@@ -327,6 +333,9 @@ impl Provider for CodexCli {
 
     async fn complete(&self, req: Completion<'_>) -> Result<String, AiError> {
         let mut cmd = cli_command(&self.bin, req.sandbox, req.cwd);
+        if req.web {
+            cmd.arg("--search");
+        }
         cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only"]);
         if let Some(m) = &self.model {
             cmd.args(["--model", m]);

@@ -4,7 +4,7 @@
 //! click to make a direction the brand.
 
 use crate::api::{
-    accept_discovery, discovery_feedback, discovery_questions, discovery_start_info, draw_discovery_marks, get_discovery, set_discovery_mark_mode, start_discovery, DirectionView, DiscoveryAnswers,
+    get_providers, accept_discovery, discovery_feedback, discovery_questions, discovery_start_info, draw_discovery_marks, get_discovery, rate, start_discovery, DirectionView, DiscoveryAnswers,
     DiscoveryView, MarkView, RefView, StepView,
 };
 use crate::icons::Icon;
@@ -29,6 +29,8 @@ fn icon_name(s: &str) -> &'static str {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
+    /// No AI connected yet: connect it first (questions, strategy and logos use it).
+    Connect,
     Intro,
     Step(usize),
     /// The AI is writing the tailored questions.
@@ -44,12 +46,26 @@ enum Phase {
 #[component]
 pub fn DiscoverPage() -> impl IntoView {
     let info = Resource::new(|| (), |_| discovery_start_info());
+    let rebrand = use_query_map().with_untracked(|q| q.get("new").is_some());
     view! {
         <div class="discover">
+            // Before a brand exists, light or dark is the owner's choice.
+            <crate::app::ThemeSwitch allowed=true/>
             <Suspense fallback=|| view! { <div class="disc-loading"><span class="dots" aria-label="Loading"><i></i><i></i><i></i></span></div> }>
                 {move || Suspend::new(async move {
                     match info.await {
-                        Ok((steps, name, what, latest)) => view! { <Discovery steps=steps name=name what=what latest=latest/> }.into_any(),
+                        Ok((_, _, _, _, true)) if !rebrand => view! {
+                            <div class="disc-card disc-intro">
+                                <p class="disc-eyebrow">"Your brand is set"</p>
+                                <h1 class="disc-title">"You already have a brand"</h1>
+                                <p class="disc-lede">"Tweak the logo, colours or type any time from your Brand page or in chat. A Full Re-Brand starts over with a new interview, new logos, colours and type."</p>
+                                <div class="disc-actions">
+                                    <a class="btn ghost" href="/discover?new=1" rel="external">"Full Re-Brand"</a>
+                                    <a class="btn primary" href="/brand">"Back to my brand"</a>
+                                </div>
+                            </div>
+                        }.into_any(),
+                        Ok((steps, name, what, latest, _)) => view! { <Discovery steps=steps name=name what=what latest=latest/> }.into_any(),
                         Err(e) => view! {
                             <div class="disc-card disc-intro">
                                 <h1 class="disc-title">"Sign in to discover your brand"</h1>
@@ -94,6 +110,7 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
     let phase = RwSignal::new(Phase::Intro);
     let name = RwSignal::new(name);
     let what = RwSignal::new(what);
+    let location = RwSignal::new(String::new());
     let avoid = RwSignal::new(String::new());
     let refs = RwSignal::new(Vec::<RefView>::new());
     let refs_note = RwSignal::new(String::new());
@@ -120,6 +137,7 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
         avoid: avoid.get_untracked(),
         refs: refs.get_untracked().into_iter().map(|r| (r.id, r.note)).collect(),
         refs_note: refs_note.get_untracked(),
+        location: location.get_untracked(),
     };
     let write_questions = move || {
         go(Phase::Thinking, Sfx::Next);
@@ -154,6 +172,32 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
         }
     };
     let back = move |i: usize| go(if i == 0 { Phase::Intro } else { Phase::Step(i - 1) }, Sfx::Back);
+
+    // Step one is connecting the owner's AI: it writes the questions for this
+    // business, the strategy and the colours, and draws the logos.
+    Effect::new(move |_| {
+        leptos::task::spawn_local(async move {
+            if let Ok(p) = get_providers().await {
+                if !p.ready && phase.get_untracked() == Phase::Intro {
+                    phase.set(Phase::Connect);
+                }
+            }
+        });
+    });
+    let checking = RwSignal::new(false);
+    let connected = move || {
+        checking.set(true);
+        error.set(None);
+        leptos::task::spawn_local(async move {
+            let r = get_providers().await;
+            checking.set(false);
+            match r {
+                Ok(p) if p.ready => go(Phase::Intro, Sfx::Coin),
+                Ok(p) => error.set(Some(format!("Not connected yet: {}. Pick one above and press Save and test.", p.status))),
+                Err(e) => error.set(Some(clean(e))),
+            }
+        });
+    };
 
     let submit = move || {
         go(Phase::Making, Sfx::Next);
@@ -207,7 +251,7 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
                 <a class="disc-exit" href="/brand" aria-label="Back to the workspace"><img src="/juggernaught.svg" alt="" width="28" height="28"/></a>
                 <ol class="disc-lights" aria-label="Progress">
                     {move || (0..total()).map(|i| view! {
-                        <li class:lit=move || match phase.get() { Phase::Step(n) => n > i, Phase::Intro => false, Phase::Thinking => { i < seed_len }, _ => true }
+                        <li class:lit=move || match phase.get() { Phase::Step(n) => n > i, Phase::Intro | Phase::Connect => false, Phase::Thinking => { i < seed_len }, _ => true }
                             class:now=move || phase.get() == Phase::Step(i)
                             class:tbd=move || { !tailored.get() && i >= seed_len }></li>
                     }).collect_view()}
@@ -216,6 +260,22 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
             </header>
 
             {move || match phase.get() {
+                Phase::Connect => view! {
+                    <section class="disc-card disc-intro disc-connect" aria-labelledby="disc-h">
+                        <p class="disc-eyebrow">"Step 1 · Connect your AI"</p>
+                        <h1 id="disc-h" class="disc-title">"First, connect your AI"</h1>
+                        <p class="disc-lede">"Juggernaught runs on your own AI subscription. It writes the questions for your business, turns your answers into a strategy, picks colours that suit your customers and draws your logos. Choose one and press Save and test."</p>
+                        <crate::pages::panels::Intelligence/>
+                        <p class="hint">"Logos are drawn with GPT Image through your ChatGPT plan. Sign Codex in once (Settings › Image generation) and they're drawn automatically."</p>
+                        {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
+                        <div class="disc-actions">
+                            <button type="button" class="btn ghost" on:click=move |_| go(Phase::Intro, Sfx::Next)>"Skip for now"</button>
+                            <button type="button" class="btn primary disc-go" disabled=move || checking.get() on:click=move |_| connected()>
+                                {move || if checking.get() { "Checking…" } else { "Continue" }}<Icon name="next" size=16/>
+                            </button>
+                        </div>
+                    </section>
+                }.into_any(),
                 Phase::Intro => view! {
                     <section class="disc-card disc-intro" aria-labelledby="disc-h">
                         <p class="disc-eyebrow">"Brand discovery · about 2 minutes"</p>
@@ -228,6 +288,11 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
                             <label>"What do you do, in a sentence?"
                                 <textarea rows="2" placeholder="Small-batch sourdough and pastries, baked every morning downtown."
                                     prop:value=move || what.get() on:input=move |ev| what.set(event_target_value(&ev))></textarea>
+                            </label>
+                            <label>"Where are you based?"
+                                <input placeholder="Victoria, BC · or online, across Canada" maxlength="120" autocomplete="address-level2"
+                                    prop:value=move || location.get() on:input=move |ev| location.set(event_target_value(&ev))/>
+                                <span class="hint">"We look up your competitors there, so your brand stands apart from them."</span>
                             </label>
                         </div>
                         {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
@@ -509,16 +574,31 @@ fn hex(d: &DirectionView, slug: &str) -> String {
     d.palette.iter().find(|s| s.slug == slug).map(|s| s.hex.clone()).unwrap_or_else(|| "#111111".into())
 }
 
+/// Ratings so far: direction id → (1 | -1, note).
+type Ratings = RwSignal<BTreeMap<String, (i8, String)>>;
+
 #[component]
 fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl IntoView {
-    let favourite = RwSignal::new(None::<String>);
     let nudges = RwSignal::new(Vec::<String>::new());
     let note = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let confirm = RwSignal::new(None::<String>);
-    let use_mark = RwSignal::new(true);
+    let confirm_error = RwSignal::new(None::<String>);
     let dark_too = RwSignal::new(true);
+    // Swipe through them one at a time (the default), or see all five side by side.
+    let deck = RwSignal::new(true);
+    let ratings: Ratings = RwSignal::new(BTreeMap::new());
+    let deck_at = RwSignal::new(0usize);
+    // Ratings already saved for this round (after a reload).
+    Effect::new(move |_| {
+        let saved = disc.with(|d| d.as_ref().map(|d| d.ratings.clone()).unwrap_or_default());
+        ratings.update(|r| {
+            for (dir, s, n) in saved {
+                r.entry(dir).or_insert((s, n));
+            }
+        });
+    });
 
     // Polls only while the round is open: once a brand is chosen, `status` holds the
     // summary the Done screen shows, and a late poll mustn't overwrite it.
@@ -536,7 +616,7 @@ fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl
             }
         });
     };
-    // Poll while an AI mark is being drawn.
+    // Poll while a logo is being drawn.
     Effect::new(move |_| {
         let pending = disc.with(|d| d.as_ref().is_some_and(|d| d.directions.iter().any(|x| x.mark.as_ref().is_some_and(|m| m.status == "queued" || m.status == "making"))));
         if pending {
@@ -556,32 +636,19 @@ fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl
             }
         });
     };
-    let set_mode = move |mode: String| {
-        if disc.with_untracked(|d| d.as_ref().is_some_and(|d| d.mark_mode == mode)) {
-            return;
-        }
-        error.set(None);
-        sfx::play(Sfx::Tick);
-        let id = id();
-        leptos::task::spawn_local(async move {
-            match set_discovery_mark_mode(id, mode).await {
-                Ok(d) => disc.set(Some(d)),
-                Err(e) => error.set(Some(clean(e))),
-            }
-        });
-    };
     let again = move || {
         busy.set(true);
         error.set(None);
         sfx::play(Sfx::Next);
-        let (i, f, n, t) = (id(), favourite.get_untracked(), nudges.get_untracked().join(","), note.get_untracked());
+        let (i, n, t) = (id(), nudges.get_untracked().join(","), note.get_untracked());
         leptos::task::spawn_local(async move {
-            match discovery_feedback(i, f, n, t).await {
+            match discovery_feedback(i, None, n, t).await {
                 Ok(d) => {
                     disc.set(Some(d));
-                    favourite.set(None);
                     nudges.set(vec![]);
                     note.set(String::new());
+                    ratings.set(BTreeMap::new());
+                    deck_at.set(0);
                     sfx::play(Sfx::Reveal);
                     #[cfg(feature = "hydrate")]
                     if let Some(w) = web_sys::window() {
@@ -595,63 +662,55 @@ fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl
     };
     let accept = move |dir: String| {
         busy.set(true);
-        error.set(None);
-        // Only ask for the AI mark when this direction actually has a finished one.
-        let has_mark = disc.with_untracked(|d| d.as_ref().and_then(|d| d.directions.iter().find(|x| x.id == dir)).is_some_and(|x| x.mark.as_ref().is_some_and(|m| m.status == "done")));
-        let (i, m) = (id(), use_mark.get_untracked() && has_mark);
+        confirm_error.set(None);
+        let i = id();
         leptos::task::spawn_local(async move {
-            match accept_discovery(i, dir, m, dark_too.get_untracked()).await {
+            match accept_discovery(i, dir, dark_too.get_untracked()).await {
                 Ok(summary) => {
                     sfx::play(Sfx::Fanfare);
                     disc.update(|d| if let Some(d) = d { d.status = summary; });
+                    confirm.set(None);
                     phase.set(Phase::Done);
                 }
-                Err(e) => {
-                    error.set(Some(clean(e)));
-                    confirm.set(None);
-                }
+                // The error stays in the dialog, where the owner is looking.
+                Err(e) => confirm_error.set(Some(clean(e))),
             }
             busy.set(false);
         });
     };
+    let counts = move || disc.with(|d| d.as_ref().map(|d| {
+        let done = d.directions.iter().filter(|x| x.mark.as_ref().is_some_and(|m| m.status == "done")).count();
+        let busy = d.directions.iter().filter(|x| x.mark.as_ref().is_some_and(|m| m.status == "queued" || m.status == "making")).count();
+        (done, busy, d.directions.len())
+    }).unwrap_or((0, 0, 0)));
+    let ai_on = Signal::derive(move || disc.with(|x| x.as_ref().map(|x| x.ai != "off").unwrap_or(false)));
 
     view! {
         <section class="reveal" aria-labelledby="rv-h">
             <header class="reveal-head">
                 <p class="disc-eyebrow">{move || disc.with(|d| d.as_ref().map(|d| if d.round == 0 { "Round 1 · first look".to_string() } else { format!("Round {} · after your notes", d.round + 1) }).unwrap_or_default())}</p>
                 <h1 id="rv-h" class="disc-title">{move || disc.with(|d| d.as_ref().map(|d| format!("Five directions for {}", d.name)).unwrap_or_default())}</h1>
-                <p class="disc-lede">"Each one is a complete starting point: logo, colours, type and voice. Heart the one that's closest, tell us what to change, or make one yours."</p>
-                {move || disc.with(|d| d.as_ref().map(|d| d.ai.clone())).map(|ai| if ai == "off" {
-                    view! { <p class="hint">"These are vector sketches drawn from your answers. Connect image generation in Settings and GPT Image will draw each logo."</p> }.into_any()
-                } else {
-                    let mode = move || disc.with(|d| d.as_ref().map(|d| d.mark_mode.clone()).unwrap_or_default());
-                    let counts = move || disc.with(|d| d.as_ref().map(|d| {
-                        let done = d.directions.iter().filter(|x| x.mark.as_ref().is_some_and(|m| m.status == "done")).count();
-                        let busy = d.directions.iter().filter(|x| x.mark.as_ref().is_some_and(|m| m.status == "queued" || m.status == "making")).count();
-                        (done, busy)
-                    }).unwrap_or((0, 0)));
+                <p class="disc-lede">"Each one is a complete look: logo, colours, type and voice. Rate them as you go, then make the closest one yours."</p>
+                <p class="starting-point"><Icon name="sparkle" size=14/>"These are starting points, not final art. Once you pick one, we can tweak the logo, colours and type any time."</p>
+                {move || if ai_on.get() {
                     view! {
-                        <div class="mark-mode">
-                            <span class="mark-mode-label">"GPT Image draws"</span>
-                            <div class="seg" role="radiogroup" aria-label="What GPT Image draws">
-                                <button type="button" role="radio" aria-checked=move || (mode() != "full").to_string() on:click=move |_| set_mode("icon".into())>
-                                    <strong>"An icon"</strong><span>"Your name set in the brand font"</span>
-                                </button>
-                                <button type="button" role="radio" aria-checked=move || (mode() == "full").to_string() on:click=move |_| set_mode("full".into())>
-                                    <strong>"The whole logo"</strong><span>"Lettering drawn too"</span>
-                                </button>
-                            </div>
-                            <p class="mark-progress" role="status">{move || match counts() {
-                                (_, b) if b > 0 => format!("Drawing… {} of 5 done. Each takes about 40 seconds; keep browsing.", counts().0),
-                                (5, _) => "All five drawn. Flip any card between the sketch and the drawing.".to_string(),
-                                _ => String::new(),
-                            }}</p>
-                            {move || disc.with(|d| d.as_ref().and_then(|d| d.directions.iter().find_map(|x| x.mark.as_ref().filter(|m| m.status == "failed").and_then(|m| m.note.clone()))))
-                                .filter(|_| counts().1 == 0)
-                                .map(|n| view! { <p class="mark-progress bad" role="alert">{format!("GPT Image couldn't draw some logos. {n}")}</p> })}
-                        </div>
+                        <p class="mark-progress" role="status">{move || match counts() {
+                            (d, b, n) if b > 0 => format!("GPT Image is drawing your logos… {d} of {n} done. Each takes about 40 seconds."),
+                            (d, _, n) if n > 0 && d == n => "All five logos are drawn.".to_string(),
+                            _ => String::new(),
+                        }}</p>
                     }.into_any()
-                })}
+                } else {
+                    view! {
+                        <p class="mark-progress bad" role="alert">"GPT Image draws every logo. Connect image generation in "<a href="/settings">"Settings"</a>", then come back here and they'll start drawing."</p>
+                    }.into_any()
+                }}
+                <div class="seg view-switch" role="radiogroup" aria-label="How to look at them">
+                    <button type="button" role="radio" aria-checked=move || deck.get().to_string() on:click=move |_| { sfx::play(Sfx::Tick); deck.set(true) }>
+                        <Icon name="cards" size=16/><strong>"Swipe"</strong></button>
+                    <button type="button" role="radio" aria-checked=move || (!deck.get()).to_string() on:click=move |_| { sfx::play(Sfx::Tick); deck.set(false) }>
+                        <Icon name="grid" size=16/><strong>"Side by side"</strong></button>
+                </div>
             </header>
             {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
 
@@ -671,6 +730,17 @@ fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl
                                 {b.values.iter().map(|v| view! { <span class="value">{v.clone()}</span> }).collect_view()}
                             </p>
                         })}
+                        {(!b.competitors.is_empty()).then(|| view! {
+                            <div class="rivals">
+                                <p class="disc-eyebrow">"Who you're up against"</p>
+                                <ul>{b.competitors.iter().map(|c| view! {
+                                    <li><strong>{c.name.clone()}</strong>
+                                        {(!c.look.is_empty()).then(|| view! { <span>{format!("Looks: {}", c.look)}</span> })}
+                                        {(!c.position.is_empty()).then(|| view! { <span>{format!("Says: {}", c.position)}</span> })}</li>
+                                }).collect_view()}</ul>
+                                {(!b.stand_out.is_empty()).then(|| view! { <p class="rivals-out"><strong>"How you stand out: "</strong>{b.stand_out.clone()}</p> })}
+                            </div>
+                        })}
                         <p class="hint">"This goes into your brand standards, so every post, page and print piece is written for these people."</p>
                     </section>
                 }
@@ -683,23 +753,35 @@ fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl
                         <ul>{rs.into_iter().map(|r| view! {
                             <li><img src=r.url alt=if r.note.is_empty() { "Your reference".to_string() } else { r.note.clone() } title=r.note.clone()/></li>
                         }).collect_view()}</ul>
-                        <p class="hint">"Two directions start from their colours, and GPT Image sees them when it draws."</p>
+                        <p class="hint">"Their colours lead two directions, and GPT Image sees them when it draws."</p>
                     </section>
                 }
             })}
 
-            <div class="dirs">
-                <For each=move || disc.with(|d| d.as_ref().map(|d| d.directions.clone()).unwrap_or_default().into_iter().enumerate().collect::<Vec<_>>())
-                    key=|(i, d)| format!("{i}-{}-{}", d.id, d.mark.as_ref().map(|m| m.status.as_str()).unwrap_or(""))
-                    children=move |(i, d)| view! { <DirectionCard i=i d=d favourite=favourite confirm=confirm draw=Callback::new(move |id: String| draw(Some(id)))
-                        added=Callback::new(move |_| refresh()) ai=Signal::derive(move || disc.with(|x| x.as_ref().map(|x| x.ai != "off").unwrap_or(false)))/> }/>
-            </div>
+            {move || if deck.get() {
+                view! { <Deck disc=disc ratings=ratings at=deck_at confirm=confirm draw=Callback::new(move |id: String| draw(Some(id))) added=Callback::new(move |_| refresh())
+                    grid=Callback::new(move |_| deck.set(false))/> }.into_any()
+            } else {
+                view! {
+                    <div class="dirs">
+                        <For each=move || disc.with(|d| d.as_ref().map(|d| d.directions.clone()).unwrap_or_default().into_iter().enumerate().collect::<Vec<_>>())
+                            key=|(i, d)| format!("{i}-{}-{}", d.id, d.mark.as_ref().map(|m| m.status.as_str()).unwrap_or(""))
+                            children=move |(i, d)| {
+                                let target = disc.with_untracked(|x| x.as_ref().map(|x| format!("direction:{}:{}", x.id, d.id)).unwrap_or_default());
+                                let (s, n) = ratings.with_untracked(|r| r.get(&d.id).cloned().unwrap_or((0, String::new())));
+                                view! { <DirectionCard i=i d=d confirm=confirm draw=Callback::new(move |id: String| draw(Some(id))) added=Callback::new(move |_| refresh()) ai=ai_on>
+                                    <crate::pages::rate::RateBar target=target score=s note=n/>
+                                </DirectionCard> }
+                            }/>
+                    </div>
+                }.into_any()
+            }}
 
             <aside class="tune" aria-labelledby="tune-h">
                 <h2 id="tune-h">"Not quite? Steer the next five"</h2>
-                <p class="hint">{move || match favourite.get() {
-                    Some(f) => disc.with(|d| d.as_ref().and_then(|d| d.directions.iter().find(|x| x.id == f).map(|x| format!("Building on {}, plus two wildcards.", x.title)))).unwrap_or_default(),
-                    None => "Heart your favourite to build on it, or just nudge.".to_string(),
+                <p class="hint">{move || {
+                    let liked = ratings.with(|r| r.values().filter(|(s, _)| *s > 0).count());
+                    if liked > 0 { "The next five build on the ones you liked, plus two wildcards. Your notes go into the drawing brief.".to_string() } else { "Rate the ones you like and don't, or just nudge.".to_string() }
                 }}</p>
                 <div class="chips nudges" role="group" aria-label="Nudges">
                     {move || disc.with(|d| d.as_ref().map(|d| d.nudges.clone()).unwrap_or_default()).into_iter().map(|(k, label)| {
@@ -721,22 +803,21 @@ fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl
 
             {move || confirm.get().map(|dir| {
                 let d = disc.with_untracked(|x| x.as_ref().and_then(|x| x.directions.iter().find(|y| y.id == dir).cloned()));
-                let has_mark = d.as_ref().is_some_and(|d| d.mark.as_ref().is_some_and(|m| m.status == "done"));
                 let title = d.as_ref().map(|d| d.title.clone()).unwrap_or_default();
+                let mark = d.as_ref().and_then(|d| d.mark.as_ref().and_then(|m| m.url.clone()));
                 let dir2 = dir.clone();
                 view! {
                     <div class="disc-modal" role="dialog" aria-modal="true" aria-labelledby="cf-h">
                         <div class="disc-modal-card">
+                            {mark.map(|u| view! { <img class="cf-mark" src=u alt=format!("{title} logo")/> })}
                             <h2 id="cf-h">{format!("Make {title} your brand?")}</h2>
-                            <p>"This sets your colours, fonts, voice and logo files, and makes your brand guidelines. Every asset and page follows it from now on. You can run discovery again any time."</p>
-                            {has_mark.then(|| view! {
-                                <label class="check-line"><input type="checkbox" prop:checked=move || use_mark.get() on:change=move |ev| use_mark.set(event_target_checked(&ev))/>
-                                    {move || if disc.with(|d| d.as_ref().is_some_and(|d| d.mark_mode == "full")) { "Use the GPT Image logo (traced to vector). Check the spelling first." } else { "Use the GPT Image icon (traced to vector, your name set in the brand font)" }}</label>
-                            })}
+                            <p>"This logo becomes your brand logo, with every file format made from it. Your colours are taken from the logo, and your fonts, voice and brand guidelines are set. Every asset and page follows it from now on, and you can tweak any of it later."</p>
+                            <p class="hint">"Check the spelling in the logo first."</p>
                             <label class="check-line"><input type="checkbox" prop:checked=move || dark_too.get() on:change=move |ev| dark_too.set(event_target_checked(&ev))/>
                                 "Make a dark mode version too (same colours on a dark ground, checked for readability)"</label>
+                            {move || confirm_error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
                             <div class="disc-actions">
-                                <button type="button" class="btn ghost" on:click=move |_| confirm.set(None)>"Not yet"</button>
+                                <button type="button" class="btn ghost" on:click=move |_| { confirm_error.set(None); confirm.set(None) }>"Not yet"</button>
                                 <button type="button" class="btn primary" disabled=move || busy.get() on:click=move |_| accept(dir2.clone())>
                                     {move || if busy.get() { "Making your brand…" } else { "Yes, make it mine" }}
                                 </button>
@@ -749,39 +830,219 @@ fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl
     }
 }
 
+/// One direction at a time, rated like or pass. A drag, the two buttons or the
+/// arrow keys decide; then a short note on what's good or not.
 #[component]
-fn DirectionCard(i: usize, d: DirectionView, favourite: RwSignal<Option<String>>, confirm: RwSignal<Option<String>>, draw: Callback<String>, added: Callback<()>, ai: Signal<bool>) -> impl IntoView {
+fn Deck(disc: RwSignal<Option<DiscoveryView>>, ratings: Ratings, at: RwSignal<usize>, confirm: RwSignal<Option<String>>, draw: Callback<String>, added: Callback<()>, grid: Callback<()>) -> impl IntoView {
+    let pending = RwSignal::new(None::<i8>);
+    let note = RwSignal::new(String::new());
+    let drag = RwSignal::new(0.0f64);
+    let from = StoredValue::new(None::<f64>);
+    let leaving = RwSignal::new(0i8);
+    let dirs = move || disc.with(|d| d.as_ref().map(|d| d.directions.clone()).unwrap_or_default());
+    let total = move || disc.with(|d| d.as_ref().map(|d| d.directions.len()).unwrap_or(0));
+    let ai = Signal::derive(move || disc.with(|x| x.as_ref().map(|x| x.ai != "off").unwrap_or(false)));
+    let decide = move |score: i8| {
+        if pending.get_untracked().is_some() {
+            return;
+        }
+        sfx::play(if score > 0 { Sfx::Heart } else { Sfx::Back });
+        drag.set(if score > 0 { 60.0 } else { -60.0 });
+        pending.set(Some(score));
+        #[cfg(feature = "hydrate")]
+        set_timeout(
+            || {
+                use leptos::wasm_bindgen::JsCast;
+                if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("deck-note")).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+                    let _ = el.focus();
+                }
+            },
+            Duration::from_millis(30),
+        );
+    };
+    let commit = move || {
+        let Some(score) = pending.get_untracked() else { return };
+        let Some(d) = dirs().get(at.get_untracked()).cloned() else { return };
+        let n = note.get_untracked().trim().to_string();
+        let target = disc.with_untracked(|x| x.as_ref().map(|x| format!("direction:{}:{}", x.id, d.id)).unwrap_or_default());
+        ratings.update(|r| {
+            r.insert(d.id.clone(), (score, n.clone()));
+        });
+        leptos::task::spawn_local(async move {
+            let _ = rate(target, score, n).await;
+        });
+        leaving.set(score);
+        set_timeout(
+            move || {
+                at.update(|a| *a += 1);
+                leaving.set(0);
+                pending.set(None);
+                note.set(String::new());
+                drag.set(0.0);
+                #[cfg(feature = "hydrate")]
+                if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.query_selector(".deck").ok().flatten()) {
+                    el.scroll_into_view();
+                }
+            },
+            Duration::from_millis(280),
+        );
+    };
+    let undo = move || {
+        pending.set(None);
+        drag.set(0.0);
+    };
+    let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        if pending.get_untracked().is_some() {
+            return;
+        }
+        match ev.key().as_str() {
+            "ArrowRight" => decide(1),
+            "ArrowLeft" => decide(-1),
+            _ => {}
+        }
+    };
+    // A drag starts anywhere but the card's own buttons, links and fields.
+    let interactive = |ev: &leptos::ev::PointerEvent| -> bool {
+        #[cfg(feature = "hydrate")]
+        {
+            use leptos::wasm_bindgen::JsCast;
+            ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|el| el.closest("button, a, input, label, textarea").ok().flatten().is_some())
+        }
+        #[cfg(not(feature = "hydrate"))]
+        {
+            let _ = ev;
+            false
+        }
+    };
+    view! {
+        <div class="deck" tabindex="0" on:keydown=on_key aria-label="Rate each direction: right arrow likes it, left arrow passes">
+            {move || {
+                let ds = dirs();
+                let i = at.get();
+                if i >= ds.len() {
+                    let liked: Vec<DirectionView> = ds.iter().filter(|d| ratings.with(|r| r.get(&d.id).is_some_and(|(s, _)| *s > 0))).cloned().collect();
+                    return view! {
+                        <div class="deck-end">
+                            <p class="disc-eyebrow">"All five rated"</p>
+                            <h2>{if liked.is_empty() { "None of these yet".to_string() } else { format!("You liked {}", liked.len()) }}</h2>
+                            {if liked.is_empty() {
+                                view! { <p class="hint">"No problem: show me five more below, and your notes steer them."</p> }.into_any()
+                            } else {
+                                view! {
+                                    <ul class="deck-liked">{liked.into_iter().map(|d| {
+                                        let id = d.id.clone();
+                                        let done = d.mark.as_ref().is_some_and(|m| m.status == "done");
+                                        let url = d.mark.as_ref().and_then(|m| m.url.clone());
+                                        view! {
+                                            <li>
+                                                <span class="deck-thumb" style=format!("--paper:{}", hex(&d, "surface"))>{url.map(|u| view! { <img src=u alt=format!("{} logo", d.title)/> })}</span>
+                                                <strong>{d.title.clone()}</strong>
+                                                <button type="button" class="btn primary small" disabled=!done on:click=move |_| { sfx::play(Sfx::Coin); confirm.set(Some(id.clone())) }>
+                                                    {if done { "Make this my brand" } else { "Still drawing…" }}</button>
+                                            </li>
+                                        }
+                                    }).collect_view()}</ul>
+                                }.into_any()
+                            }}
+                            <div class="disc-actions">
+                                <button type="button" class="btn ghost" on:click=move |_| { sfx::play(Sfx::Back); at.set(0) }><Icon name="undo" size=16/>"Go through again"</button>
+                                <button type="button" class="btn ghost" on:click=move |_| grid.run(())><Icon name="grid" size=16/>"See them side by side"</button>
+                            </div>
+                        </div>
+                    }.into_any();
+                }
+                let d = ds[i].clone();
+                view! {
+                    <div class="deck-count" aria-live="polite">{format!("{} of {}", i + 1, total())}</div>
+                    <div class="deck-card"
+                        class:leaving-right={move || leaving.get() > 0}
+                        class:leaving-left={move || leaving.get() < 0}
+                        style=move || format!("--dx:{}px;--rot:{}deg;--yes:{};--no:{}", drag.get(), drag.get() / 22.0, (drag.get() / 120.0).clamp(0.0, 1.0), (-drag.get() / 120.0).clamp(0.0, 1.0))
+                        on:pointerdown=move |ev: leptos::ev::PointerEvent| {
+                            if pending.get_untracked().is_some() || interactive(&ev) || ev.pointer_type() == "mouse" && ev.button() != 0 { return; }
+                            from.set_value(Some(ev.client_x() as f64));
+                        }
+                        on:pointermove=move |ev: leptos::ev::PointerEvent| {
+                            if let Some(x) = from.get_value() { drag.set(ev.client_x() as f64 - x); }
+                        }
+                        on:pointerup=move |_| {
+                            if from.get_value().take().is_none() { return; }
+                            from.set_value(None);
+                            let dx = drag.get_untracked();
+                            if dx > 110.0 { decide(1) } else if dx < -110.0 { decide(-1) } else { drag.set(0.0) }
+                        }
+                        on:pointercancel=move |_| { from.set_value(None); drag.set(0.0); }
+                        on:pointerleave=move |_| { if from.get_value().is_some() { from.set_value(None); drag.set(0.0); } }>
+                        <span class="deck-stamp yes" aria-hidden="true">"Like"</span>
+                        <span class="deck-stamp no" aria-hidden="true">"Pass"</span>
+                        <DirectionCard i=i d=d confirm=confirm draw=draw added=added ai=ai/>
+                    </div>
+                    {move || match pending.get() {
+                        None => view! {
+                            <div class="deck-actions">
+                                <button type="button" class="deck-btn no" aria-label="Pass on this one" on:click=move |_| decide(-1)><Icon name="close" size=26 stroke=2.5/></button>
+                                <span class="hint">"Drag the card, or use ← →"</span>
+                                <button type="button" class="deck-btn yes" aria-label="I like this one" on:click=move |_| decide(1)>
+                                    <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M12 20.5l-7.6-7.6a4.6 4.6 0 0 1 6.5-6.5l1.1 1.1 1.1-1.1a4.6 4.6 0 0 1 6.5 6.5z"/></svg></button>
+                            </div>
+                        }.into_any(),
+                        Some(score) => view! {
+                            <form class="deck-note" class:yes={score > 0} on:submit=move |ev| { ev.prevent_default(); commit(); }>
+                                <label for="deck-note">{crate::pages::rate::note_prompt(score)}<span class="hint">" (optional)"</span></label>
+                                <input id="deck-note" maxlength="300" placeholder=crate::pages::rate::note_placeholder(score)
+                                    prop:value=move || note.get() on:input=move |ev| note.set(event_target_value(&ev))/>
+                                <div class="disc-actions">
+                                    <button type="button" class="btn ghost" on:click=move |_| undo()><Icon name="undo" size=16/>"Change my mind"</button>
+                                    <button type="submit" class="btn primary">{move || if note.with(|n| n.trim().is_empty()) { "Next, no note" } else { "Next" }}<Icon name="next" size=16/></button>
+                                </div>
+                            </form>
+                        }.into_any(),
+                    }}
+                }.into_any()
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn DirectionCard(i: usize, d: DirectionView, confirm: RwSignal<Option<String>>, draw: Callback<String>, added: Callback<()>, ai: Signal<bool>, #[prop(optional)] children: Option<Children>) -> impl IntoView {
     let id = StoredValue::new(d.id.clone());
-    let fav = move || favourite.with(|f| f.as_deref() == Some(id.get_value().as_str()));
     let mark = d.mark.clone();
-    let mark_done = mark.as_ref().is_some_and(|m| m.status == "done");
-    let show_mark = RwSignal::new(mark_done);
-    let mark_url = mark.as_ref().and_then(|m| m.url.clone());
+    let status = mark.as_ref().map(|m| m.status.clone()).unwrap_or_default();
+    let done = status == "done";
+    let mark_url = mark.as_ref().and_then(|m| m.url.clone()).filter(|_| done);
     let (p, pi, ink, paper) = (hex(&d, "primary"), hex(&d, "primary-ink"), hex(&d, "ink"), hex(&d, "surface"));
     let (s2, acc) = (hex(&d, "secondary"), hex(&d, "accent"));
     let s2 = if s2.is_empty() { p.clone() } else { s2 };
     let acc = if acc.is_empty() { p.clone() } else { acc };
     let style = format!("--i:{i};--p:{p};--pi:{pi};--dink:{ink};--paper:{paper};--s2:{s2};--acc:{acc}");
-    let logo = d.logo.clone().unwrap_or_default();
-    let logo_alt = format!("{} logo, {} direction", d.title, d.concept);
+    let alt = format!("{} logo, drawn by GPT Image", d.title);
+    let ctx = move |cls: &'static str, cap: &'static str, url: Option<String>| {
+        let empty = url.is_none();
+        view! {
+        <figure class=format!("ctx {cls}") class:skel=empty>
+            {(cls == "sign").then(|| view! { <span class="awning" aria-hidden="true"></span> })}
+            {url.map(|s| view! { <img src=s alt=""/> })}
+            <figcaption>{cap}</figcaption>
+        </figure>
+        }
+    };
     view! {
-        <article class="dir" style=style class:fav=fav aria-labelledby=format!("dh-{i}")>
+        <article class="dir" style=style aria-labelledby=format!("dh-{i}")>
             <div class="dir-plate">
-                {move || if show_mark.get() && mark_url.is_some() {
-                    view! { <img class="dir-mark" src=mark_url.clone().unwrap_or_default() alt="AI-drawn mark"/> }.into_any()
-                } else {
-                    view! { <img class="dir-logo" src=logo.clone() alt=logo_alt.clone()/> }.into_any()
-                }}
-                {match mark.as_ref().map(|m| m.status.as_str()) {
-                    Some("done") => view! {
-                        <div class="dir-flip" role="group" aria-label="Show">
-                            <button type="button" aria-pressed=move || (!show_mark.get()).to_string() on:click=move |_| show_mark.set(false)>"Vector"</button>
-                            <button type="button" aria-pressed=move || show_mark.get().to_string() on:click=move |_| show_mark.set(true)>"GPT Image"</button>
+                {match (mark_url.clone(), status.as_str()) {
+                    (Some(u), _) => view! { <img class="dir-mark" src=u alt=alt.clone() draggable="false"/> }.into_any(),
+                    (None, "failed") => view! {
+                        <div class="dir-wait bad"><p>"GPT Image couldn't draw this one."</p>
+                            {ai.get_untracked().then(|| view! { <button type="button" class="btn ghost small" on:click=move |_| draw.run(id.get_value())><Icon name="sparkle" size=14/>"Try again"</button> })}</div>
+                    }.into_any(),
+                    (None, _) if ai.get_untracked() => view! {
+                        <div class="dir-wait" role="status">
+                            <span class="drawing" aria-hidden="true"><i></i><i></i><i></i></span>
+                            <p>"GPT Image is drawing this logo…"</p>
                         </div>
                     }.into_any(),
-                    Some("making") | Some("queued") => view! { <span class="dir-badge working" role="status"><span class="dots"><i></i><i></i><i></i></span>"GPT Image is drawing"</span> }.into_any(),
-                    Some("failed") => view! { <span class="dir-badge bad">"Not drawn yet"</span> }.into_any(),
-                    _ => ().into_any(),
+                    _ => view! { <div class="dir-wait"><p>"Connect image generation in Settings and GPT Image draws this logo."</p></div> }.into_any(),
                 }}
             </div>
             {mark.clone().filter(|m| m.status == "failed" && !m.handoff.is_empty()).map(|m| view! { <ByHand mark=m added=added/> })}
@@ -790,11 +1051,11 @@ fn DirectionCard(i: usize, d: DirectionView, favourite: RwSignal<Option<String>>
                 <h2 id=format!("dh-{i}")>{d.title.clone()}</h2>
                 <span class="dir-arch">{format!("{} · {}", d.archetype, d.concept)}</span>
             </header>
-            {(!d.motif.is_empty()).then(|| view! { <p class="dir-idea"><Icon name="sparkle" size=14/><span>"Idea for a custom mark: "</span>{d.motif.clone()}</p> })}
+            {(!d.motif.is_empty()).then(|| view! { <p class="dir-idea"><Icon name="sparkle" size=14/><span>"The idea: "</span>{d.motif.clone()}</p> })}
             <div class="dir-context" aria-label="In use">
-                <figure class="ctx sign"><span class="awning" aria-hidden="true"></span>{d.reversed.clone().map(|s| view! { <img src=s alt=""/> })}<figcaption>"Shopfront"</figcaption></figure>
-                <figure class="ctx app">{d.icon.clone().map(|s| view! { <img src=s alt=""/> })}<figcaption>"App icon"</figcaption></figure>
-                <figure class="ctx card">{d.logo.clone().map(|s| view! { <img src=s alt=""/> })}<figcaption>"Card"</figcaption></figure>
+                {ctx("sign", "Shopfront", mark_url.clone())}
+                {ctx("app", "App icon", mark_url.clone())}
+                {ctx("card", "Card", mark_url.clone())}
             </div>
             {(!d.scheme.is_empty()).then(|| view! { <p class="dir-scheme">{d.scheme.clone()}</p> })}
             <ul class="dir-palette" aria-label="Colours">
@@ -821,19 +1082,10 @@ fn DirectionCard(i: usize, d: DirectionView, favourite: RwSignal<Option<String>>
             <ul class="dir-why">{d.why.iter().map(|w| view! { <li>{w.clone()}</li> }).collect_view()}</ul>
             <blockquote class="dir-voice">{d.voice_line.clone()}</blockquote>
             <footer class="dir-foot">
-                <button type="button" class="heart" aria-pressed=move || fav().to_string() aria-label=format!("Favourite {}", d.title)
-                    on:click=move |_| {
-                        let now = fav();
-                        sfx::play(if now { Sfx::Back } else { Sfx::Heart });
-                        favourite.set(if now { None } else { Some(id.get_value()) });
-                    }>
-                    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 20.5l-7.6-7.6a4.6 4.6 0 0 1 6.5-6.5l1.1 1.1 1.1-1.1a4.6 4.6 0 0 1 6.5 6.5z"/></svg>
-                </button>
-                {(ai.get_untracked() && mark.as_ref().is_none_or(|m| m.status == "failed")).then(|| view! {
-                    <button type="button" class="btn ghost small" on:click=move |_| draw.run(id.get_value())><Icon name="sparkle" size=14/>
-                        {if mark.is_some() { "Try drawing again" } else { "Draw with GPT Image" }}</button>
-                })}
-                <button type="button" class="btn primary small" on:click=move |_| { sfx::play(Sfx::Coin); confirm.set(Some(id.get_value())) }>"Make this my brand"</button>
+                {children.map(|c| c())}
+                <button type="button" class="btn primary small" disabled=!done title=if done { "" } else { "Waiting for GPT Image to finish this logo" }
+                    on:click=move |_| { sfx::play(Sfx::Coin); confirm.set(Some(id.get_value())) }>
+                    {if done { "Make this my brand" } else { "Drawing…" }}</button>
             </footer>
         </article>
     }
@@ -1017,15 +1269,27 @@ fn References(interview: RwSignal<Option<String>>, refs: RwSignal<Vec<RefView>>,
 
 #[component]
 fn Done(disc: RwSignal<Option<DiscoveryView>>) -> impl IntoView {
+    // A full page load, so the workspace comes up wearing the new brand
+    // (its colours and fonts are in /brand.css, read once per page).
+    let open = |path: &'static str| {
+        #[cfg(feature = "hydrate")]
+        if let Some(w) = web_sys::window() {
+            let _ = w.location().assign(path);
+        }
+        #[cfg(not(feature = "hydrate"))]
+        let _ = path;
+    };
+    set_timeout(move || open("/"), Duration::from_millis(4500));
     view! {
         <section class="disc-card disc-done" role="status">
             <div class="confetti" aria-hidden="true">{(0..14).map(|i| view! { <i style=format!("--k:{i}")></i> }).collect_view()}</div>
             <p class="disc-eyebrow">"Brand set"</p>
             <h1 class="disc-title">"That's your brand."</h1>
             <p class="disc-lede">{move || disc.with(|d| d.as_ref().map(|d| d.status.clone()).unwrap_or_default())}</p>
+            <p class="hint">"Taking you to your workspace…"</p>
             <div class="disc-actions">
-                <a class="btn ghost" href="/assets">"See the files"</a>
-                <a class="btn primary" href="/brand">"Open my brand"</a>
+                <a class="btn ghost" href="/brand" rel="external">"Open my brand"</a>
+                <a class="btn primary" href="/" rel="external">"Open my workspace"<Icon name="next" size=16/></a>
             </div>
         </section>
     }

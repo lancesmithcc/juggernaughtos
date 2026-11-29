@@ -60,7 +60,7 @@ pub fn BrandPanel() -> impl IntoView {
                                         </ul>
                                     </div>
                                 </div>
-                                <p class="logo-redo"><a class="btn ghost small" href="/discover?new=1">"Rediscover your brand"</a></p>
+                                <p class="logo-redo"><a class="btn ghost small" href="/discover?new=1" title="Start over: a new interview, new logos, new colours and type">"Full Re-Brand"</a></p>
                             }.into_any(),
                             None => view! {
                                 <section class="discover-cta">
@@ -363,7 +363,7 @@ const PROVIDERS: &[(&str, &str, &str)] = &[
 ];
 
 #[component]
-fn Intelligence() -> impl IntoView {
+pub fn Intelligence() -> impl IntoView {
     let current = Resource::new(|| (), |_| get_providers());
     let kind = RwSignal::new(String::new());
     let model = RwSignal::new(String::new());

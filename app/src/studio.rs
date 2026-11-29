@@ -231,6 +231,8 @@ pub async fn finish_logo(env: &SiteEnv, actor: &str, asset_id: &str) -> Result<(
     }
     let made: Vec<String> = sqlx::query_scalar("SELECT id FROM assets WHERE parent_id = ? AND discarded_at IS NULL ORDER BY created_at").bind(asset_id).fetch_all(&env.pool).await.map_err(|e| e.to_string())?;
     if made.len() >= 10 {
+        // Sets made before one approval covered them all: approve their formats too.
+        sqlx::query("UPDATE assets SET status = 'final' WHERE parent_id = ? AND discarded_at IS NULL").bind(asset_id).execute(&env.pool).await.map_err(|e| e.to_string())?;
         return Ok(("The file set for this logo is already made; it's in Assets.".into(), made));
     }
     if stored.contains('/') || stored.contains("..") {
@@ -273,6 +275,9 @@ pub async fn finish_logo(env: &SiteEnv, actor: &str, asset_id: &str) -> Result<(
         slots.insert(variant, id.clone());
         ids.push(id);
     }
+    // One approval covers the whole set: every format is the same approved logo,
+    // so none of them waits for its own review.
+    sqlx::query("UPDATE assets SET status = 'final' WHERE parent_id = ? AND discarded_at IS NULL").bind(asset_id).execute(&env.pool).await.map_err(|e| e.to_string())?;
     let mut updated = brand.clone();
     updated.logo.primary_asset = ids.first().cloned();
     updated.logo.reversed_asset = slots.get(&Variant::Reversed).cloned();

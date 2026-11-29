@@ -211,7 +211,28 @@ pub async fn card(st: &AppState, id: &str) -> Option<AssetCard> {
     let brand = st.brand.read().await.clone();
     let mut c = to_card(&brand, row);
     attach_copy(st, &mut c).await;
+    attach_formats(st, &mut c).await;
+    attach_rating(st, &mut c).await;
     Some(c)
+}
+
+/// A logo's file set (SVG, PDF, EPS, PNG, WebP and the variants), shown as
+/// formats of the one logo rather than as cards of their own.
+async fn attach_formats(st: &AppState, c: &mut AssetCard) {
+    if !matches!(c.kind.as_str(), "logo" | "logo_vector") {
+        return;
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, title FROM assets WHERE parent_id = ? AND discarded_at IS NULL ORDER BY rowid").bind(&c.id).fetch_all(&st.pool).await.unwrap_or_default();
+    c.formats = rows.into_iter().map(|(id, t)| (t.rsplit(" · ").next().unwrap_or(&t).to_string(), id)).collect();
+}
+
+/// The owner's high/low rating of this asset, if any.
+async fn attach_rating(st: &AppState, c: &mut AssetCard) {
+    let row: Option<(i64, String)> = sqlx::query_as("SELECT score, note FROM ratings WHERE target = ? ORDER BY updated_at DESC LIMIT 1").bind(format!("asset:{}", c.id)).fetch_optional(&st.pool).await.ok().flatten();
+    if let Some((score, note)) = row {
+        c.score = score.signum() as i8;
+        c.score_note = note;
+    }
 }
 
 /// Provenance for the card, then a social post's copy suggestions.
@@ -302,6 +323,9 @@ pub fn to_card(brand: &jugg_brand::BrandStandards, (id, kind, title, status, mim
         origin: String::new(),
         ai: false,
         needs_rights: false,
+        formats: vec![],
+        score: 0,
+        score_note: String::new(),
     }
 }
 
@@ -529,7 +553,11 @@ pub async fn list(st: &AppState, kind: Option<String>, query: Option<String>) ->
             format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
         })
         .collect();
-    let mut sql = String::from("WHERE discarded_at IS NULL AND (? = '' OR kind = ?)");
+    // A logo's file set lives on the logo's own card (see `attach_formats`).
+    let mut sql = String::from(
+        "WHERE discarded_at IS NULL AND (? = '' OR kind = ? OR (? = 'logo_vector' AND kind = 'logo')) \
+         AND (parent_id IS NULL OR parent_id NOT IN (SELECT p.id FROM assets p WHERE p.discarded_at IS NULL))",
+    );
     for _ in &words {
         sql.push_str(" AND (lower(title) LIKE ? ESCAPE '\\' OR replace(kind, '_', ' ') LIKE ? ESCAPE '\\')");
     }
@@ -539,7 +567,7 @@ pub async fn list(st: &AppState, kind: Option<String>, query: Option<String>) ->
          (SELECT o.title FROM assets o WHERE o.id = assets.tweak_of AND o.discarded_at IS NULL) FROM assets {sql}"
     );
     // Only the fixed per-word clause repeats; the words themselves are bound.
-    let mut q = sqlx::query_as::<_, CardRow>(sqlx::AssertSqlSafe(full)).bind(&kind).bind(&kind);
+    let mut q = sqlx::query_as::<_, CardRow>(sqlx::AssertSqlSafe(full)).bind(&kind).bind(&kind).bind(&kind);
     for w in &words {
         q = q.bind(w).bind(w);
     }
@@ -548,6 +576,8 @@ pub async fn list(st: &AppState, kind: Option<String>, query: Option<String>) ->
     let mut cards: Vec<AssetCard> = rows.into_iter().map(|r| to_card(&brand, r)).collect();
     for c in cards.iter_mut() {
         attach_copy(st, c).await;
+        attach_formats(st, c).await;
+        attach_rating(st, c).await;
     }
     cards
 }
