@@ -315,8 +315,27 @@ pub async fn save_brand(env: &SiteEnv, b: &BrandStandards) -> Result<(), String>
 
 pub async fn logo_file(env: &SiteEnv, asset: &Option<String>) -> Option<String> {
     let id = asset.as_ref()?;
-    let stored: String = sqlx::query_scalar("SELECT storage_path FROM assets WHERE id = ?").bind(id).fetch_optional(&env.pool).await.ok()??;
-    std::fs::read_to_string(env.cfg.assets_dir().join(stored)).ok()
+    let bytes = checked_source(env, id).await.ok()?.0;
+    String::from_utf8(bytes).ok()
+}
+
+/// An asset's bytes for making something public from it (a logo in the site
+/// header, a photo in a post): approved, not discarded, unchanged since approval,
+/// and, for an image the owner added, with a rights answer. Returns (bytes, mime).
+pub async fn checked_source(env: &SiteEnv, id: &str) -> Result<(Vec<u8>, String), String> {
+    let row: Option<(String, String, String, String, Option<i64>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT storage_path, mime, status, sha256, discarded_at, origin, rights FROM assets WHERE id = ?").bind(id).fetch_optional(&env.pool).await.map_err(|e| e.to_string())?;
+    let (stored, mime, status, sha, discarded, origin, rights) = row.ok_or("that asset is gone")?;
+    if stored.contains('/') || stored.contains("..") {
+        return Err("that file can't be read".into());
+    }
+    let bytes = std::fs::read(env.cfg.assets_dir().join(&stored)).map_err(|e| e.to_string())?;
+    let mut f = crate::export::asset_state(&status, discarded.is_some(), &sha, &bytes);
+    f.extend(crate::export::rights(origin.as_deref(), rights.as_deref()));
+    if crate::export::blocked(&f) {
+        return Err(f.iter().filter(|x| x.blocking).map(|x| x.message.as_str()).collect::<Vec<_>>().join("; "));
+    }
+    Ok((bytes, mime))
 }
 
 /// The brand's one logo kit, used by every tool (brand book, social posts,
@@ -467,10 +486,10 @@ impl Tool for SocialPost {
         let b = self.0.brand.read().await.clone();
         input.logo = Some(logo_kit(&self.0).await.0);
         if let Some(id) = args["photo"].as_str().and_then(|p| p.strip_prefix("asset:")) {
-            let row: Option<(String, String, String)> = sqlx::query_as("SELECT storage_path, mime, status FROM assets WHERE id = ?").bind(id).fetch_optional(&self.0.pool).await.ok().flatten();
-            match row {
-                Some((p, mime, status)) if status == "final" && mime.starts_with("image/") && !mime.contains("svg") => input.photo = std::fs::read(self.0.cfg.assets_dir().join(p)).ok().map(|bytes| (bytes, mime)),
-                _ => return Err(ToolError::Args("photo must be an approved image asset".into())),
+            match checked_source(&self.0, id).await {
+                Ok((bytes, mime)) if mime.starts_with("image/") && !mime.contains("svg") => input.photo = Some((bytes, mime)),
+                Ok(_) => return Err(ToolError::Args("photo must be a raster image asset".into())),
+                Err(why) => return Err(ToolError::Args(format!("that photo can't be used: {why}"))),
             }
         }
         let wanted: Vec<String> = args["sizes"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_else(|| vec!["square".into(), "portrait".into(), "story".into(), "link".into()]);

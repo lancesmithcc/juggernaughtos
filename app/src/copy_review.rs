@@ -35,6 +35,20 @@ impl Review {
     }
 }
 
+static DECIDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Put an accepted suggestion back to open (its remake failed), so it can be retried.
+pub async fn reopen(env: &SiteEnv, review: &str, item: &str) {
+    let _one = DECIDING.lock().await;
+    if let Ok((mut r, _)) = by_id(env, review).await {
+        if let Some(i) = r.items.iter_mut().find(|i| i.id == item && i.decision == "accepted") {
+            i.decision = "open".into();
+            let sha = r.draft_sha.clone();
+            let _ = save_items(env, &r, &sha, "system").await;
+        }
+    }
+}
+
 pub fn page_target(site: &str, slug: &str) -> String {
     format!("{site} {slug}")
 }
@@ -54,6 +68,8 @@ fn sha_of(v: &serde_json::Value) -> String {
 /// Store a fresh review of `target`, replacing any earlier one. Returns its id,
 /// or None when the copy reads fine as written.
 pub async fn store(env: &SiteEnv, kind: &str, target: &str, draft_sha: &str, found: Vec<Suggestion>) -> Result<Option<String>, String> {
+    // Stale-then-insert as one step, so two saves can't leave two open reviews.
+    let _one = DECIDING.lock().await;
     let now = jugg_core::now_unix();
     sqlx::query("UPDATE copy_reviews SET status = 'stale', decided_at = ? WHERE target_kind = ? AND target = ? AND status = 'open'").bind(now).bind(kind).bind(target).execute(&env.pool).await.map_err(|e| e.to_string())?;
     if found.is_empty() {
@@ -123,6 +139,10 @@ async fn save_items(env: &SiteEnv, r: &Review, draft_sha: &str, by: &str) -> Res
 
 /// The owner accepts or declines one suggestion on a page.
 pub async fn decide_page(env: &SiteEnv, review: &str, item: &str, accept: bool, by: &str) -> Result<(), String> {
+    // One decision at a time: two tabs accepting different suggestions on the
+    // same page would otherwise both read the old page and the second save would
+    // drop the first edit.
+    let _one = DECIDING.lock().await;
     let (mut r, status) = by_id(env, review).await?;
     if status != "open" || r.target_kind != "page" {
         return Err("Those suggestions were already decided.".into());
@@ -151,8 +171,9 @@ pub async fn decide_page(env: &SiteEnv, review: &str, item: &str, accept: bool, 
 
 /// Pages of a site with suggestions still waiting (slugs).
 pub async fn waiting_pages(env: &SiteEnv, site: &str) -> Vec<String> {
-    let rows: Vec<String> = sqlx::query_scalar("SELECT target FROM copy_reviews WHERE target_kind = 'page' AND status = 'open' AND target LIKE ?").bind(format!("{site} %")).fetch_all(&env.pool).await.unwrap_or_default();
-    let mut slugs: Vec<String> = rows.into_iter().filter_map(|t| t.split_once(' ').map(|(_, s)| s.to_string())).collect();
+    // Exact site match in code (a LIKE pattern would treat % and _ in an id as wildcards).
+    let rows: Vec<String> = sqlx::query_scalar("SELECT target FROM copy_reviews WHERE target_kind = 'page' AND status = 'open'").fetch_all(&env.pool).await.unwrap_or_default();
+    let mut slugs: Vec<String> = rows.into_iter().filter_map(|t| t.split_once(' ').filter(|(s, _)| *s == site).map(|(_, s)| s.to_string())).collect();
     slugs.sort();
     slugs.dedup();
     slugs
@@ -160,8 +181,10 @@ pub async fn waiting_pages(env: &SiteEnv, site: &str) -> Vec<String> {
 
 /// Keep the copy as written: every open suggestion on the site is declined.
 pub async fn decline_site(env: &SiteEnv, site: &str, by: &str) -> Result<usize, String> {
+    let waiting = waiting_pages(env, site).await;
+    let _one = DECIDING.lock().await;
     let mut n = 0;
-    for slug in waiting_pages(env, site).await {
+    for slug in waiting {
         if let Some(mut r) = latest(env, "page", &page_target(site, &slug)).await {
             for i in r.items.iter_mut().filter(|i| i.decision == "open") {
                 i.decision = "declined".into();
@@ -186,6 +209,7 @@ pub fn review_post(args: &serde_json::Value, voice: &jugg_brand::Voice, terms: &
 /// recipe with the accepted copy, to remake it as a tweak; the original stays
 /// until the owner settles that tweak.
 pub async fn decide_asset(env: &SiteEnv, review: &str, item: &str, accept: bool, by: &str) -> Result<Option<serde_json::Value>, String> {
+    let _one = DECIDING.lock().await;
     let (mut r, status) = by_id(env, review).await?;
     if status != "open" || r.target_kind != "asset" {
         return Err("Those suggestions were already decided.".into());

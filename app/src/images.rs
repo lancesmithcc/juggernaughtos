@@ -627,8 +627,6 @@ fn handoff_file_name(sha: &str) -> String {
 /// Check, clean (re-encode as PNG, which drops metadata) and file the owner's image
 /// under the request, through the same brand gate as everything else.
 pub async fn attach(st: &AppState, user: &str, id: &str, bytes: &[u8], source: crate::provenance::Source) -> Result<crate::api::HandoffView, String> {
-    // Provenance first, from the original bytes, before cleaning drops it all.
-    let evidence = crate::provenance::inspect(bytes);
     let row: Option<(String, String, String, String)> =
         sqlx::query_as("SELECT conversation_id, kind, title, status FROM image_handoffs WHERE id = ?").bind(id).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?;
     let (conversation, kind, title, status) = row.ok_or("This image request no longer exists.")?;
@@ -638,6 +636,9 @@ pub async fn attach(st: &AppState, user: &str, id: &str, bytes: &[u8], source: c
     if bytes.len() > MAX_UPLOAD_BYTES {
         return Err("That file is too big (25 MB at most).".into());
     }
+    // Provenance first, from the original bytes (size-capped above), before
+    // cleaning drops it all.
+    let evidence = crate::provenance::inspect(bytes);
     let png = clean_image(bytes)?;
     let job = st.cfg.data_dir.join("jobs").join(&conversation);
     std::fs::create_dir_all(&job).map_err(|e| e.to_string())?;
@@ -667,7 +668,9 @@ async fn record_origin(st: &AppState, asset: &str, source: &crate::provenance::S
         _ if source.declared.is_some() => Some("ai"),
         _ => None,
     };
-    let _ = sqlx::query("UPDATE assets SET origin = ?, origin_json = ?, rights = COALESCE(rights, ?) WHERE id = ?")
+    // Only this ingestion's own asset: identical cleaned bytes already in Assets
+    // keep the record of where they first came from.
+    let _ = sqlx::query("UPDATE assets SET origin = ?, origin_json = ?, rights = COALESCE(rights, ?) WHERE id = ? AND (origin IS NULL OR origin = 'rendered')")
         .bind(&source.method)
         .bind(rec.to_string())
         .bind(rights)

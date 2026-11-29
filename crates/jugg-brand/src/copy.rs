@@ -39,6 +39,14 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
 
 /// Facts in the copy that no edit may change.
 pub fn locked(text: &str, product_terms: &[String]) -> Vec<String> {
+    let mut out = locked_all(text, product_terms);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Every locked fact as found, repeats included (for exact before/after counts).
+fn locked_all(text: &str, product_terms: &[String]) -> Vec<String> {
     static URL: OnceLock<Regex> = OnceLock::new();
     static EMAIL: OnceLock<Regex> = OnceLock::new();
     static PHONE: OnceLock<Regex> = OnceLock::new();
@@ -110,14 +118,18 @@ pub fn locked(text: &str, product_terms: &[String]) -> Vec<String> {
             add(t);
         }
     }
-    out.sort();
-    out.dedup();
     out
 }
 
 /// Locked facts of `before` that `after` lost (counting repeats).
 pub fn missing_locked(before: &str, after: &str, product_terms: &[String]) -> Vec<String> {
-    locked(before, product_terms).into_iter().filter(|l| after.matches(l.as_str()).count() < before.matches(l.as_str()).count()).collect()
+    // Compare whole extracted facts, not substrings: "$5" inside "$50" doesn't count.
+    let found = locked_all(after, product_terms);
+    let was = locked_all(before, product_terms);
+    let mut lost: Vec<String> = was.iter().filter(|l| found.iter().filter(|f| f == l).count() < was.iter().filter(|w| w == l).count()).cloned().collect();
+    lost.sort();
+    lost.dedup();
+    lost
 }
 
 /// Plain swaps that mean the same thing.
@@ -299,6 +311,12 @@ mod tests {
         assert!(missing_locked(&s.before, &s.after, &[]).is_empty());
         // "just $5" is a claim, so "just" stays.
         assert!(s.after.contains("just $5"));
+    }
+
+    #[test]
+    fn a_price_inside_a_bigger_price_is_not_kept() {
+        assert!(missing_locked("Only $5 today", "Only $50 today", &[]).contains(&"$5".to_string()));
+        assert!(missing_locked("Only $5 today", "Only $5 today!", &[]).is_empty());
     }
 
     #[test]

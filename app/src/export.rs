@@ -111,11 +111,25 @@ fn svg(name: &str, bytes: &[u8]) -> Vec<Finding> {
         return vec![Finding::block(format!("{name} isn't a readable SVG"))];
     }
     let mut out = Vec::new();
+    if !low.trim_end().ends_with("</svg>") && !low.trim_end().ends_with("/>") {
+        out.push(Finding::block(format!("{name} is cut off (no closing </svg>)")));
+    }
+    if low.contains("<!entity") || low.contains("<!doctype") {
+        out.push(Finding::block(format!("{name} declares entities")));
+    }
     if low.contains("<script") || low.contains("javascript:") || has_event_handler(&low) {
         out.push(Finding::block(format!("{name} contains script")));
     }
-    if ["href=\"http", "href='http", "url(http", "href=\"//", "url(//"].iter().any(|p| low.contains(p)) {
-        out.push(Finding::block(format!("{name} loads a file from elsewhere")));
+    // Any reference that leaves the file: href / xlink:href / src = "http…" or "//…",
+    // url(http…), @import, with any spacing or quoting.
+    static OUTSIDE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let outside = OUTSIDE.get_or_init(|| regex::Regex::new(r#"(?:href|src)\s*=\s*["']?\s*(?:[a-z][a-z0-9+.-]*:|//)|url\(\s*["']?\s*(?:[a-z][a-z0-9+.-]*:|//)|@import"#).expect("valid pattern"));
+    for m in outside.find_iter(&low) {
+        // Inline images (data:) stay inside the file.
+        if !m.as_str().ends_with("data:") {
+            out.push(Finding::block(format!("{name} loads a file from elsewhere")));
+            break;
+        }
     }
     out
 }
@@ -198,6 +212,11 @@ mod tests {
         assert!(blocked(&check_bytes("a.svg", br#"<svg onload="x()"></svg>"#)));
         assert!(blocked(&check_bytes("a.svg", br#"<svg><image href="https://evil.test/x.png"/></svg>"#)));
         assert!(blocked(&check_bytes("a.svg", b"hello")));
+        assert!(blocked(&check_bytes("a.svg", br#"<svg><image href = "https://evil.test/x.png"/></svg>"#)));
+        assert!(blocked(&check_bytes("a.svg", br#"<svg><style>@import "x.css";</style></svg>"#)));
+        assert!(blocked(&check_bytes("a.svg", br#"<svg><rect style="fill:url( 'http://x.test/p' )"/></svg>"#)));
+        assert!(blocked(&check_bytes("a.svg", br#"<svg viewBox="0 0 1 1"><path d="M0"#)), "truncated");
+        assert!(check_bytes("a.svg", br#"<svg><image href="data:image/png;base64,AAAA"/><rect fill="url(#g)"/></svg>"#).is_empty());
         // Words that merely contain "on" aren't handlers.
         assert!(check_bytes("a.svg", br#"<svg><title>Icon done</title><g font="mono"/></svg>"#).is_empty());
     }

@@ -938,7 +938,8 @@ pub async fn list_assets(kind: Option<String>, query: Option<String>) -> Result<
 #[server]
 pub async fn decide_asset(id: String, approve: bool, reason: Option<String>) -> Result<AssetCard, ServerFnError> {
     let st = ctx::state()?;
-    let user = ctx::user(&st).await?;
+    // Approving, publishing and rolling back are the owner's decisions.
+    let user = ctx::owner(&st).await?;
     crate::assets::decide(&st, &user, &id, approve, reason).await.map_err(ServerFnError::new)
 }
 
@@ -946,7 +947,8 @@ pub async fn decide_asset(id: String, approve: bool, reason: Option<String>) -> 
 #[server]
 pub async fn finish_logo(id: String) -> Result<Vec<AssetCard>, ServerFnError> {
     let st = ctx::state()?;
-    let user = ctx::user(&st).await?;
+    // Approving, publishing and rolling back are the owner's decisions.
+    let user = ctx::owner(&st).await?;
     let (_, ids) = crate::studio::finish_logo(&st.site, &user, &id).await.map_err(ServerFnError::new)?;
     Ok(crate::studio::cards(&st, &ids).await)
 }
@@ -963,7 +965,8 @@ pub async fn list_jobs() -> Result<Vec<JobView>, ServerFnError> {
 #[server]
 pub async fn decide_approval(id: String, approve: bool) -> Result<ApprovalView, ServerFnError> {
     let st = ctx::state()?;
-    let user = ctx::user(&st).await?;
+    // Approving, publishing and rolling back are the owner's decisions.
+    let user = ctx::owner(&st).await?;
     crate::site::decide_approval(&st, &user, &id, approve).await.map_err(ServerFnError::new)
 }
 
@@ -1021,7 +1024,8 @@ pub async fn set_asset_rights(id: String, rights: String) -> Result<AssetCard, S
 #[server]
 pub async fn decide_copy(review: String, item: String, accept: bool) -> Result<Vec<AssetCard>, ServerFnError> {
     let st = ctx::state()?;
-    let user = ctx::user(&st).await?;
+    // Approving, publishing and rolling back are the owner's decisions.
+    let user = ctx::owner(&st).await?;
     let kind: Option<(String, String)> = jugg_db::sqlx::query_as("SELECT target_kind, target FROM copy_reviews WHERE id = ?").bind(&review).fetch_optional(&st.pool).await?;
     let (kind, target) = kind.ok_or_else(|| ServerFnError::new("That review is gone."))?;
     if kind == "page" {
@@ -1029,14 +1033,22 @@ pub async fn decide_copy(review: String, item: String, accept: bool) -> Result<V
         return Ok(vec![]);
     }
     let Some(recipe) = crate::copy_review::decide_asset(&st.site, &review, &item, accept, &user).await.map_err(ServerFnError::new)? else { return Ok(vec![]) };
-    crate::assets::remake(&st, &target, recipe).await.map_err(ServerFnError::new)
+    match crate::assets::remake(&st, &target, recipe).await {
+        Ok(made) if !made.is_empty() => Ok(made),
+        failed => {
+            // Nothing was made: the suggestion stays open to try again.
+            crate::copy_review::reopen(&st.site, &review, &item).await;
+            Err(ServerFnError::new(failed.err().unwrap_or_else(|| "The post couldn't be remade.".into())))
+        }
+    }
 }
 
 /// The owner pressing Publish in the Website panel is the approval.
 #[server]
 pub async fn publish_site(site: Option<String>) -> Result<String, ServerFnError> {
     let st = ctx::state()?;
-    let user = ctx::user(&st).await?;
+    // Approving, publishing and rolling back are the owner's decisions.
+    let user = ctx::owner(&st).await?;
     let site = st.site.resolve_site(site.as_deref()).await.map_err(ServerFnError::new)?;
     st.site.publish(&site, &user).await.map_err(ServerFnError::new)
 }
@@ -1062,7 +1074,8 @@ pub async fn rename_asset(id: String, title: String) -> Result<AssetCard, Server
 #[server]
 pub async fn settle_tweak(id: String, replace: bool) -> Result<AssetCard, ServerFnError> {
     let st = ctx::state()?;
-    let user = ctx::user(&st).await?;
+    // Approving, publishing and rolling back are the owner's decisions.
+    let user = ctx::owner(&st).await?;
     crate::assets::settle_tweak(&st, &user, &id, replace).await.map_err(ServerFnError::new)
 }
 
@@ -1084,7 +1097,8 @@ pub async fn discard_asset(id: String, undo: bool) -> Result<(), ServerFnError> 
 #[server]
 pub async fn rollback_site(site: Option<String>) -> Result<String, ServerFnError> {
     let st = ctx::state()?;
-    let user = ctx::user(&st).await?;
+    // Approving, publishing and rolling back are the owner's decisions.
+    let user = ctx::owner(&st).await?;
     let site = st.site.resolve_site(site.as_deref()).await.map_err(ServerFnError::new)?;
     st.site.rollback(&site, &user).await.map_err(ServerFnError::new)
 }

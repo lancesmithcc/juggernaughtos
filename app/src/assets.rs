@@ -681,9 +681,9 @@ type Outgoing = (String, String, String, String, String, Option<i64>);
 
 /// An asset that is about to leave: its row, its bytes and the state findings.
 async fn outgoing(st: &AppState, id: &str) -> Option<(Outgoing, Vec<u8>, Vec<crate::export::Finding>)> {
-    let row: Option<(String, String, String, String, String, Option<i64>, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT storage_path, kind, title, status, sha256, discarded_at, origin, rights FROM assets WHERE id = ?").bind(id).fetch_optional(&st.pool).await.ok().flatten();
-    let (a, b, c, d, e, f, origin, rights) = row?;
+    let row: Option<(String, String, String, String, String, Option<i64>, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT storage_path, kind, title, status, sha256, discarded_at, origin, rights, parent_id FROM assets WHERE id = ?").bind(id).fetch_optional(&st.pool).await.ok().flatten();
+    let (a, b, c, d, e, f, origin, rights, parent) = row?;
     let row = (a, b, c, d, e, f);
     if row.0.contains('/') || row.0.contains("..") {
         return None;
@@ -691,6 +691,16 @@ async fn outgoing(st: &AppState, id: &str) -> Option<(Outgoing, Vec<u8>, Vec<cra
     let bytes = std::fs::read(st.cfg.assets_dir().join(&row.0)).ok()?;
     let mut findings = crate::export::asset_state(&row.3, row.5.is_some(), &row.4, &bytes);
     findings.extend(crate::export::rights(origin.as_deref(), rights.as_deref()));
+    // Something made from an image the owner added carries that image's rights.
+    if let Some(p) = parent {
+        let pr: Option<(Option<String>, Option<String>)> = sqlx::query_as("SELECT origin, rights FROM assets WHERE id = ?").bind(&p).fetch_optional(&st.pool).await.ok().flatten();
+        if let Some((po, prr)) = pr {
+            findings.extend(crate::export::rights(po.as_deref(), prr.as_deref()).into_iter().map(|mut f| {
+                f.message = format!("the image it was made from: {}", f.message);
+                f
+            }));
+        }
+    }
     Some((row, bytes, findings))
 }
 

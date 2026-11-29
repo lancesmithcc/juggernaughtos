@@ -55,6 +55,9 @@ pub async fn propose(env: &SiteEnv, next: &BrandStandards, changes: Vec<String>,
     if fields.is_empty() {
         return Err("nothing to change: the voice already says that".into());
     }
+    // Discard-then-insert as one step: never two open proposals.
+    static PROPOSING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = PROPOSING.lock().await;
     let base = active_version(env).await?;
     let now = jugg_core::now_unix();
     sqlx::query("UPDATE voice_revisions SET status = 'discarded', decided_by = ?, decided_at = ? WHERE status = 'draft'").bind(by).bind(now).execute(&env.pool).await.map_err(|e| e.to_string())?;
@@ -111,9 +114,14 @@ pub async fn approve(env: &SiteEnv, id: &str, by: &str) -> Result<i64, String> {
     if won == 0 {
         return Err("That voice change was already decided.".into());
     }
-    let mut next = current.clone();
+    // Re-read the active brand after winning, so an edit saved meanwhile isn't lost.
+    let mut next = env.brand.read().await.clone();
     next.voice = voice;
-    crate::studio::save_brand(env, &next).await?;
+    if let Err(e) = crate::studio::save_brand(env, &next).await {
+        // Not applied: put the proposal back so the owner can try again.
+        let _ = sqlx::query("UPDATE voice_revisions SET status = 'draft', decided_by = NULL, decided_at = NULL WHERE id = ? AND status = 'approved'").bind(id).execute(&env.pool).await;
+        return Err(e);
+    }
     let version = active_version(env).await?;
     sqlx::query("UPDATE voice_revisions SET brand_version = ? WHERE id = ?").bind(version).bind(id).execute(&env.pool).await.map_err(|e| e.to_string())?;
     let _ = jugg_db::audit::append(&env.pool, Some(&env.signer), by, "brand.voice_approved", &json!({ "revision": id, "version": version, "fields": changed_fields(&current.voice, &next.voice) })).await;

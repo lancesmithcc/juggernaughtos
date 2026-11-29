@@ -267,6 +267,8 @@ impl SiteEnv {
     /// `anyway`: the owner chose to publish despite standards that allow it; each
     /// broken rule is recorded as their override. Security rules still block.
     pub async fn publish_with(&self, site: &str, by: &str, anyway: bool) -> Result<String, String> {
+        // Drafts saved after this moment aren't in this release, so they stay drafts.
+        let started = jugg_core::now_unix();
         let (mut built, mut extra, mut used) = self.build(site).await?;
         if !built.publishable() && anyway {
             let mut recorded = 0;
@@ -375,7 +377,7 @@ impl SiteEnv {
             .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE site_pages SET status = 'published' WHERE status = 'draft' AND site_id = ?").bind(site).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE site_pages SET status = 'published' WHERE status = 'draft' AND site_id = ? AND updated_at < ?").bind(site).bind(started).execute(&self.pool).await.map_err(|e| e.to_string())?;
         prune_releases(&releases, &id);
         let _ = jugg_db::audit::append(&self.pool, Some(&self.signer), by, "site.published", &json!({ "site": site, "deploy": id, "pages": built.reports.len() })).await;
         let warnings: usize = built.reports.iter().map(|(_, r)| r.warnings().count()).sum();

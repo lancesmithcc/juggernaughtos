@@ -262,6 +262,28 @@ From `docs/FINAL-PASS-HANDOFF.md`; migrations 0017–0020.
   - Publishing waits until every suggestion is decided. *Publish anyway* records the open ones as
     declined.
 
+- **Hardening after review.** Fixes from the GPT-6.2 Sol and DeepSeek reviews:
+  - **Owner only:** approving or rejecting assets, `finish_logo`, approval cards, copy decisions,
+    settling a tweak, publishing and rolling back all need the owner (`ctx::owner`). Editors and
+    viewers no longer can.
+  - **Checked inputs:** logos (the site header, `/brand-mark.svg`) and photos used in posts load
+    through `studio::checked_source`, which applies the same state, hash and rights checks as an
+    export.
+  - **Rights carry over:** a derived asset inherits the rights requirement of the image it was made
+    from.
+  - **SVG checks:** references to outside files are caught with any spacing, quoting or scheme,
+    and `@import` is caught too. A cut-off document or an entity declaration is blocked.
+  - **Locked facts:** they are compared as whole extracted values, so `$5` inside `$50` no longer
+    counts as kept.
+  - **Concurrency:** copy decisions, review storage and voice proposals are serialized. A failed
+    voice save reopens the proposal; a failed post remake reopens the suggestion.
+  - **Publishing:** it marks as published only the drafts that went into the release.
+  - **Provenance:** deduplicated images keep their first provenance record. `inspect` runs only
+    after the 25 MB size cap.
+  - **Known gap:** an agent page save made between a copy accept's hash check and its page write
+    can still be overwritten. The window is narrow, and closing it needs page saves to become
+    compare-and-set.
+
 Not built yet:
 
 - C2PA signature validation, and re-signing derivatives with an ingredient link.
