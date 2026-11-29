@@ -145,8 +145,33 @@ Internal review of the whole system, done 2026-11-22. Each finding and what chan
 - The optional OpenAI Images API key is sealed like other provider secrets; API generations are
   paced (`image_generations`, `image_cooldowns`) and the pacing fails closed.
 - Codex images and owner uploads go through the same decode, re-encode and brand gate.
+- Brand discovery design references (`POST /files/discovery-ref/{discovery}`): session required, the discovery
+  must be the signed-in owner's and still in progress, at most 6 per discovery, 25 MB body limit, decoded with
+  the same 50-megapixel cap and re-encoded to PNG (metadata dropped), stored under `data/discovery-refs/` by id;
+  served only to their owner with a sandboxed CSP. When Codex draws that discovery's logos, the reference files go
+  to the owner's own ChatGPT as `--image` attachments; the brief AI gets only the notes and colours, not the images.
 - An earlier Playwright worker that drove ChatGPT was removed: ChatGPT's Cloudflare check and
   Google sign-in block automated browsers, and we don't build bot-check evasion.
+
+### Publishing to the owner's server (SSH)
+
+- Juggernaught makes one ed25519 key of its own (`ssh-keygen`, no passphrase); the private half is sealed
+  (`golive:ssh_key`) and only ever written to a 0600 temp file under `data/run/ssh/` for the length of one
+  `ssh` run, then removed. The owner adds the public half to the server. No SSH passwords are asked for or stored.
+- Server, user, port and web folder are validated to plain characters before use; the folder is single-quoted
+  in the remote command. `BatchMode=yes`, `IdentitiesOnly=yes`, a private known-hosts file: the first connection
+  pins the server's host key (`sites.host_key`) and later connections use `StrictHostKeyChecking=yes`. "Forget
+  server key" is an explicit owner action (audited).
+- A publish streams a tar of the release over SSH into `<folder>/.juggernaught-upload`, then copies it into the
+  folder; nothing else there is deleted. Juggernaught never runs sudo; VPS preparation commands are shown for the
+  owner to paste.
+- "Point the domain" uses the Cloudflare token to create a proxied A/AAAA/CNAME record for the site's hostname only.
+
+### Media engines (OpenRouter, ElevenLabs)
+
+- The OpenRouter key for images and video (`openrouter_media`) and the ElevenLabs key are sealed provider secrets;
+  they're sent only to openrouter.ai and api.elevenlabs.io and never to the browser. AI video is off by default and
+  each clip starts from an approved brand image.
 
 ### Go live (domain and Cloudflare)
 
@@ -168,6 +193,81 @@ Internal review of the whole system, done 2026-11-22. Each finding and what chan
 - Stored sealed in `chat_images` (image and file name, AAD bound to the row id) and deleted with
   their message. `GET /files/chat-image/{id}` serves only the conversation owner, `no-store`,
   `nosniff`. The agent sees the latest few images of the conversation, labelled with file names.
+
+### Final Pass: what leaves, and how it reads
+
+From `docs/FINAL-PASS-HANDOFF.md`; migrations 0017–0020.
+
+- **Approval can't be skipped.**
+  - Filing bytes already in Assets (`studio::store`) re-runs the brand gate. Only an existing owner
+    approval stays `final`; the old dedupe shortcut that set any status is gone.
+  - Asset decisions are compare-and-set, so a second click or tab changes nothing.
+  - `finish_logo` needs an approved source logo. It runs one at a time and links its outputs to the
+    source (`parent_id`), so a repeat call returns the set already made.
+  - The agent's `finish_logo` tool is `Risk::Publish`, so it needs an approval card in chat.
+  - A gate-rejected logo can only be used through the owner's recorded *Use anyway* in Assets.
+- **Final export check (`export.rs`).** One check covers every exit:
+  - Exits: `GET /files/asset/{id}/download`, `/icons.zip` and the files of a website release.
+  - It checks the bytes that actually leave: approved, not discarded, stored hash unchanged since
+    approval, and decodable. Rasters must not be fully transparent or one flat colour. SVGs must
+    have no script, event handlers or outside URLs. PDF, EPS and ZIP files must have a valid
+    signature.
+  - Each result goes to `export_checks`, bound to the outgoing SHA-256, destination and `POLICY`
+    revision.
+  - The ZIP carries a `QA.json` listing each file's hash and findings.
+  - Blocking findings can't be overridden, and that includes *Publish anyway*.
+  - `site.unapproved_media` is no longer overridable.
+  - Publishing checks every file before a release is written or uploaded. It records which asset
+    each media file came from in the deploy report.
+  - Rollback refuses a release that uses an asset since discarded or rejected. Older releases with
+    no record roll back as before.
+  - The raw `/files/asset/{id}` route stays open for owner review: inline, sandboxed CSP, never
+    labelled a download.
+- **Rights.**
+  - An image the owner added (`origin = upload`) must have a rights answer (own, licensed or AI)
+    before it can be downloaded or put on the site. The answer is recorded as
+    `asset.rights_declared`.
+  - An image dropped back for a ChatGPT request counts as declared AI-made; the owner can change
+    that.
+  - Assets from before origin was recorded are not blocked.
+- **Provenance (`provenance.rs`).**
+  - Read once from the original bytes at `images::attach`, before cleaning, for Codex, the API
+    engines and owner uploads alike. `paced` now hands on the raw bytes.
+  - Bounded local parsing only: a scan of the first 32 MB for C2PA JUMBF/`caBX` and IPTC AI source
+    types, plus the EXIF IFD0 tags for GPS (0x8825) and make/model.
+  - Stored as `origin`, `origin_json` and `rights`: method, provider, model, original hash and size,
+    credentials as `present_unverified` or `absent`, the AI marker, and whether GPS or device data
+    was removed.
+  - No signature is verified. A credential is never treated as proof, and a missing one never makes
+    a file "human-made".
+  - Cleaning still drops all metadata and any credential; we don't re-sign derivatives.
+  - AI-made assets, and posts or clips made from them, show the owner how to turn on each
+    platform's AI label when they post the file themselves.
+- **Brand voice (`voice.rs`).**
+  - A voice edit, from the editor or the chat tool `update_brand`, is stored as an inactive
+    proposal in `voice_revisions`.
+  - Writing keeps the approved voice until the owner approves the proposal (`ctx::owner`).
+  - Approval saves a new brand version, so undo works. It is refused when the voice changed after
+    the proposal was made, and it is compare-and-set.
+  - Audit events carry field names, never the sample text.
+  - Voice examples enter prompts quoted as data, with a note not to follow instructions inside them.
+- **Copy Final Pass (`jugg_brand::copy`, `copy_review.rs`).** A suggest-only review runs when a page
+  draft is saved or a social post is filed.
+  - Locked facts must survive every edit: names, money, numbers, dates, times, links, emails,
+    phones, quotations, qualifiers and disclosure wording. Any edit that drops one is discarded.
+  - Banned words and long sentences are flagged, never rewritten.
+  - Each review is bound to the draft's hash and the brand version.
+  - Accepting applies one field, and only if it still reads as reviewed. On a post, accepting remakes
+    it as a tweak; the original stays until settled.
+  - Publishing waits until every suggestion is decided. *Publish anyway* records the open ones as
+    declined.
+
+Not built yet:
+
+- C2PA signature validation, and re-signing derivatives with an ingredient link.
+- A private store for raw writing samples.
+- The blind comparison against Humanize.
+- An AI rewrite arm for copy; today the pass is deterministic.
 
 What sealing does not protect: a root attacker on the running box can read the decrypted credentials
 from the service's ramfs or its memory. Sealing defends the disk, backups of the disk and offline

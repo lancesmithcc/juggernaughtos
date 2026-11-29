@@ -80,7 +80,37 @@ fn add_images(
 pub fn ChatPage() -> impl IntoView {
     let overview = Resource::new(|| (), |_| get_overview());
     let messages = RwSignal::new(Vec::<Msg>::new());
-    let draft = RwSignal::new(String::new());
+    // `/?ask=…` (from an empty Assets filter, say) starts the composer with the request.
+    let asked = leptos_router::hooks::use_query_map().with_untracked(|q| q.get("ask")).unwrap_or_default();
+    // `/?tweak=<asset id>` or `/?tweak=brand` (the Tweak buttons): changes to something
+    // already made, in plain words. Stays on until the owner closes it.
+    let tweak_target = leptos_router::hooks::use_query_map().with_untracked(|q| q.get("tweak")).filter(|t| !t.is_empty());
+    let arrived_asking = !asked.is_empty() || tweak_target.is_some();
+    let draft = RwSignal::new(asked);
+    let tweak = RwSignal::new(tweak_target.clone());
+    provide_context(crate::pages::assets::TweakTarget(tweak));
+    let tweak_card = Resource::new(move || tweak.get(), |t| async move {
+        match t {
+            Some(id) if id != "brand" => crate::api::get_asset_card(id).await.ok(),
+            _ => None,
+        }
+    });
+    Effect::new(move |_| {
+        #[cfg(feature = "hydrate")]
+        if arrived_asking {
+            // After the page has painted, so nothing else takes focus back.
+            set_timeout(|| {
+                if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("composer-input")) {
+                    use leptos::wasm_bindgen::JsCast;
+                    if let Ok(t) = el.dyn_into::<web_sys::HtmlElement>() {
+                        let _ = t.focus();
+                    }
+                }
+            }, std::time::Duration::from_millis(120));
+        }
+        #[cfg(not(feature = "hydrate"))]
+        let _ = arrived_asking;
+    });
     let conversation = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let next_id = StoredValue::new(0usize);
@@ -112,15 +142,16 @@ pub fn ChatPage() -> impl IntoView {
             attachment_error.set(None);
         }
 
+        let tweaking = tweak.get_untracked();
         leptos::task::spawn_local(async move {
             let conv = conversation.get_untracked();
             let result = async {
                 #[cfg(feature = "hydrate")]
                 if has_images {
                     let files = queued.with_untracked(|items| items.iter().map(|image| image.file.clone()).collect());
-                    return crate::client::send_chat_images(conv, text.clone(), files).await;
+                    return crate::client::send_chat_images(conv, text.clone(), files, tweaking.clone()).await;
                 }
-                start_turn(conv, text.clone()).await.map_err(|e| e.to_string().replace("error running server function: ", ""))
+                start_turn(conv, text.clone(), tweaking.clone()).await.map_err(|e| e.to_string().replace("error running server function: ", ""))
             }.await;
             if manual {
                 sending.set(false);
@@ -195,7 +226,9 @@ pub fn ChatPage() -> impl IntoView {
                 <Show when=empty fallback=|| view! {
                     <div class="plate slim"><span class="plate-no" aria-hidden="true">"1"</span><h1>"Chat"</h1></div>
                 }>
-                    <div class="plate"><span class="plate-no" aria-hidden="true">"1"</span><h1 class="greeting">{move || greet.get()}</h1></div>
+                    <div class="plate"><span class="plate-no" aria-hidden="true">"1"</span><h1 class="greeting">{move || greet.get()}</h1>
+                        <crate::icons::Icon name="chat" size=120 stroke=1.25 class="plate-art"/>
+                    </div>
                 </Show>
             </div>
 
@@ -204,6 +237,9 @@ pub fn ChatPage() -> impl IntoView {
                     <Message msg=m/>
                 </For>
             </div>
+            <Show when=empty>
+                <Parade draft=draft/>
+            </Show>
 
             <div class="dock">
                 // The question sits right above the suggestions and composer that answer it.
@@ -227,7 +263,8 @@ pub fn ChatPage() -> impl IntoView {
                                 <div class="suggestions">
                                     {suggestions.clone().into_iter().enumerate().map(|(i, s)| {
                                         let label = s.clone();
-                                        view! { <button class="chip" style=format!("--i:{i}") on:click=move |_| submit(label.clone(), true)>{s}</button> }
+                                        let pict = crate::icons::icon_for_words(&s);
+                                        view! { <button class="chip" style=format!("--i:{i}") on:click=move |_| submit(label.clone(), true)><crate::icons::Icon name=pict size=16/>{s}</button> }
                                     }).collect_view()}
                                 </div>
                             </Show>
@@ -278,12 +315,39 @@ pub fn ChatPage() -> impl IntoView {
                             </For>
                         </ul>
                     </Show>
+                    {move || tweak.get().map(|t| {
+                        let brand = t == "brand";
+                        view! {
+                            <div class="tweak-bar" role="status">
+                                <Suspense fallback=|| ()>
+                                    {move || tweak_card.get().flatten().and_then(|c| c.preview_url.clone()).map(|p| view! { <img src=p alt=""/> })}
+                                </Suspense>
+                                <crate::icons::Icon name="sparkle" size=16/>
+                                <span class="tweak-what">
+                                    <strong>"Tweaking "</strong>
+                                    <Suspense fallback=|| view! { <span>"…"</span> }>
+                                        {move || if brand {
+                                            "your brand standards".to_string()
+                                        } else {
+                                            tweak_card.get().flatten().map(|c| format!("“{}”", c.title)).unwrap_or_else(|| "this asset".into())
+                                        }}
+                                    </Suspense>
+                                    <small>{if brand { "Say what to change: colours, fonts, voice, imagery, audience. It's saved as a new version you can undo." } else { "Say what to change. The original stays until you approve the new version." }}</small>
+                                </span>
+                                <button type="button" class="tweak-x" aria-label="Stop tweaking" title="Stop tweaking" on:click=move |_| tweak.set(None)><crate::icons::Icon name="close" size=14/></button>
+                            </div>
+                        }
+                    })}
                     <label for="composer-input" class="sr-only">"Message Juggernaught"</label>
                     <textarea
                         id="composer-input"
                         rows="1"
                         readonly=move || sending.get()
-                        placeholder="Ask for a logo, a post, a page, a poster…"
+                        placeholder=move || match tweak.get().as_deref() {
+                            Some("brand") => "Make the green a bit deeper, and never say “solutions”",
+                            Some(_) => "Bigger logo, warmer colours, shorter headline…",
+                            None => "Ask for a logo, a post, a page, a poster…",
+                        }
                         prop:value=move || draft.get()
                         on:input=move |ev| draft.set(event_target_value(&ev))
                         on:keydown=move |ev: leptos::ev::KeyboardEvent| {
@@ -308,7 +372,7 @@ pub fn ChatPage() -> impl IntoView {
                         <button type="button" class="icon-btn" aria-label="Attach images" title="Attach images"
                             disabled=move || sending.get() on:click=move |_| {
                                 if let Some(input) = file_input.get() { input.click(); }
-                            }><crate::icons::Icon name="plus" size=20/></button>
+                            }><crate::icons::Icon name="attach" size=20/></button>
                         <span class="composer-status" role="status">{move || if sending.get() && queued.with(|i| !i.is_empty()) { "Uploading images…" } else { "" }}</span>
                         <button type="submit" class="send" aria-label="Send"
                             disabled=move || busy.get() || (draft.with(|d| d.trim().is_empty()) && queued.with(|i| i.is_empty()))><crate::icons::Icon name="send" size=20/></button>
@@ -354,7 +418,7 @@ fn Message(msg: Msg) -> impl IntoView {
                 </Show>
                 {move || live.get().map(|l| view! { <p class="live">{l}</p> })}
                 <Show when=waiting fallback=move || view! { <div class="text md" inner_html=move || crate::markdown::render(&text.get())></div> }>
-                    <span class="dots" aria-label="Working"><i></i><i></i><i></i></span>
+                    <span class="dots" role="img" aria-label="Working"><i></i><i></i><i></i></span>
                 </Show>
                 <Show when=move || !handoffs.with(|h| h.is_empty())>
                     <div class="chat-handoffs">
@@ -577,4 +641,40 @@ fn greeting() -> &'static str {
     }
     #[allow(unreachable_code)]
     "Welcome back."
+}
+
+/// The empty chat's row of things Juggernaught makes. They idle; as the owner types,
+/// the one their words point at steps forward. Clicking one starts that request.
+#[component]
+fn Parade(draft: RwSignal<String>) -> impl IntoView {
+    const KINDS: [(&str, &str, &str); 9] = [
+        ("logo", "Logos", "Make me a logo"),
+        ("card", "Cards", "Design a business card"),
+        ("mail", "Signatures", "Make my email signature"),
+        ("social", "Posts", "Make a social post for Instagram"),
+        ("website", "Website", "Build my website"),
+        ("image", "Images", "Make an image for my homepage"),
+        ("iconset", "Icons", "Make an icon set for my services"),
+        ("doc", "Flyers", "Make a one-page flyer"),
+        ("video", "Videos", "Make a short video"),
+    ];
+    let guess = move || draft.with(|d| if d.trim().len() < 3 { "" } else { crate::icons::icon_for_words(d) });
+    view! {
+        <div class="parade" class:guessing=move || { let g = guess(); !g.is_empty() && g != "sparkle" }>
+            {KINDS.into_iter().enumerate().map(|(i, (icon, label, ask))| view! {
+                <button type="button" class="parade-item" class:lit=move || guess() == icon style=format!("--i:{i}")
+                    aria-label=format!("{label}: {ask}") on:click=move |_| {
+                        draft.set(ask.to_string());
+                        #[cfg(feature = "hydrate")]
+                        if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("composer-input")) {
+                            use leptos::wasm_bindgen::JsCast;
+                            if let Ok(t) = el.dyn_into::<web_sys::HtmlElement>() { let _ = t.focus(); }
+                        }
+                    }>
+                    <crate::icons::Icon name=icon size=44 stroke=1.5/>
+                    <span>{label}</span>
+                </button>
+            }).collect_view()}
+        </div>
+    }
 }

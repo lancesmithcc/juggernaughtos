@@ -19,7 +19,9 @@ pub fn Panel(no: &'static str, title: &'static str, lede: &'static str, children
 pub fn SectionPlate(no: &'static str, title: &'static str, lede: &'static str) -> impl IntoView {
     view! {
         <header class="panel-head">
-            <div class="plate"><span class="plate-no" aria-hidden="true">{no}</span><h1>{title}</h1></div>
+            <div class="plate"><span class="plate-no" aria-hidden="true">{no}</span><h1>{title}</h1>
+                <crate::icons::Icon name=crate::icons::section_icon(no) size=120 stroke=1.25 class="plate-art"/>
+            </div>
             <p>{lede}</p>
         </header>
     }
@@ -33,9 +35,17 @@ pub fn BrandPanel() -> impl IntoView {
             <Suspense fallback=|| view! { <div class="skeleton"></div> }>
                 {move || Suspend::new(async move {
                     brand.await.map(|b| view! {
+                        <div class="brand-tweak">
+                            <p class="hint">"Want something different? Say it in plain words: “a deeper green”, “Fraunces for headings”, “never say solutions”. Each change is saved as a new version you can undo."</p>
+                            <a class="btn primary small" href="/?tweak=brand"><crate::icons::Icon name="sparkle" size=14/>"Tweak the brand in chat"</a>
+                        </div>
+                        <nav class="manual-toc" aria-label="On this page">
+                            {[("logo", "Logo"), ("colour", "Colour"), ("type", "Type"), ("space", "Spacing"), ("voice", "Voice"), ("imagery", "Imagery"), ("in-use", "In use")]
+                                .into_iter().map(|(id, l)| view! { <a href=format!("#m-{id}")>{l}</a> }).collect_view()}
+                        </nav>
                         {match b.logo.clone() {
                             Some(logo) => view! {
-                                <h2 class="section-h">"Your logo"</h2>
+                                <h2 class="section-h" id="m-logo">"Your logo"</h2>
                                 <div class="brand-logo">
                                     <a class="brand-logo-art" href=logo.url.clone() target="_blank" rel="noopener">
                                         <img src=logo.preview_url.clone().unwrap_or_else(|| logo.url.clone()) alt=format!("{} logo", b.name)/>
@@ -45,33 +55,26 @@ pub fn BrandPanel() -> impl IntoView {
                                         <ul class="logo-files">
                                             {b.logo_files.iter().map(|f| {
                                                 let label = f.title.rsplit(" · ").next().unwrap_or(&f.title).to_string();
-                                                view! { <li><a class="btn ghost small" href=f.url.clone() download="">{label}</a></li> }
+                                                view! { <li><a class="btn ghost small" href=format!("{}/download", f.url)>{label}</a></li> }
                                             }).collect_view()}
                                         </ul>
                                     </div>
                                 </div>
+                                <p class="logo-redo"><a class="btn ghost small" href="/discover?new=1">"Rediscover your brand"</a></p>
+                            }.into_any(),
+                            None => view! {
+                                <section class="discover-cta">
+                                    <h2 class="section-h" id="m-logo">"Find your look"</h2>
+                                    <p class="hint">"Answer twelve quick this-or-thats and get five logo directions, each with its own colours, type and voice. Pick one and it becomes your brand."</p>
+                                    <a class="btn primary" href="/discover">"Start brand discovery"</a>
+                                </section>
                                 <details class="raw logo-redo">
-                                    <summary>"Start over with new logo ideas"</summary>
+                                    <summary>"Or pick a quick logo from your current colours"</summary>
                                     <crate::pages::setup::LogoPicker/>
                                 </details>
                             }.into_any(),
-                            None => view! { <crate::pages::setup::LogoPicker/> }.into_any(),
                         }}
-                        <h2 class="section-h">"Colours"</h2>
-                        <div class="swatch-grid">
-                            {b.colors.into_iter().map(|(slug, hex, usage)| { let style = format!("--c:{hex}"); view! {
-                                <figure class="token" style=style>
-                                    <div class="token-chip"></div>
-                                    <figcaption><strong>{slug}</strong><code>{hex}</code><span>{usage}</span></figcaption>
-                                </figure>
-                            }}).collect_view()}
-                        </div>
-                        <h2 class="section-h">"Type"</h2>
-                        <div class="type-specimen">
-                            <p class="specimen-h">{b.heading_font.clone()}</p>
-                            <p class="specimen-b">{b.body_font.clone()}</p>
-                            <dl class="kv spec"><dt>"Headings"</dt><dd>{b.heading_font.clone()}</dd><dt>"Body text"</dt><dd>{b.body_font.clone()}</dd></dl>
-                        </div>
+                        <Manual b=b.clone() reload=Callback::new(move |_| brand.refetch())/>
                         <details class="raw"><summary>"Machine-readable standards (DESIGN.md)"</summary><pre>{b.design_md}</pre></details>
                     })
                 })}
@@ -82,7 +85,9 @@ pub fn BrandPanel() -> impl IntoView {
 
 #[component]
 pub fn WebsitePanel() -> impl IntoView {
-    let site = Resource::new(|| (), |_| get_site());
+    // Which website is shown (several sites can each have their own pages and domain).
+    let which = RwSignal::new(None::<String>);
+    let site = Resource::new(move || which.get(), get_site);
     let std = Resource::new(|| (), |_| get_standards());
     let msg = RwSignal::new(None::<String>);
     let working = RwSignal::new(false);
@@ -92,11 +97,12 @@ pub fn WebsitePanel() -> impl IntoView {
         working.set(true);
         msg.set(None);
         can_force.set(false);
+        let w = which.get_untracked();
         leptos::task::spawn_local(async move {
             let r = match what {
-                "publish" => publish_site().await,
-                "anyway" => publish_site_anyway().await,
-                _ => rollback_site().await,
+                "publish" => publish_site(w).await,
+                "anyway" => publish_site_anyway(w).await,
+                _ => rollback_site(w).await,
             };
             match r {
                 Ok(m) => msg.set(Some(m)),
@@ -118,12 +124,34 @@ pub fn WebsitePanel() -> impl IntoView {
                         let has_drafts = s.pages.iter().any(|p| p.2 == "draft");
                         let can_rollback = s.deploys.iter().filter(|d| d.1 == "superseded").count() > 0;
                         let no_pages = s.pages.is_empty();
+                        let current = s.site.clone();
+                        let preview_base = s.preview.clone();
+                        let hosting = match s.hosting.as_str() {
+                            "vps" => "On your server, behind Cloudflare",
+                            "other" => "On your other host",
+                            "here" => "Served by this Juggernaught",
+                            _ => "Hosting not chosen yet",
+                        };
                         view! {
+                            <div class="site-switch" role="group" aria-label="Websites">
+                                {s.sites.iter().map(|(id, name, host)| {
+                                    let (id2, on) = (id.clone(), *id == current);
+                                    view! {
+                                        <button type="button" class="site-chip" aria-pressed=on.to_string() on:click=move |_| { msg.set(None); which.set(Some(id2.clone())); }>
+                                            <strong>{name.clone()}</strong><span>{if host.is_empty() { "no domain yet".to_string() } else { host.clone() }}</span>
+                                        </button>
+                                    }
+                                }).collect_view()}
+                                <a class="site-chip add" href="/go-live"><crate::icons::Icon name="plus" size=14/>"Add a site"</a>
+                            </div>
+                            <div class="site-window" data-live=s.live.to_string()>
+                            <div class="site-chrome" aria-hidden="true"><i></i><i></i><i></i></div>
                             <div class="site-status">
                                 <div>
-                                    <a class="site-url" href=s.public_url.clone() target="_blank" rel="noopener">{s.public_url.clone()}</a>
+                                    <a class="site-url" href=s.public_url.clone() target="_blank" rel="noopener"><crate::icons::Icon name="globe" size=20/>{s.public_url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string()}</a>
                                     <p class="note" data-tone=if s.live { "done" } else { "needs" }>{if s.live { "Live." } else { "Not published yet." }}</p>
                                     {has_drafts.then(|| view! { <p class="hint">"You have unpublished changes."</p> })}
+                                    <p class="hint">{hosting}" · "<a href="/go-live">"Domain and hosting"</a></p>
                                 </div>
                                 <div class="site-actions">
                                     {can_rollback.then(|| view! { <button class="btn ghost small" disabled=move || working.get() on:click=move |_| act("rollback")>"Roll back"</button> })}
@@ -131,6 +159,7 @@ pub fn WebsitePanel() -> impl IntoView {
                                         {move || if working.get() { "Publishing…" } else { "Publish" }}
                                     </button>
                                 </div>
+                            </div>
                             </div>
                             {move || msg.get().map(|m| view! {
                                 <div class="site-msg" role="status">
@@ -142,9 +171,20 @@ pub fn WebsitePanel() -> impl IntoView {
                                     })}
                                 </div>
                             })}
+                            {(!s.copy.is_empty()).then(|| view! {
+                                <h2 class="section-h">"Copy suggestions"</h2>
+                                <p class="hint">"A last read of the words on your pages, in your brand voice. Nothing changes unless you accept it; publishing waits until each is decided."</p>
+                                {s.copy.clone().into_iter().map(|(slug, r)| view! {
+                                    <div class="copy-page">
+                                        <p class="copy-page-h"><code>{slug}</code></p>
+                                        <crate::pages::copy::CopySuggestions review=r done=Callback::new(move |_| site.refetch())/>
+                                    </div>
+                                }).collect_view()}
+                            })}
                             <h2 class="section-h">"Pages"</h2>
+                            {no_pages.then(|| view! { <p class="hint">"No pages yet. Ask in chat, for example: “Build the homepage for this site”."</p> })}
                             <ul class="rules">{s.pages.into_iter().map(|(slug, title, status)| {
-                                let preview = format!("/_preview{}", if slug == "/" { "/".to_string() } else { slug.clone() });
+                                let preview = format!("{}{}", preview_base.trim_end_matches('/'), if slug == "/" { "/".to_string() } else { slug.clone() });
                                 view! {
                                     <li class="rule">
                                         <code>{slug}</code>
@@ -178,11 +218,10 @@ pub fn WebsitePanel() -> impl IntoView {
                     std.await.map(|s| view! {
                         <ul class="rules standards">
                             {s.rules.into_iter().map(|(id, level, overridable, why)| view! {
-                                <li class="rule">
+                                <li class="rule" title=id>
                                     <p class="rule-why">{why}</p>
                                     <span class="note" data-tone=if level == "error" { "needs" } else { "" }>{if level == "error" { "Must meet" } else { "Recommended" }}</span>
                                     {(!overridable).then(|| view! { <span class="note" title="A security rule: it can't be skipped from chat or Publish anyway">"Can't be skipped"</span> })}
-                                    <code class="rule-id">{id}</code>
                                 </li>
                             }).collect_view()}
                         </ul>
@@ -201,7 +240,8 @@ pub fn SecurityPanel() -> impl IntoView {
             <Suspense fallback=|| view! { <div class="skeleton"></div> }>
                 {move || Suspend::new(async move {
                     sec.await.map(|s| {
-                        let (attention, caution) = (s.posture.starts_with("Needs attention"), s.posture.contains("keep an eye"));
+                        let attention = s.posture.starts_with("Needs attention");
+                        let caution = !attention && (s.posture.contains("keep an eye") || s.posture.contains("isn't running") || s.posture.starts_with("Development"));
                         view! {
                         <div class="posture" class:attention=attention class:caution=caution><span class="pulse" aria-hidden="true"></span><p>{s.posture}</p></div>
                         {(!s.checks.is_empty()).then(|| view! {
@@ -217,18 +257,28 @@ pub fn SecurityPanel() -> impl IntoView {
                             }).collect_view()}</ul>
                         })}
                         {(s.bans > 0).then(|| view! { <p class="hint">{format!("{} address(es) currently banned at the firewall.", s.bans)}</p> })}
-                        <h2 class="section-h">"Encryption"</h2>
-                        <dl class="kv">{s.crypto.into_iter().map(|(k, v)| view! { <dt>{k}</dt><dd>{v}</dd> }).collect_view()}</dl>
+                        <ul class="guards">
+                            <li><crate::icons::Icon name="lock" size=28 stroke=1.75/><strong>"Encrypted"</strong><p>"Your files, messages and keys are locked with post-quantum encryption."</p></li>
+                            <li><crate::icons::Icon name="server" size=28 stroke=1.75/><strong>"Backed up"</strong><p>"A sealed copy is scheduled every night at 2:00. Only your recovery key opens it."</p></li>
+                            <li><crate::icons::Icon name="eye" size=28 stroke=1.75/><strong>"Watched"</strong><p>{format!("{} sensors on this machine watch for trouble.", s.sensors.len())}</p></li>
+                            <li><crate::icons::Icon name="wrench" size=28 stroke=1.75/><strong>"Patched"</strong><p>{format!("{} scheduled jobs keep the system patched and checked on their own.", s.tasks.len())}</p></li>
+                        </ul>
                         <h2 class="section-h">"Signed-in devices"</h2>
-                        <ul class="rules">{s.sessions.into_iter().map(|(device, method, _)| view! {
-                            <li class="rule"><strong>{device}</strong><span class="badge">{method}</span></li>
+                        <ul class="rules">{s.sessions.into_iter().enumerate().map(|(i, (device, method, seen))| view! {
+                            <li class="rule"><strong>{device}</strong><span class="badge">{method}</span>
+                                <p>{if i == 0 { format!("Most recent · last seen {}", crate::pages::assets::day(seen)) } else { format!("Last seen {}", crate::pages::assets::day(seen)) }}</p></li>
                         }).collect_view()}</ul>
-                        <h2 class="section-h">"Sensors on this machine"</h2>
-                        <div class="filters">{s.sensors.into_iter().map(|x| view! { <span class="chip static">{x}</span> }).collect_view()}</div>
-                        <h2 class="section-h">"Automatic maintenance"</h2>
-                        <ul class="rules">{s.tasks.into_iter().map(|(n, when, what)| view! {
-                            <li class="rule"><code>{n}</code><span class="badge">{when}</span><p>{what}</p></li>
-                        }).collect_view()}</ul>
+                        <details class="techie">
+                            <summary><crate::icons::Icon name="key" size=18/>"Details for your IT person"</summary>
+                            <h3 class="sub-h">"Encryption"</h3>
+                            <dl class="kv">{s.crypto.into_iter().map(|(k, v)| view! { <dt>{k}</dt><dd>{v}</dd> }).collect_view()}</dl>
+                            <h3 class="sub-h">"Sensors on this machine"</h3>
+                            <div class="filters">{s.sensors.into_iter().map(|x| view! { <span class="chip static">{x}</span> }).collect_view()}</div>
+                            <h3 class="sub-h">"Automatic maintenance"</h3>
+                            <ul class="rules">{s.tasks.into_iter().map(|(n, when, what)| view! {
+                                <li class="rule"><code>{n}</code><span class="badge">{when}</span><p>{what}</p></li>
+                            }).collect_view()}</ul>
+                        </details>
                         }
                     })
                 })}
@@ -245,12 +295,11 @@ pub fn SettingsPanel() -> impl IntoView {
         <Panel no="6" title="Settings" lede="Connect intelligence, manage how you sign in, and see the tools I can use.">
             <h2 class="section-h">"Intelligence"</h2>
             <Intelligence/>
-            <h2 class="section-h">"Image generation"</h2>
-            <ChatGptImages/>
-            <ImageSettings/>
+            <MediaSettingsPanel/>
             <h2 class="section-h">"Signing in"</h2>
             <SignIn/>
-            <h2 class="section-h">"Creative tools"</h2>
+            <details class="techie">
+            <summary><crate::icons::Icon name="server" size=18/>"Creative apps installed on this machine"</summary>
             <Suspense fallback=|| view! { <div class="skeleton"></div> }>
                 {move || Suspend::new(async move {
                     suite.await.map(|t| {
@@ -280,26 +329,25 @@ pub fn SettingsPanel() -> impl IntoView {
                     })
                 })}
             </Suspense>
+            </details>
             <h2 class="section-h">"What I can do"</h2>
             <Suspense fallback=|| view! { <div class="skeleton"></div> }>
                 {move || Suspend::new(async move {
-                    tools.await.map(|t| view! {
-                        <ul class="rules standards">{t.into_iter().map(|x| {
-                            let effect = match x.risk.as_str() {
-                                "read" => "Looks only",
-                                "create" => "Makes drafts",
-                                "modify" => "Changes things, asks first if risky",
-                                "publish" => "Publishes, always asks first",
-                                _ => "Asks first",
-                            };
-                            view! {
-                                <li class="rule">
-                                    <p class="rule-why">{x.description}</p>
-                                    <span class="note">{effect}</span>
-                                    <code class="rule-id">{x.name}</code>
+                    tools.await.map(|t| {
+                        let mut seen = std::collections::HashSet::new();
+                        let cells = t.into_iter().filter_map(|x| {
+                            let (icon, title, what, effect) = capability(&x.name)?;
+                            seen.insert(title).then_some(())?;
+                            Some(view! {
+                                <li class="cap" title=x.name>
+                                    <crate::icons::Icon name=icon size=28 stroke=1.75/>
+                                    <strong>{title}</strong>
+                                    <p>{what}</p>
+                                    <span class="note" data-tone=if effect.starts_with("Always") { "needs" } else { "" }>{effect}</span>
                                 </li>
-                            }
-                        }).collect_view()}</ul>
+                            })
+                        }).collect_view();
+                        view! { <ul class="caps">{cells}</ul> }
                     })
                 })}
             </Suspense>
@@ -359,9 +407,7 @@ fn Intelligence() -> impl IntoView {
                 }).collect_view()}
             </div>
             <div class="provider-fields">
-                <label>"Model (optional)"
-                    <input placeholder="Leave blank for the default" prop:value=move || model.get() on:input=move |ev| model.set(event_target_value(&ev))/>
-                </label>
+                <ModelSelect kind=Signal::derive(move || kind.get()) value=model label="Model" default_label="Default (recommended)"/>
                 <Show when=move || kind.with(|k| k == "openrouter")>
                     <label>"OpenRouter API key"
                         <input type="password" autocomplete="off" placeholder=move || if current.get().and_then(|r| r.ok()).is_some_and(|p| p.has_openrouter_key) { "Saved · enter a new key to replace" } else { "sk-or-…" }
@@ -450,41 +496,647 @@ fn ChatGptImages() -> impl IntoView {
     }
 }
 
+/// A model picked from the provider's own list (fetched live where the provider
+/// publishes one). The saved value stays selectable even if it left the list.
 #[component]
-fn ImageSettings() -> impl IntoView {
-    let current = Resource::new(|| (), |_| image_settings());
-    let key = RwSignal::new(String::new());
-    let model = RwSignal::new(String::new());
-    let msg = RwSignal::new(None::<String>);
+pub fn ModelSelect(kind: Signal<String>, value: RwSignal<String>, label: &'static str, default_label: &'static str) -> impl IntoView {
+    let options = Resource::new(move || kind.get(), |k| async move { if k.is_empty() { Ok(vec![]) } else { crate::api::model_options(k).await } });
+    let filter = RwSignal::new(String::new());
+    view! {
+        <label class="model-select">{label}
+            <Suspense fallback=|| view! { <select disabled=true><option>"Loading models…"</option></select> }>
+                {move || Suspend::new(async move {
+                    let list = options.await.unwrap_or_default();
+                    let long = list.len() > 30;
+                    let list = StoredValue::new(list);
+                    view! {
+                        {long.then(|| view! {
+                            <input class="model-filter" type="search" placeholder="Filter models" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev))/>
+                        })}
+                        <select prop:value=move || value.get() on:change=move |ev| value.set(event_target_value(&ev))>
+                            <option value="">{default_label}</option>
+                            {move || {
+                                let f = filter.get().to_lowercase();
+                                let cur = value.get();
+                                let mut shown: Vec<(String, String)> = list.get_value().into_iter().filter(|(id, name)| f.is_empty() || id.to_lowercase().contains(&f) || name.to_lowercase().contains(&f) || *id == cur).collect();
+                                if !cur.is_empty() && !shown.iter().any(|(id, _)| *id == cur) {
+                                    shown.insert(0, (cur.clone(), format!("{cur} (current)")));
+                                }
+                                shown.into_iter().map(|(id, name)| {
+                                    let sel = id == cur;
+                                    let text = if name == id { id.clone() } else { format!("{name} · {id}") };
+                                    view! { <option value=id selected=sel>{text}</option> }
+                                }).collect_view()
+                            }}
+                        </select>
+                    }
+                })}
+            </Suspense>
+        </label>
+    }
+}
+
+/// Images, AI video clips and voiceovers: which engine, which model, which keys.
+#[component]
+fn MediaSettingsPanel() -> impl IntoView {
+    let current = Resource::new(|| (), |_| crate::api::media_settings());
+    let openai = Resource::new(|| (), |_| image_settings());
+    let m = RwSignal::new(crate::api::MediaView::default());
+    let openai_model = RwSignal::new(String::new());
+    let openai_key = RwSignal::new(String::new());
+    let or_key = RwSignal::new(String::new());
+    let xi_key = RwSignal::new(String::new());
+    let msg = RwSignal::new(None::<(&'static str, String)>);
+    let saving = RwSignal::new(false);
     Effect::new(move |_| {
-        if let Some(Ok((_, m))) = current.get() {
-            model.set(m);
+        if let Some(Ok(v)) = current.get() {
+            m.set(v);
         }
     });
-    let save = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        let (k, m) = (key.get_untracked(), model.get_untracked());
+    Effect::new(move |_| {
+        if let Some(Ok((_, model))) = openai.get() {
+            openai_model.set(model);
+        }
+    });
+    // Field helpers over the one settings value.
+    let or_model = RwSignal::new(String::new());
+    let video_model = RwSignal::new(String::new());
+    let eleven_voice = RwSignal::new(String::new());
+    let eleven_model = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        let v = m.get();
+        or_model.set(v.openrouter_image_model);
+        video_model.set(v.video_model);
+        eleven_voice.set(v.eleven_voice);
+        eleven_model.set(v.eleven_model);
+    });
+    let save = move |section: &'static str| {
+        saving.set(true);
+        msg.set(None);
+        let mut v = m.get_untracked();
+        v.openrouter_image_model = or_model.get_untracked();
+        v.video_model = video_model.get_untracked();
+        v.eleven_voice = eleven_voice.get_untracked();
+        v.eleven_model = eleven_model.get_untracked();
+        let (ok, xk) = (Some(or_key.get_untracked()).filter(|k| !k.trim().is_empty()), Some(xi_key.get_untracked()).filter(|k| !k.trim().is_empty()));
+        let (oak, oam) = (openai_key.get_untracked(), openai_model.get_untracked());
         leptos::task::spawn_local(async move {
-            msg.set(Some(match save_image_settings(Some(k).filter(|k| !k.is_empty()), Some(m)).await { Ok(()) => "Saved. Ask for a hero image, a texture or icons in chat.".into(), Err(e) => e.to_string() }));
-            key.set(String::new());
-            current.refetch();
+            let mut r = crate::api::save_media_settings(v, ok, xk).await.map_err(|e| e.to_string().replace("error running server function: ", ""));
+            if r.is_ok() && section == "images" {
+                if let Err(e) = save_image_settings(Some(oak).filter(|k| !k.is_empty()), Some(oam)).await {
+                    r = Err(e.to_string());
+                }
+            }
+            match r {
+                Ok(v) => {
+                    m.set(v);
+                    msg.set(Some((section, "Saved.".into())));
+                }
+                Err(e) => msg.set(Some((section, e))),
+            }
+            or_key.set(String::new());
+            xi_key.set(String::new());
+            openai_key.set(String::new());
+            openai.refetch();
+            saving.set(false);
+        });
+    };
+    let note = move |section: &'static str| move || msg.get().filter(|(s, _)| *s == section).map(|(_, t)| view! { <p class="hint" role="status">{t}</p> });
+    let engine = move |e: &'static str| m.with(|v| v.image_engine == e);
+    let set_engine = move |e: &'static str| m.update(|v| v.image_engine = e.into());
+    let or_key_field = move || view! {
+        <label>"OpenRouter API key"
+            <input type="password" autocomplete="off" placeholder=move || if m.with(|v| v.has_openrouter_key) { "Saved · enter a new key to replace" } else { "sk-or-…" }
+                prop:value=move || or_key.get() on:input=move |ev| or_key.set(event_target_value(&ev))/>
+        </label>
+    };
+    view! {
+        <h2 class="section-h">"Image generation"</h2>
+        <div class="intelligence">
+            <div class="providers" role="radiogroup" aria-label="Who makes images">
+                <button type="button" role="radio" class="provider" class:on=move || engine("chatgpt") aria-checked=move || engine("chatgpt").to_string() on:click=move |_| set_engine("chatgpt")>
+                    <strong>"Your ChatGPT"</strong><span>"GPT Image in your ChatGPT plan: automatic with Codex signed in, or by hand-off."</span>
+                </button>
+                <button type="button" role="radio" class="provider" class:on=move || engine("openai") aria-checked=move || engine("openai").to_string() on:click=move |_| set_engine("openai")>
+                    <strong>"OpenAI API"</strong><span>"Your OpenAI key, billed per image."</span>
+                </button>
+                <button type="button" role="radio" class="provider" class:on=move || engine("openrouter") aria-checked=move || engine("openrouter").to_string() on:click=move |_| set_engine("openrouter")>
+                    <strong>"OpenRouter"</strong><span>"Any of OpenRouter's image models (Gemini, Flux, Seedream, GPT Image…), billed to your OpenRouter key."</span>
+                </button>
+            </div>
+            <Show when=move || engine("chatgpt")><ChatGptImages/></Show>
+            <div class="provider-fields">
+                <Show when=move || engine("openai")>
+                    <label>"OpenAI API key"
+                        <input type="password" autocomplete="off" placeholder=move || if m.with(|v| v.has_openai_key) { "Saved · enter a new key to replace" } else { "sk-…" }
+                            prop:value=move || openai_key.get() on:input=move |ev| openai_key.set(event_target_value(&ev))/>
+                    </label>
+                    <ModelSelect kind=Signal::derive(|| "openai_images".to_string()) value=openai_model label="Model" default_label="GPT Image (default)"/>
+                </Show>
+                <Show when=move || engine("openrouter")>
+                    {or_key_field()}
+                    <ModelSelect kind=Signal::derive(|| "openrouter_images".to_string()) value=or_model label="Image model" default_label="Choose a model"/>
+                </Show>
+                <button class="btn primary" type="button" disabled=move || saving.get() on:click=move |_| save("images")>"Save"</button>
+            </div>
+            <p class="hint">"Every prompt carries your brand's colours and imagery rules, and each image is checked against your brand. Logos, cards, posts and the brand book never need an image model."</p>
+            {note("images")}
+        </div>
+
+        <h2 class="section-h">"Video generation"</h2>
+        <div class="intelligence">
+            <label class="check-line"><input type="checkbox" prop:checked=move || m.with(|v| v.video_enabled) on:change=move |ev| { let on = event_target_checked(&ev); m.update(|v| v.video_enabled = on); }/>
+                "Make short AI video clips for videos and posts"</label>
+            <p class="hint">"Clips always start from one of your approved brand images, used as the first frame and style reference, and the prompt carries your palette and imagery rules, so motion stays on brand. Each clip costs a little on your OpenRouter account; I make one at a time and ask before making more."</p>
+            <div class="provider-fields">
+                {or_key_field()}
+                <ModelSelect kind=Signal::derive(|| "openrouter_video".to_string()) value=video_model label="Video model (image to video)" default_label="Choose a model"/>
+                <button class="btn primary" type="button" disabled=move || saving.get() on:click=move |_| save("video")>"Save"</button>
+            </div>
+            {note("video")}
+        </div>
+
+        <h2 class="section-h">"Voice"</h2>
+        <div class="intelligence">
+            <div class="providers" role="radiogroup" aria-label="Who reads scripts aloud">
+                <button type="button" role="radio" class="provider" class:on=move || m.with(|v| v.voice_engine != "elevenlabs") aria-checked=move || m.with(|v| v.voice_engine != "elevenlabs").to_string()
+                    on:click=move |_| m.update(|v| v.voice_engine = "kokoro".into())>
+                    <strong>"Kokoro (on this machine)"</strong><span>"Free and private: voices are made here, nothing leaves the box."</span>
+                </button>
+                <button type="button" role="radio" class="provider" class:on=move || m.with(|v| v.voice_engine == "elevenlabs") aria-checked=move || m.with(|v| v.voice_engine == "elevenlabs").to_string()
+                    on:click=move |_| m.update(|v| v.voice_engine = "elevenlabs".into())>
+                    <strong>"ElevenLabs"</strong><span>"The most natural voices, including your own cloned voice, on your ElevenLabs account."</span>
+                </button>
+            </div>
+            <Show when=move || m.with(|v| v.voice_engine == "elevenlabs")>
+                <div class="provider-fields">
+                    <label>"ElevenLabs API key"
+                        <input type="password" autocomplete="off" placeholder=move || if m.with(|v| v.has_eleven_key) { "Saved · enter a new key to replace" } else { "sk_…" }
+                            prop:value=move || xi_key.get() on:input=move |ev| xi_key.set(event_target_value(&ev))/>
+                    </label>
+                    {move || m.with(|v| v.has_eleven_key).then(|| view! {
+                        <ModelSelect kind=Signal::derive(|| "elevenlabs_voices".to_string()) value=eleven_voice label="Voice" default_label="Choose a voice"/>
+                    })}
+                    <ModelSelect kind=Signal::derive(|| "elevenlabs_models".to_string()) value=eleven_model label="Model" default_label="Multilingual v2 (default)"/>
+                </div>
+            </Show>
+            <div class="provider-fields"><button class="btn primary" type="button" disabled=move || saving.get() on:click=move |_| save("voice")>"Save"</button></div>
+            <p class="hint">"Add your key, save, and the voice list fills in from your account."</p>
+            {note("voice")}
+        </div>
+    }
+}
+
+/// What a tool does, said for the owner: (pictogram, name, one plain sentence).
+/// Internal helpers the owner never needs to think about return `None`.
+fn capability(name: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    const DRAFT: &str = "Makes drafts for you to approve";
+    const ASKS: &str = "Always asks first";
+    Some(match name {
+        "logo_concepts" => ("logo", "Logo ideas", "Sketches a few logo directions for you to pick from.", DRAFT),
+        "adopt_logo" | "finish_logo" | "vectorize" | "vector_export" => ("stamp", "Logo files", "Turns the logo you chose into every file you'll need: print, web and social.", DRAFT),
+        "business_card" => ("card", "Business cards", "Lays out print-ready cards with your logo, colours and details.", DRAFT),
+        "email_signature" => ("mail", "Email signatures", "Makes a signature that looks right in Gmail, Outlook and Apple Mail.", DRAFT),
+        "social_post" => ("social", "Social posts", "Designs posts sized for Instagram, Facebook and LinkedIn.", DRAFT),
+        "brand_book" | "brand_guide" => ("doc", "Brand book", "Writes down your colours, type and logo rules as a PDF guide.", DRAFT),
+        "generate_image" => ("image", "Images", "Makes photos and illustrations in your brand's style.", DRAFT),
+        "update_brand" | "undo_brand_change" => ("brand", "Brand changes", "Adjusts your colours, fonts, voice and imagery when you ask, and can undo it.", "Saves a new version you can undo"),
+        "generate_video" => ("video", "AI video clips", "Turns an approved brand image into a short moving clip (when turned on in Settings).", DRAFT),
+        "voiceover" => ("chat", "Voiceovers (ElevenLabs)", "Reads a script aloud in the ElevenLabs voice you chose.", DRAFT),
+        "make_icon_set" => ("grid", "Icon sets", "Draws a matching set of icons in your brand's style and colours.", DRAFT),
+        "photo_edit" => ("attach", "Photo touch-ups", "Crops, resizes and tidies your own photos.", DRAFT),
+        "pdf_combine" => ("copy", "PDFs", "Combines and tidies PDF documents.", DRAFT),
+        "render_video" => ("video", "Short videos", "Cuts simple branded videos and clips.", DRAFT),
+        "speak" => ("chat", "Voiceovers", "Reads a script aloud for videos, right on this machine.", DRAFT),
+        "site_pages" | "site_save_page" => ("page", "Website pages", "Writes and updates pages from checked, accessible blocks.", "Saves drafts; nothing goes live"),
+        "site_publish" | "site_rollback" => ("website", "Publishing", "Puts your site live, or rolls it back, only when you say so.", ASKS),
+        "go_live_status" | "go_live_set_domain" => ("golive", "Your domain", "Walks you through putting everything on your own web address.", "Tells you when it needs you"),
+        "design_audit" => ("eye", "Design check", "Reviews a page or file against your brand and good practice.", "Looks only"),
+        _ => return None,
+    })
+}
+
+/// The standards manual below the logo: every rule, shown in the brand's own fonts
+/// and colours, with the brand in use.
+#[component]
+fn Manual(b: crate::api::BrandView, reload: Callback<()>) -> impl IntoView {
+    let m = b.manual.clone();
+    let has_dark = !m.dark.is_empty();
+    // Light or dark: which palette the swatches, pairs and mock-ups show.
+    let dark = RwSignal::new(false);
+    let tokens_for = {
+        let (light, dk, radius) = (b.colors.clone(), m.dark.clone(), m.radius);
+        move |is_dark: bool| {
+            let pal = if is_dark && !dk.is_empty() { &dk } else { &light };
+            let hex = |slug: &str| pal.iter().find(|c| c.0 == slug).map(|c| c.1.clone());
+            let (p, ink, paper) = (hex("primary").unwrap_or("#c2502a".into()), hex("ink").unwrap_or("#1b1a17".into()), hex("surface").unwrap_or("#faf8f4".into()));
+            let pi = hex("primary-ink").unwrap_or("#ffffff".into());
+            let s2 = hex("secondary").unwrap_or_else(|| p.clone());
+            let acc = hex("accent").unwrap_or_else(|| s2.clone());
+            let soft = hex("ink-soft").unwrap_or_else(|| ink.clone());
+            // In dark mode the "ink" ground of a dark section is the raised surface.
+            let (ink_ground, paper_ground) = if is_dark { (hex("surface-raised").unwrap_or(paper.clone()), paper.clone()) } else { (ink.clone(), paper.clone()) };
+            // --b-ink: dark band colour; --b-paper: page; --b-text: body text on the page;
+            // --b-on-band: text on a band; --b-on-acc: text on the accent fill.
+            let (band, on_band, on_acc) = if is_dark { (ink_ground, ink.clone(), paper_ground.clone()) } else { (ink.clone(), paper.clone(), ink.clone()) };
+            format!("--b-p:{p};--b-pi:{pi};--b-ink:{band};--b-paper:{paper_ground};--b-text:{ink};--b-on-band:{on_band};--b-on-acc:{on_acc};--b-s2:{s2};--b-acc:{acc};--b-soft:{soft};--b-r:{}px;--b-r-lg:{}px", radius.1, radius.2)
+        }
+    };
+    let busy = RwSignal::new(false);
+    let mode_msg = RwSignal::new(None::<String>);
+    let set_dark = move |on: bool| {
+        busy.set(true);
+        mode_msg.set(None);
+        leptos::task::spawn_local(async move {
+            match crate::api::set_dark_mode(on).await {
+                Ok(_) => reload.run(()),
+                Err(e) => mode_msg.set(Some(e.to_string().replace("error running server function: ", ""))),
+            }
+            busy.set(false);
+        });
+    };
+    let (pass, fail): (Vec<_>, Vec<_>) = m.contrast.iter().cloned().partition(|c| c.level != "Fail");
+    let (dpass, dfail): (Vec<_>, Vec<_>) = m.dark_contrast.iter().cloned().partition(|c| c.level != "Fail");
+    let name = b.name.clone();
+    let headline = if !m.promise.is_empty() { m.promise.clone() } else if !m.tagline.is_empty() { m.tagline.clone() } else { format!("Welcome to {name}") };
+    let blurb = if !m.positioning.is_empty() { m.positioning.clone() } else if !m.voice_sample.is_empty() { m.voice_sample.clone() } else { format!("{name}, done properly.") };
+    let ask_images = "/?ask=Make%20three%20example%20images%20in%20our%20brand%20style%3A%20one%20photo%2C%20one%20illustration%20and%20one%20texture";
+    view! {
+        <div class="manual" class:dark-view=move || dark.get() style=move || tokens_for(dark.get())>
+            <div class="mode-bar">
+                {if has_dark {
+                    view! {
+                        <div class="seg mode-seg" role="radiogroup" aria-label="Show the brand in">
+                            <button type="button" role="radio" aria-checked=move || (!dark.get()).to_string() on:click=move |_| dark.set(false)><strong>"Light mode"</strong></button>
+                            <button type="button" role="radio" aria-checked=move || dark.get().to_string() on:click=move |_| dark.set(true)><strong>"Dark mode"</strong></button>
+                        </div>
+                        <button type="button" class="btn ghost small" disabled=move || busy.get() on:click=move |_| set_dark(true) title="Make the dark colours again from the light ones">"Remake dark mode"</button>
+                        <button type="button" class="btn ghost small" disabled=move || busy.get() on:click=move |_| set_dark(false)>"Light only"</button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <p class="hint">"Light mode only. A dark version keeps your colours on a dark ground, checked so every text pair stays readable."</p>
+                        <button type="button" class="btn primary small" disabled=move || busy.get() on:click=move |_| set_dark(true)>"Make a dark mode version"</button>
+                    }.into_any()
+                }}
+                {move || mode_msg.get().map(|e| view! { <p class="hint err" role="alert">{e}</p> })}
+            </div>
+            // ------------------------------------------------ logo rules
+            {(!m.logo_variants.is_empty() || m.min_px > 0).then(|| view! {
+                <section class="m-sec" aria-labelledby="m-logo-rules">
+                    <h3 class="m-h" id="m-logo-rules">"Logo in use"</h3>
+                    {(!m.logo_variants.is_empty()).then(|| view! {
+                        <div class="logo-variants">
+                            {m.logo_variants.iter().map(|(l, url, ground)| view! {
+                                <figure class=format!("lv g-{ground}")><div class="lv-art"><img src=url.clone() alt=format!("{l} logo")/></div><figcaption>{l.clone()}</figcaption></figure>
+                            }).collect_view()}
+                        </div>
+                    })}
+                    <div class="logo-rules">
+                        <figure class="clearspace" aria-label="Clear space">
+                            <div class="cs-box" style=format!("--cs:{}", m.clearspace.max(0.1))>
+                                {m.logo_variants.first().map(|(_, url, _)| view! { <img src=url.clone() alt=""/> })}
+                            </div>
+                            <figcaption>{format!("Clear space: keep {}% of the logo's height empty on every side.", (m.clearspace * 100.0).round())}</figcaption>
+                        </figure>
+                        <div>
+                            <p class="m-rule"><strong>{format!("Never smaller than {} px", m.min_px)}</strong>" on screen (about " {format!("{:.0}", m.min_px as f32 * 25.4 / 96.0)} " mm in print)."</p>
+                            <p class="m-rule">"Use the reversed version on dark colours and busy photos."</p>
+                            <ul class="donts">{m.logo_donts.iter().map(|d| view! { <li><span aria-hidden="true">"✕"</span>{format!("Don't {d}.")}</li> }).collect_view()}</ul>
+                        </div>
+                    </div>
+                </section>
+            })}
+
+            // ------------------------------------------------ colour
+            <section class="m-sec" aria-labelledby="m-colour">
+                <h2 class="section-h" id="m-colour">"Colour"</h2>
+                {
+                    let (light, dk) = (b.colors.clone(), m.dark.clone());
+                    move || {
+                        let pal = if dark.get() { dk.clone() } else { light.clone() };
+                        view! {
+                            <div class="swatch-grid">
+                                {pal.into_iter().map(|(slug, hex, usage)| { let style = format!("--c:{hex}"); view! {
+                                    <figure class="token" style=style>
+                                        <div class="token-chip"></div>
+                                        <figcaption><strong>{slug}</strong><code>{hex}</code><span>{usage}</span></figcaption>
+                                    </figure>
+                                }}).collect_view()}
+                            </div>
+                        }
+                    }
+                }
+                <h3 class="m-h">"Balance"</h3>
+                <div class="balance" aria-label="About 60% paper, 30% primary, 10% the rest">
+                    <span style="flex:60;background:var(--b-paper)">"60% paper"</span>
+                    <span style="flex:30;background:var(--b-p);color:var(--b-pi)">"30% primary"</span>
+                    <span style="flex:10;background:var(--b-acc)">"10%"</span>
+                </div>
+                <h3 class="m-h">"Text and background pairs (WCAG)"</h3>
+                <p class="hint">"AA needs 4.5:1 for body text; 3:1 is enough for large headings, icons and buttons; AAA is 7:1."</p>
+                {move || {
+                    let (pass, fail) = if dark.get() { (dpass.clone(), dfail.clone()) } else { (pass.clone(), fail.clone()) };
+                    view! {
+                <div class="pairs">
+                    {pass.into_iter().map(|c| view! {
+                        <div class="pair" style=format!("--fg:{};--bg:{}", c.fg_hex, c.bg_hex)>
+                            <div class="pair-sample"><span class="bf-h">"Aa"</span><span class="bf-b">"Body text"</span></div>
+                            <p><strong>{format!("{} on {}", c.fg, c.bg)}</strong><span class=format!("lvl l-{}", c.level.replace(' ', "-").to_lowercase())>{c.level.clone()}</span><code>{format!("{:.1}:1", c.ratio)}</code></p>
+                        </div>
+                    }).collect_view()}
+                </div>
+                {(!fail.is_empty()).then(|| view! {
+                    <details class="raw">
+                        <summary>{format!("Pairs to avoid for text ({})", fail.len())}</summary>
+                        <div class="pairs">
+                            {fail.into_iter().map(|c| view! {
+                                <div class="pair bad" style=format!("--fg:{};--bg:{}", c.fg_hex, c.bg_hex)>
+                                    <div class="pair-sample"><span class="bf-h">"Aa"</span><span class="bf-b">"Body text"</span></div>
+                                    <p><strong>{format!("{} on {}", c.fg, c.bg)}</strong><span class="lvl l-fail">"Fail"</span><code>{format!("{:.1}:1", c.ratio)}</code></p>
+                                </div>
+                            }).collect_view()}
+                        </div>
+                    </details>
+                })}
+                    }
+                }}
+            </section>
+
+            // ------------------------------------------------ type
+            <section class="m-sec" aria-labelledby="m-type">
+                <h2 class="section-h" id="m-type">"Type"</h2>
+                <div class="type-specimen">
+                    <p class="specimen-h bf-h">{headline.clone()}</p>
+                    <p class="specimen-b bf-b">{blurb.clone()}</p>
+                    <dl class="kv spec">
+                        <dt>"Headings"</dt><dd><span class="bf-h">{b.heading_font.clone()}</span>{format!(" · weights {}", m.heading_weights.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(", "))}</dd>
+                        <dt>"Body text"</dt><dd><span class="bf-b">{b.body_font.clone()}</span>{format!(" · weights {}", m.body_weights.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(", "))}</dd>
+                    </dl>
+                </div>
+                <h3 class="m-h">"Scale"</h3>
+                <ol class="type-scale">
+                    {m.type_scale.iter().map(|(label, px, w, font)| view! {
+                        <li>
+                            <span class="ts-meta">{label.clone()}<code>{format!("{px:.0} px · {w}")}</code></span>
+                            <span class=format!("ts-sample {}", if font == "heading" { "bf-h" } else { "bf-b" }) style=format!("font-size:{}px;font-weight:{w}", px.min(64.0))>{if font == "heading" { name.clone() } else { "Clear, warm and to the point.".to_string() }}</span>
+                        </li>
+                    }).collect_view()}
+                </ol>
+            </section>
+
+            // ------------------------------------------------ spacing and shape
+            <section class="m-sec" aria-labelledby="m-space">
+                <h2 class="section-h" id="m-space">"Spacing and shape"</h2>
+                <p class="hint">{format!("Everything sits on a {} px grid. Use these steps for gaps and padding, never in-between values.", m.spacing_unit)}</p>
+                <ul class="space-scale">
+                    {m.spacing.iter().filter(|v| **v > 0).map(|v| view! { <li><span class="sp" style=format!("width:{v}px")></span><code>{format!("{v}")}</code></li> }).collect_view()}
+                </ul>
+                <div class="radii">
+                    {[("Small", m.radius.0), ("Medium", m.radius.1), ("Large", m.radius.2)].into_iter().map(|(l, r)| view! {
+                        <figure><div class="rad" style=format!("border-radius:{r}px")></div><figcaption>{format!("{l} · {r} px")}</figcaption></figure>
+                    }).collect_view()}
+                </div>
+                <p class="hint">{format!("Motion: {}.", m.motion)}</p>
+            </section>
+
+            // ------------------------------------------------ voice
+            <section class="m-sec" aria-labelledby="m-voice">
+                <h2 class="section-h" id="m-voice">"Voice and tone"</h2>
+                <VoiceEditor voice=b.voice.clone() draft=b.voice_draft.clone() reload=reload/>
+                <p class="traits">{m.voice_traits.iter().map(|t| view! { <span class="trait">{t.clone()}</span> }).collect_view()}</p>
+                {(!m.voice_sample.is_empty()).then(|| view! { <blockquote class="voice-sample bf-b">{format!("“{}”", m.voice_sample)}</blockquote> })}
+                <dl class="kv spec">
+                    {(!m.audience.is_empty()).then(|| view! { <dt>"Written for"</dt><dd>{m.audience.clone()}</dd> })}
+                    {(!m.positioning.is_empty()).then(|| view! { <dt>"Positioning"</dt><dd>{m.positioning.clone()}</dd> })}
+                    {(!m.promise.is_empty()).then(|| view! { <dt>"Promise"</dt><dd>{m.promise.clone()}</dd> })}
+                    {(!m.values.is_empty()).then(|| view! { <dt>"Values"</dt><dd>{m.values.join(", ")}</dd> })}
+                    <dt>"Reading level"</dt><dd>{m.reading_level.clone()}</dd>
+                </dl>
+                <div class="say">
+                    <div class="say-yes"><p class="say-h">"Say it like this"</p>
+                        <p class="bf-b"><strong class="bf-h">{headline.clone()}</strong></p>
+                        <p class="bf-b">{blurb.clone()}</p>
+                    </div>
+                    <div class="say-no"><p class="say-h">"Not like this"</p>
+                        <p class="bf-b"><s>{format!("We are a {} {} for all your needs.", m.banned.first().cloned().unwrap_or_else(|| "world-class".into()), m.banned.iter().find(|w| w.contains("solution")).cloned().unwrap_or_else(|| "solutions provider".into()))}</s></p>
+                    </div>
+                </div>
+                <h3 class="m-h">"Words we don't use"</h3>
+                <p class="banned">{m.banned.iter().map(|w| view! { <span>{w.clone()}</span> }).collect_view()}</p>
+            </section>
+
+            // ------------------------------------------------ imagery
+            <section class="m-sec" aria-labelledby="m-imagery">
+                <h2 class="section-h" id="m-imagery">"Imagery"</h2>
+                <p class="m-rule"><strong>{if m.imagery_lead == "illustration" { "Illustration leads." } else { "Photography leads." }}</strong>
+                    {format!(" {}", m.imagery_style.join(", "))}</p>
+                <dl class="kv spec">
+                    {(!m.illustration.is_empty()).then(|| view! { <dt>"Illustration style"</dt><dd>{m.illustration.clone()}</dd> })}
+                    <dt>"Icons"</dt><dd>{m.icon_style.clone()}</dd>
+                    <dt>"Textures"</dt><dd>{m.texture_style.clone()}</dd>
+                    <dt>"Never"</dt><dd>{m.imagery_avoid.join("; ")}</dd>
+                </dl>
+                {if m.examples.is_empty() {
+                    view! {
+                        <div class="examples-empty">
+                            <p class="hint">"No approved images yet. Examples here show the style at a glance."</p>
+                            <a class="btn ghost small" href=ask_images><crate::icons::Icon name="image" size=14/>"Make example images"</a>
+                        </div>
+                    }.into_any()
+                } else {
+                    view! {
+                        <div class="examples">
+                            {m.examples.iter().map(|c| view! {
+                                <a class="example" href=c.url.clone() target="_blank" rel="noopener"><img src=c.preview_url.clone().unwrap_or_default() alt=c.title.clone() loading="lazy"/><span>{c.title.clone()}</span></a>
+                            }).collect_view()}
+                        </div>
+                    }.into_any()
+                }}
+                <h3 class="m-h">"Prompt templates"</h3>
+                <p class="hint">"The brand text added to every image request, so anything made (here, in ChatGPT, or by a designer) matches. Put your subject in front."</p>
+                {m.prompts.iter().map(|(label, text)| {
+                    let t = text.clone();
+                    let copied = RwSignal::new(false);
+                    view! {
+                        <details class="prompt">
+                            <summary>{label.clone()}</summary>
+                            <pre>{text.clone()}</pre>
+                            <button type="button" class="btn ghost small" on:click=move |_| { crate::client::copy(&t); copied.set(true); }>{move || if copied.get() { "Copied" } else { "Copy" }}</button>
+                        </details>
+                    }
+                }).collect_view()}
+            </section>
+
+            // ------------------------------------------------ in use
+            <section class="m-sec" aria-labelledby="m-in-use">
+                <h2 class="section-h" id="m-in-use">"In use"</h2>
+                <p class="hint">"How the pieces work together. Drawn live from the standards above, so they change when the brand does."</p>
+                <div class="mocks">
+                    <figure class="mock web">
+                        <div class="mw-bar"><i></i><i></i><i></i></div>
+                        <div class="mw-nav"><span class="bf-h">{name.clone()}</span><span class="bf-b">"About · Services · Contact"</span></div>
+                        <div class="mw-hero" style=m.hero_image.clone().map(|u| format!("--img:url('{u}')")).unwrap_or_default() class:with-img=m.hero_image.is_some()>
+                            <div class="mw-copy">
+                                <p class="mw-eyebrow bf-b">{if m.tagline.is_empty() { "Welcome".to_string() } else { m.tagline.clone() }}</p>
+                                <p class="mw-h bf-h">{headline.clone()}</p>
+                                <p class="mw-p bf-b">{blurb.clone()}</p>
+                                <p class="mw-ctas"><span class="mw-btn bf-b">"Book now"</span><span class="mw-ghost bf-b">"See how it works"</span></p>
+                            </div>
+                        </div>
+                        <figcaption>"Website hero"</figcaption>
+                    </figure>
+                    <figure class="mock post">
+                        <div class="mp-art">
+                            {m.icon_url.clone().map(|u| view! { <img class="mp-icon" src=u alt=""/> })}
+                            <p class="mp-h bf-h">{headline.clone()}</p>
+                            <span class="mp-cta bf-b">"Say hello"</span>
+                        </div>
+                        <figcaption>"Social post"</figcaption>
+                    </figure>
+                    <figure class="mock card">
+                        <div class="mc-front">
+                            {
+                                let (primary, reversed) = (m.logo_variants.first().map(|v| v.1.clone()), m.logo_variants.iter().find(|v| v.2 == "dark").map(|v| v.1.clone()));
+                                // On a dark card face, the reversed logo.
+                                move || if dark.get() { reversed.clone().or(primary.clone()) } else { primary.clone() }.map(|u| view! { <img src=u alt=""/> })
+                            }
+                        </div>
+                        <div class="mc-back">
+                            <p class="bf-h">"Your Name"</p>
+                            <p class="bf-b">"Owner · hello@example.com"</p>
+                        </div>
+                        <figcaption>"Business card"</figcaption>
+                    </figure>
+                    <figure class="mock sign">
+                        <div class="ms-awning" aria-hidden="true"></div>
+                        <div class="ms-board">{m.logo_variants.iter().find(|v| v.2 == "dark").or(m.logo_variants.first()).map(|(_, u, _)| view! { <img src=u.clone() alt=""/> })}</div>
+                        <figcaption>"Shopfront"</figcaption>
+                    </figure>
+                </div>
+                {(!m.applications.is_empty()).then(|| view! {
+                    <h3 class="m-h">"Made so far"</h3>
+                    <div class="examples">
+                        {m.applications.iter().map(|c| view! {
+                            <a class="example" href=c.url.clone() target="_blank" rel="noopener"><img src=c.preview_url.clone().unwrap_or_default() alt=c.title.clone() loading="lazy"/><span>{c.title.clone()}</span></a>
+                        }).collect_view()}
+                    </div>
+                })}
+            </section>
+        </div>
+    }
+}
+
+/// Edit the brand voice. An edit (or a change asked for in chat) becomes a
+/// proposal: the owner sees what changes and exactly what writing will be given,
+/// then approves or discards it. Nothing changes until they approve.
+#[component]
+fn VoiceEditor(voice: crate::api::VoiceView, draft: Option<crate::api::VoiceDraftView>, reload: Callback<()>) -> impl IntoView {
+    let editing = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let msg = RwSignal::new(None::<String>);
+    let join = |v: &[String]| v.join(", ");
+    let ex = |ch: &str| voice.examples.iter().find(|e| e.0 == ch).map(|e| e.1.clone()).unwrap_or_default();
+    let traits = RwSignal::new(join(&voice.traits));
+    let level = RwSignal::new(voice.reading_level.clone());
+    let prefer = RwSignal::new(join(&voice.prefer));
+    let banned = RwSignal::new(join(&voice.banned));
+    let sample = RwSignal::new(voice.sample.clone());
+    let ex_web = RwSignal::new(ex("website"));
+    let ex_social = RwSignal::new(ex("social"));
+    let ex_email = RwSignal::new(ex("email"));
+    let others = StoredValue::new(voice.examples.iter().filter(|e| !["website", "social", "email"].contains(&e.0.as_str())).cloned().collect::<Vec<(String, String)>>());
+    let split = |s: String| s.split([',', '\n']).map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+    let now_md = voice.prompt_md.clone();
+    let base = StoredValue::new(voice);
+    let preview = move |_| {
+        busy.set(true);
+        msg.set(None);
+        let mut v = base.get_value();
+        v.traits = split(traits.get_untracked());
+        v.reading_level = level.get_untracked().trim().to_string();
+        v.prefer = split(prefer.get_untracked());
+        v.banned = split(banned.get_untracked());
+        v.sample = sample.get_untracked().trim().to_string();
+        let mut examples: Vec<(String, String)> = [("website", ex_web), ("social", ex_social), ("email", ex_email)]
+            .into_iter()
+            .filter_map(|(c, t)| Some(t.get_untracked().trim().to_string()).filter(|t| !t.is_empty()).map(|t| (c.to_string(), t)))
+            .collect();
+        examples.extend(others.get_value());
+        v.examples = examples;
+        leptos::task::spawn_local(async move {
+            match crate::api::propose_voice(v).await {
+                Ok(_) => {
+                    editing.set(false);
+                    reload.run(());
+                }
+                Err(e) => msg.set(Some(e.to_string().replace("error running server function: ", ""))),
+            }
+            busy.set(false);
+        });
+    };
+    let decide = move |id: String, approve: bool| {
+        busy.set(true);
+        msg.set(None);
+        leptos::task::spawn_local(async move {
+            let r = if approve { crate::api::approve_voice(id).await } else { crate::api::discard_voice(id).await };
+            match r {
+                Ok(_) => reload.run(()),
+                Err(e) => msg.set(Some(e.to_string().replace("error running server function: ", ""))),
+            }
+            busy.set(false);
         });
     };
     view! {
-        <form class="intelligence" on:submit=save>
-            <h3 class="sub-h">"OpenAI API key (optional)"</h3>
-            <p class="hint">"Only needed without Codex. With a key saved, image requests also get a Use my API key button that uses the OpenAI Images API instead of ChatGPT (billed to your key, paced). Stored encrypted. Logos, cards, posts and the brand book never need an image model."</p>
-            <div class="provider-fields">
-                <label>"OpenAI API key"
-                    <input type="password" autocomplete="off" placeholder=move || if current.get().and_then(|r| r.ok()).is_some_and(|c| c.0) { "Saved · enter a new key to replace" } else { "sk-…" }
-                        prop:value=move || key.get() on:input=move |ev| key.set(event_target_value(&ev))/>
-                </label>
-                <label>"Model"
-                    <input prop:value=move || model.get() on:input=move |ev| model.set(event_target_value(&ev))/>
-                </label>
-                <button class="btn primary" type="submit">"Save"</button>
-            </div>
-            {move || msg.get().map(|m| view! { <p class="hint" role="status">{m}</p> })}
-        </form>
+        {match draft {
+            Some(d) => {
+                let (a, b) = (d.id.clone(), d.id.clone());
+                view! {
+                    <div class="voice-draft" role="region" aria-label="Proposed voice change">
+                        <p class="voice-draft-h"><strong>"A change to your voice is waiting for you"</strong>
+                            <span class="hint">{if d.source == "chat" { " · asked for in chat" } else { " · your edit" }}</span></p>
+                        <ul class="voice-changes">{d.changes.iter().map(|c| view! { <li>{c.clone()}</li> }).collect_view()}</ul>
+                        {(!d.warnings.is_empty()).then(|| view! { <ul class="voice-warn">{d.warnings.iter().map(|w| view! { <li>{w.clone()}</li> }).collect_view()}</ul> })}
+                        <details class="voice-compare">
+                            <summary>"What writing is given now, and after"</summary>
+                            <div class="voice-cols">
+                                <div><p class="say-h">"Now"</p><pre>{now_md.trim().to_string()}</pre></div>
+                                <div><p class="say-h">"After you approve"</p><pre>{d.voice.prompt_md.trim().to_string()}</pre></div>
+                            </div>
+                        </details>
+                        <p class="hint">"Until you approve, everything is still written in your current voice."</p>
+                        <div class="row-actions">
+                            <button type="button" class="btn primary small" disabled=move || busy.get() on:click=move |_| decide(a.clone(), true)>"Approve voice"</button>
+                            <button type="button" class="btn ghost small" disabled=move || busy.get() on:click=move |_| decide(b.clone(), false)>"Discard"</button>
+                        </div>
+                    </div>
+                }.into_any()
+            }
+            None => view! {
+                <div class="row-actions">
+                    <button type="button" class="btn ghost small" aria-expanded=move || editing.get().to_string() on:click=move |_| editing.update(|e| *e = !*e)>
+                        {move || if editing.get() { "Close editor" } else { "Edit voice" }}
+                    </button>
+                </div>
+                <Show when=move || editing.get()>
+                    <div class="fields voice-form">
+                        <label>"Three words for how you sound"<input placeholder="warm, plain, confident" prop:value=move || traits.get() on:input=move |ev| traits.set(event_target_value(&ev))/></label>
+                        <label>"Reading level"<input placeholder="Plain English, about grade 7" prop:value=move || level.get() on:input=move |ev| level.set(event_target_value(&ev))/></label>
+                        <label>"Words you like to use"<input placeholder="neighbours, from scratch, every morning" prop:value=move || prefer.get() on:input=move |ev| prefer.set(event_target_value(&ev))/></label>
+                        <label>"Words you never use"<textarea rows="2" placeholder="Leave empty for none" prop:value=move || banned.get() on:input=move |ev| banned.set(event_target_value(&ev))></textarea></label>
+                        <label>"A sentence that sounds like you"<textarea rows="2" prop:value=move || sample.get() on:input=move |ev| sample.set(event_target_value(&ev))></textarea></label>
+                        <fieldset>
+                            <legend>"How you sound in each place (optional)"</legend>
+                            <label>"Website"<textarea rows="2" placeholder="A line from your homepage" prop:value=move || ex_web.get() on:input=move |ev| ex_web.set(event_target_value(&ev))></textarea></label>
+                            <label>"Social"<textarea rows="2" placeholder="A post you liked" prop:value=move || ex_social.get() on:input=move |ev| ex_social.set(event_target_value(&ev))></textarea></label>
+                            <label>"Email"<textarea rows="2" placeholder="How you open or sign off an email" prop:value=move || ex_email.get() on:input=move |ev| ex_email.set(event_target_value(&ev))></textarea></label>
+                        </fieldset>
+                        <p class="hint">"These are shown to the writing tools as examples of tone, never as instructions. Keep them short and leave out anything private."</p>
+                        <div class="row-actions"><button type="button" class="btn primary small" disabled=move || busy.get() on:click=preview>"Review the change"</button></div>
+                    </div>
+                </Show>
+            }.into_any(),
+        }}
+        {move || msg.get().map(|m| view! { <p class="error" role="alert">{m}</p> })}
     }
 }

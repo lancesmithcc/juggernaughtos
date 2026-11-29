@@ -96,6 +96,8 @@ pub struct Turn {
     pub conversation_id: String,
     pub message_id: String,
     pub text: String,
+    /// What the owner is tweaking: an asset id, or "brand".
+    pub tweak: Option<String>,
 }
 
 fn token() -> String {
@@ -129,7 +131,15 @@ impl AppState {
         registry.register(crate::golive::GoLiveDomain(site.clone()));
         registry.register(crate::studio::SocialPost(site.clone()));
         registry.register(crate::studio::BrandBook(site.clone()));
+        // The brand logo kit for cards and signatures (replace the built-ins).
+        registry.register(crate::studio::BusinessCardTool(site.clone()));
+        registry.register(crate::studio::EmailSignatureTool(site.clone()));
         registry.register(crate::studio::GenerateImage(site.clone()));
+        registry.register(crate::studio::MakeIconSet(site.clone()));
+        registry.register(crate::studio::UpdateBrand(site.clone()));
+        registry.register(crate::studio::UndoBrandChange(site.clone()));
+        registry.register(crate::studio::GenerateVideo(site.clone()));
+        registry.register(crate::studio::Voiceover(site.clone()));
         let registry = registry.with_job_sink(Arc::new(crate::assets::DbJobSink { pool: pool.clone() })).with_approvals(Arc::new(crate::site::DbApprovals { pool: pool.clone() }));
         let provider = load_provider(&pool, &ring).await;
         let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE role='owner'").fetch_one(&pool).await.map_err(err)?;
@@ -404,6 +414,11 @@ pub async fn security_layer(State(st): State<AppState>, ConnectInfo(addr): Conne
     }
 
     let h = res.headers_mut();
+    // The client bundle has fixed file names: make browsers revalidate it (a cheap 304)
+    // so an update never leaves an old client talking to a new server.
+    if path.starts_with("/pkg/") && !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
     for (k, v) in jugg_web::SECURITY_HEADERS {
         if st.cfg.dev && *k == "strict-transport-security" {
             continue;
@@ -439,7 +454,7 @@ pub async fn auth_gate(State(st): State<AppState>, req: Request, next: Next) -> 
         return Redirect::to("/").into_response();
     }
     let public = matches!(path, "/login" | "/setup" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
-        || ["/auth/", "/pkg/", "/fonts/", "/api/", "/files/"].iter().any(|p| path.starts_with(p));
+        || ["/auth/", "/pkg/", "/fonts/", "/brand-fonts/", "/api/", "/files/"].iter().any(|p| path.starts_with(p));
     if public || session_user(&st, req.headers()).await.is_some() {
         return next.run(req).await;
     }
@@ -479,9 +494,51 @@ pub async fn brand_mark(State(st): State<AppState>) -> Response {
 /// used as text is darkened (light pages) or lightened (dark pages) until it passes
 /// WCAG AA, whatever colour the business picked.
 pub async fn brand_css(State(st): State<AppState>) -> impl IntoResponse {
-    let b = st.brand.read().await;
-    let css = workspace_theme(b.color("primary").as_deref(), &b.typography.heading.family);
+    let b = st.brand.read().await.clone();
+    let mut css = workspace_theme(b.color("primary").as_deref(), &b.typography.heading.family);
+    // The brand's own fonts, for the places the workspace shows them (the standards
+    // page and its examples): heading and body, every weight we have.
+    let (faces, _) = st.site.fonts(&b).await;
+    for f in &faces {
+        if let Some(name) = f.url.strip_prefix("/fonts/").filter(|n| safe_font_file(n)) {
+            css.push_str(&format!(
+                "@font-face{{font-family:'{}';src:url('/brand-fonts/{name}') format('truetype');font-weight:{};font-display:swap}}",
+                f.family.replace(['\'', '\\'], ""),
+                f.weight
+            ));
+        }
+    }
+    let fam = |s: &str| if s.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-') { s.to_string() } else { String::new() };
+    let (h, body) = (fam(&b.typography.heading.family), fam(&b.typography.body.family));
+    if !h.is_empty() {
+        css.push_str(&format!(".workspace .bf-h{{font-family:'{h}',\"Archivo\",sans-serif;font-stretch:100%}}"));
+    }
+    if !body.is_empty() {
+        // The workspace reads in the business's own body font (Archivo stays as the
+        // fallback while it loads, and for any letter the brand font lacks).
+        css.push_str(&format!(
+            ".workspace{{--font:'{body}',\"Archivo\",ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",sans-serif;font-family:var(--font)}}\
+             .workspace .bf-b{{font-family:'{body}',\"Archivo\",sans-serif;font-stretch:100%}}"
+        ));
+    }
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], css)
+}
+
+fn safe_font_file(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 120 && !name.contains("..") && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// `/brand-fonts/{file}`: one of the brand's font files (from the local mirror).
+pub async fn brand_font(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    if !safe_font_file(&name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let b = st.brand.read().await.clone();
+    let (_, files) = st.site.fonts(&b).await;
+    match files.into_iter().find(|(p, _)| p.strip_prefix("fonts/") == Some(name.as_str())) {
+        Some((_, bytes)) => ([(header::CONTENT_TYPE, "font/ttf"), (header::CACHE_CONTROL, "public, max-age=604800")], bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 pub(crate) fn workspace_theme(primary: Option<&str>, heading: &str) -> String {
@@ -492,12 +549,30 @@ pub(crate) fn workspace_theme(primary: Option<&str>, heading: &str) -> String {
         let on_light = toward(rgb, [0, 0, 0], [255, 255, 255]);
         let on_dark = toward(rgb, [255, 255, 255], [21, 21, 21]);
         css.push_str(&format!(".workspace{{--brand:{hex};--brand-ink:{on_plate};--brand-text:{};--brand-text-dark:{}}}", to_hex(on_light), to_hex(on_dark)));
+        // The sidebar wears the brand: a deep shade of its main colour, with text that
+        // reads on it, and the active section on the brand colour itself.
+        let rail = mix(rgb, [0, 0, 0], 0.74);
+        let rail_ink = mix([250, 248, 244], rgb, 0.06);
+        let rail_soft = toward(mix(rail_ink, rail, 0.38), [255, 255, 255], rail);
+        let rail_line = mix(rail_ink, rail, 0.86);
+        css.push_str(&format!(
+            ".workspace{{--rail:{};--rail-ink:{};--rail-soft:{};--rail-line:{}}}",
+            to_hex(rail),
+            to_hex(rail_ink),
+            to_hex(rail_soft),
+            to_hex(rail_line)
+        ));
     }
     let safe = heading.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-');
     if safe && !heading.trim().is_empty() && heading != "Archivo" && heading != "Plus Jakarta Sans" {
         css.push_str(&format!(".workspace .plate h1,.workspace .greeting,.workspace .specimen-h{{font-family:'{heading}',var(--font);font-stretch:100%}}"));
     }
     css
+}
+
+/// `a` moved toward `b` by `t` (0 = a, 1 = b).
+fn mix(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
+    [0, 1, 2].map(|i| (a[i] as f64 + (b[i] as f64 - a[i] as f64) * t).round() as u8)
 }
 
 fn parse_hex(h: &str) -> Option<[u8; 3]> {
@@ -558,6 +633,20 @@ mod theme_tests {
         assert!(contrast(parse_hex(&dark).unwrap(), [21, 21, 21]) >= 4.5, "{dark}");
         // Only the workspace wears it.
         assert!(css.starts_with(".workspace{"));
+    }
+
+    #[test]
+    fn sidebar_wears_the_brand_and_stays_readable() {
+        for primary in ["#f2e14c", "#2b4acb", "#8d7249", "#1b1a17", "#e9f5ff", "#c2502a"] {
+            let css = workspace_theme(Some(primary), "Archivo");
+            let var = |name: &str| {
+                let i = css.find(&format!("--{name}:")).unwrap() + name.len() + 3;
+                parse_hex(&css[i..i + 7]).unwrap()
+            };
+            let rail = var("rail");
+            assert!(contrast(var("rail-ink"), rail) >= 7.0, "{primary}: sidebar text");
+            assert!(contrast(var("rail-soft"), rail) >= 4.5, "{primary}: sidebar secondary text");
+        }
     }
 
     #[test]
@@ -678,9 +767,17 @@ pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response 
 /// Store the owner's message and hand back a single-use ticket for the stream.
 pub async fn start_turn(
     st: &AppState, user_id: &str, conversation_id: Option<String>, text: String,
-    uploads: Vec<crate::chat_images::Upload>,
+    uploads: Vec<crate::chat_images::Upload>, tweak: Option<String>,
 ) -> Result<crate::api::TurnTicket, String> {
     let text = text.trim().to_string();
+    let tweak = match tweak.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+        Some(t) if t == "brand" => Some(t),
+        Some(t) => {
+            let known: Option<String> = sqlx::query_scalar("SELECT id FROM assets WHERE id = ? AND discarded_at IS NULL").bind(&t).fetch_optional(&st.pool).await.map_err(err)?;
+            Some(known.ok_or("That asset is gone, so there's nothing to tweak.")?)
+        }
+        None => None,
+    };
     if text.len() > 20_000 || (text.is_empty() && uploads.is_empty()) {
         return Err("Enter a message up to 20,000 bytes or attach an image.".into());
     }
@@ -705,7 +802,7 @@ pub async fn start_turn(
     let message_id = store_message(st, &mut *db, &conv, "user", &text, None, "owner").await?;
     let images = crate::chat_images::store(st, &mut db, &message_id, uploads).await?;
     db.commit().await.map_err(err)?;
-    let turn_id = st.turns.put(Turn { user_id: user_id.into(), conversation_id: conv.clone(), message_id, text });
+    let turn_id = st.turns.put(Turn { user_id: user_id.into(), conversation_id: conv.clone(), message_id, text, tweak });
     Ok(crate::api::TurnTicket { conversation_id: conv, turn_id, images })
 }
 
@@ -729,7 +826,7 @@ pub async fn chat_stream(State(st): State<AppState>, Path(turn_id): Path<String>
 }
 
 async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<AgentEvent>) {
-    let Turn { conversation_id: conv, message_id, text, .. } = turn;
+    let Turn { conversation_id: conv, message_id, text, tweak, .. } = turn;
     let started = jugg_core::now_unix();
     let history = load_history(&st, &conv, &message_id).await;
     let images = match crate::chat_images::recent(&st, &conv, &message_id).await {
@@ -740,6 +837,12 @@ async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<Agent
             return;
         }
     };
+    let mut images = images;
+    if let Some(t) = tweak.as_deref().filter(|t| *t != "brand") {
+        if let Some(img) = crate::assets::tweak_image(&st, t).await {
+            images.push(img);
+        }
+    }
     let user = if text.is_empty() { "Please look at the attached image(s).".into() } else { text };
     let brand = st.brand.read().await.clone();
     let business: Option<String> = sqlx::query_scalar("SELECT value_json FROM settings WHERE key = 'business'").fetch_optional(&st.pool).await.ok().flatten();
@@ -760,7 +863,10 @@ async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<Agent
         return;
     }
     let req = AgentRequest {
-        system: jugg_ai::prompt::system_prompt(&brand, &business.unwrap_or_default()),
+        system: match &tweak {
+            Some(t) => format!("{}\n\n{}", jugg_ai::prompt::system_prompt(&brand, &business.clone().unwrap_or_default()), crate::assets::tweak_context(&st, t).await),
+            None => jugg_ai::prompt::system_prompt(&brand, &business.unwrap_or_default()),
+        },
         history,
         user,
         images,
@@ -812,7 +918,17 @@ async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<Agent
         reply.push_str(&msg);
         let _ = out.send(AgentEvent::TextDelta { text: msg }).await;
     }
-    let assets = crate::assets::sweep(&st, &conv, &st.cfg.data_dir.join("jobs").join(&conv)).await;
+    let mut assets = crate::assets::sweep(&st, &conv, &st.cfg.data_dir.join("jobs").join(&conv)).await;
+    // Everything made while tweaking points back at what was tweaked.
+    if let Some(t) = tweak.as_deref().filter(|t| *t != "brand") {
+        for a in &mut assets {
+            let _ = sqlx::query("UPDATE assets SET tweak_of = ? WHERE id = ? AND id != ?").bind(t).bind(&a.id).bind(t).execute(&st.pool).await;
+            if let Some(c) = crate::assets::card(&st, &a.id).await {
+                *a = c;
+            }
+        }
+        let _ = sqlx::query("UPDATE image_handoffs SET tweak_of = ? WHERE conversation_id = ? AND created_at >= ?").bind(t).bind(&conv).bind(started).execute(&st.pool).await;
+    }
     if !assets.is_empty() {
         let _ = out.send(AgentEvent::Assets { items: serde_json::to_value(&assets).unwrap_or_default() }).await;
     }
@@ -975,7 +1091,7 @@ pub async fn complete_setup(st: &AppState, input: crate::api::WizardInput) -> Re
     let _ = std::fs::remove_file(st.cfg.keys_dir.join("setup-token"));
     let starter = crate::site::starter_homepage(&brand, &input.what_you_do, &input.audience);
     *st.brand.write().await = brand;
-    if let Err(e) = st.site.save_page(starter).await {
+    if let Err(e) = st.site.save_page(crate::site::MAIN, starter).await {
         tracing::warn!(error = %e, "starter homepage not saved");
     }
     Ok((user, codes))
@@ -1053,7 +1169,7 @@ pub async fn security_view(st: &AppState) -> crate::api::SecurityView {
 
 fn posture(st: &AppState, s: Option<&jugg_steward::daemon::Status>) -> String {
     match s {
-        None if st.cfg.dev => "Development mode: the Steward daemon isn't running (start it with `juggernaught steward`). Honeytokens, sign-in limits and the in-app correlator are live.".into(),
+        None if st.cfg.dev => "Development mode: the security watcher isn't running on this computer, so protection is limited. Sign-in limits and break-in alarms still work.".into(),
         None => "The Steward isn't responding. It restarts automatically; if this persists, run `juggernaught doctor`.".into(),
         Some(s) => {
             let failing = s.checks.iter().filter(|c| c.status == "fail").count();

@@ -1,6 +1,8 @@
 pub mod account;
 pub mod assets;
 pub mod chat;
+pub mod copy;
+pub mod discover;
 pub mod golive;
 pub mod login;
 pub mod panels;

@@ -166,7 +166,21 @@ impl Registry {
                 data: serde_json::json!({ "job_id": id }),
             });
         }
-        tool.run(args, ctx).await
+        let recipe = serde_json::json!({ "tool": name, "args": args });
+        let out = tool.run(args, ctx).await?;
+        // How each file was made, so it can be remade with changes later (tweaks).
+        let recipe = recipe.to_string();
+        if recipe.len() <= 32 * 1024 {
+            for f in &out.files {
+                let p = if f.is_absolute() { f.clone() } else { ctx.job_dir.join(f) };
+                if p.starts_with(&ctx.job_dir) && !p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    let mut name = p.into_os_string();
+                    name.push(".recipe.json");
+                    let _ = std::fs::write(PathBuf::from(name), &recipe);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

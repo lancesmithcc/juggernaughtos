@@ -229,7 +229,11 @@ fn SecureStep(save: Action<WizardInput, Result<crate::api::SetupResult, ServerFn
                         <section class="secure-block"><h2>"Authenticator app"</h2><TotpEnroll on_done=|_| ()/></section>
                     })}
                     <section class="secure-block"><h2>"Recovery codes"</h2><RecoveryCodes codes=codes/></section>
-                    <LogoPicker/>
+                    <section class="secure-block discover-cta">
+                        <h2>"Find your look"</h2>
+                        <p class="hint">"Twelve quick this-or-thats, then five logo directions with colours, type and voice to react to. About two minutes."</p>
+                        <a class="btn primary" href="/discover">"Start brand discovery"</a>
+                    </section>
                     {form.with_untracked(|f| f.methods.iter().any(|m| m == "magic_link")).then(|| view! {
                         <p class="hint">{format!("Email links will go to {}.", form.with_untracked(|f| f.owner_email.clone()))}</p>
                     })}

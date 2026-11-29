@@ -23,10 +23,12 @@ mod js {
         pub fn dropped_url(ev: &JsValue) -> String;
         #[wasm_bindgen(js_name = uploadHandoff)]
         pub fn upload_handoff(id: &str, file: &JsValue) -> js_sys::Promise;
+        #[wasm_bindgen(js_name = uploadDiscoveryRef)]
+        pub fn upload_discovery_ref(id: &str, file: &JsValue) -> js_sys::Promise;
         #[wasm_bindgen(js_name = filesFromEvent)]
         pub fn files_from_event(ev: &JsValue) -> js_sys::Array;
         #[wasm_bindgen(js_name = sendChatImages)]
-        pub fn send_chat_images(conversation: &str, text: &str, files: js_sys::Array) -> js_sys::Promise;
+        pub fn send_chat_images(conversation: &str, text: &str, files: js_sys::Array, tweak: &str) -> js_sys::Promise;
         #[wasm_bindgen(js_name = copyText)]
         pub fn copy_text(text: &str) -> js_sys::Promise;
     }
@@ -61,6 +63,12 @@ pub async fn upload_handoff(id: &str, file: &wasm_bindgen::JsValue) -> Result<cr
     upload_result(js::upload_handoff(id, file)).await
 }
 
+/// Upload one design reference for a brand discovery.
+#[cfg(feature = "hydrate")]
+pub async fn upload_discovery_ref(discovery: &str, file: &wasm_bindgen::JsValue) -> Result<crate::api::RefView, String> {
+    upload_result(js::upload_discovery_ref(discovery, file)).await
+}
+
 #[cfg(feature = "hydrate")]
 pub fn chat_files(ev: &wasm_bindgen::JsValue) -> Vec<web_sys::File> {
     use wasm_bindgen::JsCast;
@@ -68,9 +76,9 @@ pub fn chat_files(ev: &wasm_bindgen::JsValue) -> Vec<web_sys::File> {
 }
 
 #[cfg(feature = "hydrate")]
-pub async fn send_chat_images(conversation: Option<String>, text: String, files: Vec<web_sys::File>) -> Result<crate::api::TurnTicket, String> {
+pub async fn send_chat_images(conversation: Option<String>, text: String, files: Vec<web_sys::File>, tweak: Option<String>) -> Result<crate::api::TurnTicket, String> {
     upload_result(js::send_chat_images(
-        conversation.as_deref().unwrap_or_default(), &text, files.into_iter().collect(),
+        conversation.as_deref().unwrap_or_default(), &text, files.into_iter().collect(), tweak.as_deref().unwrap_or_default(),
     )).await
 }
 

@@ -13,8 +13,11 @@ pub use eps::eps_from_svg;
 pub mod logo;
 mod signature;
 mod social;
+mod text;
 
-pub use card::{business_card, CardInput, CARD_BLEED_PT, CARD_TRIM_PT};
+pub use card::{business_card, Card, CardInput, CARD_BLEED_PT, CARD_TRIM_PT};
+pub use logo::LogoKit;
+pub use text::{font_available, font_finding, missing_brand_fonts, text_width};
 pub use book::brand_book;
 pub use signature::{email_signature, SignatureInput};
 pub use social::{social_post, SocialInput, SocialSize, SOCIAL_SIZES};
@@ -32,6 +35,10 @@ pub enum PrintError {
     Pdf(String),
     #[error("render: {0}")]
     Render(String),
+    /// Text that can't fit its space even at the smallest readable size. The
+    /// message is written for the agent: what to shorten.
+    #[error("{0}")]
+    Fit(String),
 }
 
 pub type Result<T> = std::result::Result<T, PrintError>;

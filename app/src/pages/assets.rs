@@ -1,6 +1,15 @@
 //! Asset tiles (in chat and in the library) and the Assets panel.
 
-use crate::api::{decide_approval, decide_asset, discard_asset, finish_logo, list_assets, list_jobs, ApprovalView, AssetCard};
+use crate::api::{decide_approval, decide_asset, discard_asset, finish_logo, list_assets, list_jobs, rename_asset, settle_tweak, ApprovalView, AssetCard};
+
+/// Provided by the chat page: a Tweak button there switches the composer into tweak
+/// mode in place instead of navigating.
+#[derive(Clone, Copy)]
+pub struct TweakTarget(pub RwSignal<Option<String>>);
+
+fn server_msg(e: impl std::fmt::Display) -> String {
+    e.to_string().replace("error running server function: ", "")
+}
 use leptos::prelude::*;
 
 fn label(kind: &str) -> String {
@@ -9,7 +18,8 @@ fn label(kind: &str) -> String {
         "business_card" => "Business card".into(),
         "email_signature" => "Email signature".into(),
         "social_post" => "Social post".into(),
-        "icon_set" => "Icons".into(),
+        "icon_set" => "Icon set".into(),
+        "pdf" => "Document".into(),
         "web_page" => "Web page".into(),
         other => {
             let mut s = other.replace('_', " ");
@@ -44,12 +54,24 @@ fn format_of(mime: &str) -> String {
     }
 }
 
-fn icon(mime: &str) -> String {
-    format_of(mime)
+/// The pictogram for a kind of work, for filters and for files without a preview.
+fn kind_icon(kind: &str) -> &'static str {
+    match kind {
+        "" => "grid",
+        "logo" | "logo_vector" => "logo",
+        "business_card" => "card",
+        "email_signature" => "mail",
+        "social_post" => "social",
+        "video" => "video",
+        "image" => "image",
+        "icon_set" => "iconset",
+        "web_page" => "page",
+        _ => "doc",
+    }
 }
 
 /// `1795442384` → `23 Nov 2026` (UTC), without a date library in the browser.
-fn day(ts: i64) -> String {
+pub(crate) fn day(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
     // Howard Hinnant's civil-from-days.
     let z = days + 719_468;
@@ -76,6 +98,40 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
     let making = RwSignal::new(false);
     let discarded = RwSignal::new(false);
     let note = RwSignal::new(None::<String>);
+    // Set when the owner approves here, so the approval stamp lands once, now.
+    let stamped = RwSignal::new(false);
+    let renaming = RwSignal::new(None::<String>);
+    let tweak_here = use_context::<TweakTarget>();
+    let save_title = move || {
+        let Some(t) = renaming.get_untracked() else { return };
+        renaming.set(None);
+        let c = card.get_untracked();
+        if t.trim().is_empty() || t.trim() == c.title {
+            return;
+        }
+        card.update(|c| c.title = t.trim().to_string());
+        leptos::task::spawn_local(async move {
+            match rename_asset(c.id.clone(), t).await {
+                Ok(n) => card.set(n),
+                Err(e) => {
+                    card.update(|x| x.title = c.title.clone());
+                    note.set(Some(server_msg(e)));
+                }
+            }
+        });
+    };
+    let settle = move |replace: bool| {
+        working.set(true);
+        note.set(None);
+        let id = card.get_untracked().id;
+        leptos::task::spawn_local(async move {
+            match settle_tweak(id, replace).await {
+                Ok(c) => card.set(c),
+                Err(e) => note.set(Some(server_msg(e))),
+            }
+            working.set(false);
+        });
+    };
     let discard = move |undo: bool| {
         working.set(true);
         note.set(None);
@@ -95,6 +151,7 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
             let reason = (approve && card.get_untracked().status == "rejected").then(|| "Owner chose to use it despite the brand check".to_string());
             if let Ok(c) = decide_asset(id.clone(), approve, reason).await {
                 let raster_logo = approve && c.kind == "logo" && c.mime.starts_with("image/") && !c.mime.contains("svg");
+                stamped.set(approve && c.status == "final");
                 card.set(c);
                 if raster_logo {
                     making.set(true);
@@ -128,35 +185,155 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
             }
             view! {
                 <article class="asset" data-status=status.clone()>
-                    <a class="asset-media" href=c.url.clone() target="_blank" rel="noopener">
+                    <a class="asset-media" href=if c.kind == "icon_set" && c.mime.starts_with("image/svg") { c.preview_url.clone().unwrap_or_else(|| c.url.clone()) } else { c.url.clone() } target="_blank" rel="noopener">
                         {match preview {
                             Some(p) => view! { <img src=p alt=c.title.clone() loading="lazy"/> }.into_any(),
-                            None => view! { <span class="asset-icon" aria-hidden="true">{icon(&c.mime)}</span> }.into_any(),
+                            None => view! { <span class="asset-icon" aria-hidden="true"><crate::icons::Icon name=kind_icon(&c.kind) size=56 stroke=1.5/><span>{format_of(&c.mime)}</span></span> }.into_any(),
                         }}
+                        {move || stamped.get().then(|| view! { <span class="stamp" aria-hidden="true"><crate::icons::Icon name="check" size=18 stroke=3.0/>"Approved"</span> })}
                     </a>
                     <div class="asset-body">
-                        <h3>{c.title.clone()}</h3>
+                        {move || match renaming.get() {
+                            Some(t) => view! {
+                                <input class="asset-rename" id=format!("rename-{}", card.with_untracked(|c| c.id.clone())) aria-label="Asset name" maxlength="120" prop:value=t
+                                    on:input=move |ev| renaming.set(Some(event_target_value(&ev)))
+                                    on:keydown=move |ev: leptos::ev::KeyboardEvent| match ev.key().as_str() {
+                                        "Enter" => { ev.prevent_default(); save_title(); }
+                                        "Escape" => renaming.set(None),
+                                        _ => {}
+                                    }
+                                    on:blur=move |_| save_title()/>
+                            }.into_any(),
+                            None => view! {
+                                <h3 class="asset-title">
+                                    <span>{move || card.with(|c| c.title.clone())}</span>
+                                    <button type="button" class="rename" aria-label="Rename" title="Rename"
+                                        on:click=move |_| {
+                                            renaming.set(Some(card.get_untracked().title));
+                                            // Focus the box once it's on the page, with the name selected.
+                                            #[cfg(feature = "hydrate")]
+                                            {
+                                                let id = format!("rename-{}", card.get_untracked().id);
+                                                set_timeout(move || {
+                                                    use leptos::wasm_bindgen::JsCast;
+                                                    if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(&id)).and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                                                        let _ = el.focus();
+                                                        el.select();
+                                                    }
+                                                }, std::time::Duration::from_millis(0));
+                                            }
+                                        }><crate::icons::Icon name="edit" size=14/></button>
+                                </h3>
+                            }.into_any(),
+                        }}
+                        {c.tweak_of_title.clone().filter(|_| c.status != "final").map(|t| view! { <p class="tweak-of">{format!("A tweak of “{t}”")}</p> })}
                         <dl class="spec">
                             <dt>"Kind"</dt><dd>{label(&c.kind)}</dd>
                             <dt>"Format"</dt><dd>{format_of(&c.mime)}</dd>
                             <dt>"Made"</dt><dd>{day(c.created_at)}</dd>
                             <dt>"Status"</dt><dd class=format!("asset-status s-{status}")>{status_label(&status)}</dd>
                             {(!c.summary.is_empty()).then(|| view! { <dt>"Brand check"</dt><dd>{c.summary.clone()}</dd> })}
+                            {(!c.origin.is_empty()).then(|| view! { <dt>"Origin"</dt><dd>{c.origin.clone()}</dd> })}
                         </dl>
+                        {(c.ai && matches!(c.kind.as_str(), "image" | "social_post" | "video" | "texture" | "poster")).then(|| view! {
+                            <p class="asset-disclose hint">{crate::api::AI_DISCLOSURE}</p>
+                        })}
+                        {c.needs_rights.then(|| {
+                            let id = c.id.clone();
+                            let say = move |r: &'static str| {
+                                let id = id.clone();
+                                working.set(true);
+                                leptos::task::spawn_local(async move {
+                                    match crate::api::set_asset_rights(id, r.to_string()).await {
+                                        Ok(c) => card.set(c),
+                                        Err(e) => note.set(Some(server_msg(e))),
+                                    }
+                                    working.set(false);
+                                });
+                            };
+                            let say = StoredValue::new(say);
+                            view! {
+                                <div class="asset-rights">
+                                    <p class="hint">"Where is this image from? It can't be downloaded or put on your site until you say."</p>
+                                    <div class="row-actions">
+                                        <button type="button" class="btn ghost small" disabled=move || working.get() on:click=move |_| say.with_value(|f| f("own"))>"Mine"</button>
+                                        <button type="button" class="btn ghost small" disabled=move || working.get() on:click=move |_| say.with_value(|f| f("licensed"))>"Licensed"</button>
+                                        <button type="button" class="btn ghost small" disabled=move || working.get() on:click=move |_| say.with_value(|f| f("ai"))>"Made with AI"</button>
+                                    </div>
+                                </div>
+                            }
+                        })}
                         {(!c.findings.is_empty()).then(|| view! {
                             <ul class="asset-findings">{c.findings.iter().take(4).map(|f| view! { <li>{f.clone()}</li> }).collect_view()}</ul>
                         })}
+                        {c.copy.clone().map(|r| {
+                            let id = c.id.clone();
+                            let done = Callback::new(move |made: Vec<AssetCard>| {
+                                if !made.is_empty() {
+                                    note.set(Some("A new version with those words is in Assets, marked as a tweak of this post. Approve it there and choose to replace this one or keep both.".into()));
+                                }
+                                let id = id.clone();
+                                leptos::task::spawn_local(async move {
+                                    if let Ok(c) = crate::api::get_asset_card(id).await {
+                                        card.set(c);
+                                    }
+                                });
+                            });
+                            view! { <crate::pages::copy::CopySuggestions review=r done=done/> }
+                        })}
                         <div class="asset-actions">
-                            <a class="btn ghost small" href=c.url.clone() target="_blank" rel="noopener" download="">"Download"</a>
+                            // Drafts open for review; only approved work downloads as a deliverable.
+                            {if status != "final" {
+                                view! { <a class="btn ghost small" href=c.url.clone() target="_blank" rel="noopener" title="Open it to review. It downloads once you approve it.">"Open"</a> }.into_any()
+                            } else if c.kind == "icon_set" && c.mime.starts_with("image/svg") {
+                                view! {
+                                    <a class="btn ghost small" href=format!("{}/icons.zip", c.url) title="Every icon as SVG, PNG at 24, 48, 96 and 512 px, and the sprite">"Download set (.zip)"</a>
+                                    <a class="btn ghost small" href=format!("{}/download", c.url) title="One SVG sprite: <use href=\"#icon-name\"/>">"Sprite"</a>
+                                }.into_any()
+                            } else {
+                                view! { <a class="btn ghost small" href=format!("{}/download", c.url)>"Download"</a> }.into_any()
+                            }}
                             {undecided.then(|| if rejected {
                                 view! { <button class="btn ghost small warn" disabled=move || working.get() on:click=move |_| decide(true)
                                     title="This doesn't match your brand rules. Using it anyway is recorded.">"Use anyway"</button> }.into_any()
                             } else {
                                 view! { <button class="btn primary small" disabled=move || working.get() on:click=move |_| decide(true)>"Approve"</button> }.into_any()
                             })}
+                            {
+                                let id = c.id.clone();
+                                match tweak_here {
+                                    Some(TweakTarget(t)) => view! {
+                                        <button type="button" class="btn ghost small" title="Describe changes in chat; the original stays until you approve"
+                                            on:click=move |_| {
+                                                t.set(Some(id.clone()));
+                                                #[cfg(feature = "hydrate")]
+                                                if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("composer-input")) {
+                                                    use leptos::wasm_bindgen::JsCast;
+                                                    if let Ok(el) = el.dyn_into::<web_sys::HtmlElement>() {
+                                                        let _ = el.focus();
+                                                    }
+                                                }
+                                            }><crate::icons::Icon name="sparkle" size=14/>"Tweak"</button>
+                                    }.into_any(),
+                                    None => view! {
+                                        <a class="btn ghost small" href=format!("/?tweak={id}") title="Describe changes in chat; the original stays until you approve">
+                                            <crate::icons::Icon name="sparkle" size=14/>"Tweak"</a>
+                                    }.into_any(),
+                                }
+                            }
                             <button class="btn ghost small discard" disabled=move || working.get() on:click=move |_| discard(false)
                                 title="Hide it from Assets. You can undo this.">"Discard"</button>
                         </div>
+                        {c.tweak_of_title.clone().filter(|_| c.status == "final").map(|t| view! {
+                            <div class="tweak-choice" role="group" aria-label="What to do with the original">
+                                <p>{format!("This is a tweak of “{t}”. Keep both, or let this one replace it?")}</p>
+                                <div class="row-actions">
+                                    <button type="button" class="btn primary small" disabled=move || working.get() on:click=move |_| settle(true)
+                                        title="This takes the original's name; the original is hidden from Assets (you can bring it back)">"Replace the original"</button>
+                                    <button type="button" class="btn ghost small" disabled=move || working.get() on:click=move |_| settle(false)>"Keep both"</button>
+                                </div>
+                            </div>
+                        })}
                         {move || note.get().map(|n| view! { <p class="hint err" role="alert">{n}</p> })}
                     </div>
                     {move || making.get().then(|| view! {
@@ -169,7 +346,7 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                 <ul>
                                     {files.into_iter().map(|f| {
                                         let label = f.title.rsplit(" · ").next().unwrap_or(&f.title).to_string();
-                                        view! { <li><a class="btn ghost small" href=f.url.clone() download="">{label}</a></li> }
+                                        view! { <li><a class="btn ghost small" href=format!("{}/download", f.url)>{label}</a></li> }
                                     }).collect_view()}
                                 </ul>
                             </div>
@@ -190,13 +367,21 @@ const KINDS: &[(&str, &str)] = &[
     ("social_post", "Social"),
     ("video", "Video"),
     ("image", "Images"),
+    ("icon_set", "Icon sets"),
     ("pdf", "Documents"),
 ];
 
 #[component]
 pub fn AssetsPanel() -> impl IntoView {
     let kind = RwSignal::new(String::new());
-    let assets = Resource::new(move || kind.get(), |k| list_assets(Some(k)));
+    let query = RwSignal::new(String::new());
+    // What the search asks the server for: settles 250 ms after typing stops.
+    let asked = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        let q = query.get();
+        set_timeout(move || if query.get_untracked() == q { asked.set(q.trim().to_string()) }, std::time::Duration::from_millis(250));
+    });
+    let assets = Resource::new(move || (kind.get(), asked.get()), |(k, q)| list_assets(Some(k), (!q.is_empty()).then_some(q)));
     let jobs = Resource::new(|| (), |_| list_jobs());
     view! {
         <section class="panel">
@@ -215,23 +400,57 @@ pub fn AssetsPanel() -> impl IntoView {
                     })
                 })}
             </Suspense>
-            <div class="filters" role="tablist" aria-label="Kinds">
+            <div class="asset-search" role="search">
+                <crate::icons::Icon name="search" size=18/>
+                <label for="asset-q" class="sr-only">"Search assets"</label>
+                <input id="asset-q" type="search" placeholder="Search by name or kind" autocomplete="off"
+                    prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))
+                    on:keydown=move |ev: leptos::ev::KeyboardEvent| if ev.key() == "Escape" { query.set(String::new()); }/>
+                {move || (!query.with(|q| q.is_empty())).then(|| view! {
+                    <button type="button" class="asset-search-x" aria-label="Clear search" on:click=move |_| query.set(String::new())><crate::icons::Icon name="close" size=14/></button>
+                })}
+            </div>
+            <div class="filters kinds" role="group" aria-label="Show">
                 {KINDS.iter().map(|(k, l)| {
+                    let pict = kind_icon(k);
                     let k = k.to_string();
                     let (k2, k3) = (k.clone(), k.clone());
-                    view! { <button class="chip" role="tab" class:on=move || kind.with(|c| *c == k2) aria-selected=move || kind.with(|c| *c == k).to_string()
-                        on:click=move |_| kind.set(k3.clone())>{*l}</button> }
+                    view! { <button class="chip" type="button" class:on=move || kind.with(|c| *c == k2) aria-pressed=move || kind.with(|c| *c == k).to_string()
+                        on:click=move |_| kind.set(k3.clone())><crate::icons::Icon name=pict size=16/>{*l}</button> }
                 }).collect_view()}
             </div>
             <Suspense fallback=|| view! { <div class="skeleton"></div> }>
                 {move || Suspend::new(async move {
                     let items = assets.await.unwrap_or_default();
-                    if items.is_empty() {
+                    let searching = !asked.get_untracked().is_empty();
+                    if items.is_empty() && searching {
                         view! {
                             <div class="empty-state">
-                                <div class="empty-art" aria-hidden="true"><i></i><i></i><i></i></div>
+                                <h2>"Nothing matches"</h2>
+                                <p>{format!("No assets with “{}” in the name.", asked.get_untracked())}</p>
+                                <button type="button" class="btn ghost" on:click=move |_| query.set(String::new())>"Clear the search"</button>
+                            </div>
+                        }.into_any()
+                    } else if items.is_empty() {
+                        view! {
+                            <div class="empty-state">
+                                <div class="empty-art" aria-hidden="true"><crate::icons::Icon name="assets" size=96 stroke=1.25/></div>
                                 <h2>"Nothing here yet"</h2>
-                                <p>"Ask for a logo, a business card or an email signature and it will land here."</p>
+                                <p>"Ask in chat and it lands here, already checked against your brand."</p>
+                                {move || {
+                                    let k = kind.get();
+                                    let ask = match k.as_str() {
+                                        "business_card" => "Design a business card",
+                                        "email_signature" => "Make my email signature",
+                                        "social_post" => "Make a social post",
+                                        "video" => "Make a short video",
+                                        "image" => "Make an image",
+                                        "icon_set" => "Make an icon set for my services",
+                                        "pdf" => "Make a one-page flyer",
+                                        _ => "Make me a logo",
+                                    };
+                                    view! { <a class="btn primary" href=format!("/?ask={}", ask.replace(' ', "%20"))><crate::icons::Icon name=kind_icon(&k) size=18/>{ask}</a> }
+                                }}
                             </div>
                         }.into_any()
                     } else {

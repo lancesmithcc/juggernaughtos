@@ -105,6 +105,20 @@ pub trait Provider: Send + Sync {
     /// Cheap readiness check shown in Settings → Intelligence.
     async fn health(&self) -> Result<String, AiError>;
     async fn run(&self, req: AgentRequest, tx: mpsc::Sender<AgentEvent>) -> Result<(), AiError>;
+    /// One question, one plain-text answer: no tools, no history, no streaming.
+    /// Used for short structured jobs (writing interview questions, a brand brief).
+    /// `cwd` is a private scratch directory for CLI providers.
+    async fn complete(&self, _req: Completion<'_>) -> Result<String, AiError> {
+        Err(AiError::Unavailable("this provider can't answer one-off questions".into()))
+    }
+}
+
+/// A tool-free, one-shot request (see [`Provider::complete`]).
+pub struct Completion<'a> {
+    pub system: &'a str,
+    pub prompt: &'a str,
+    pub cwd: &'a std::path::Path,
+    pub sandbox: Option<&'a cli::CliSandbox>,
 }
 
 /// Used until the owner connects a provider in the setup wizard.

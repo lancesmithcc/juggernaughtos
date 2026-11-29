@@ -173,7 +173,8 @@ The density is calm and moderate: one reading column hangs from a fluid page ins
 - Ink rail with numbered sections; the numbers are also keyboard shortcuts 1–7.
 - Spec-sheet reading: ruled `dl` rows, 2px ink rules over section heads, tabular figures everywhere.
 - Square corners (4px, tags 2px), flat surfaces, no shadows except overlays.
-- One authored motion: an ink rule that draws across the plate foot.
+- **The misprinted manual:** a custom two-tone pictogram set whose brand-colour spot prints a hair off-register and snaps into register when you reach for it.
+- **A ruling pen and a sense of humour:** rules and pictograms draw themselves in; small things spring, deal, hop and stamp. Motion explains what happened; it never hides content.
 
 ## Colors
 
@@ -253,7 +254,7 @@ The corners are square. Most elements use a 4px radius: buttons, inputs, chips, 
 ## Components
 
 ### Section Plate (signature)
-Every section opens on it. It is a full-width brand-flood block, 176px minimum height (140px on mobile), with content aligned to the bottom. The light-weight section number is followed by the heavy wide title, and the lede sits on the page below in ink-soft at 16px. A 4px rule in `currentColor` (90% opacity) runs along the foot and draws in left to right with `scaleX` (700ms, `cubic-bezier(0.16, 1, 0.3, 1)`, 80ms delay). That draw is the system's one authored motion. It is decorative only. The chat page uses a slim plate once the thread has messages. Sign-in and setup use the same plate in fixed Juggernaught green, 220px tall, with the mark knocked to ink.
+Every section opens on it. It is a full-width brand-flood block, 176px minimum height (140px on mobile), with content aligned to the bottom. The light-weight section number is followed by the heavy wide title, and the lede sits on the page below in ink-soft at 16px. A 4px rule in `currentColor` (90% opacity) runs along the foot and draws in left to right with `scaleX` (700ms, `cubic-bezier(0.16, 1, 0.3, 1)`, 80ms delay). The section's pictogram stroke-draws in at the right (1.1s) and its spot settles off-register; the number rolls up. Hovering the plate makes the pictogram boing. All decorative. The chat page uses a slim plate once the thread has messages. Sign-in and setup use the same plate in fixed Juggernaught green, 220px tall, with the mark knocked to ink.
 
 ### Navigation (the rail)
 The rail is ink cover stock. At the top are the mark and business name (750, wdth 112, 14px), followed by a bordered New chat row with a brand-filled plus tile. Below that are seven ruled rows: a section number (700, wdth 112, 13px) in a 34px column, then the label. Hover lightens the text and background (#181818). The current section fills with `--brand` and `--brand-ink`. A "needs you" note shows as a warn-marker square and text. The provider status pill sits at the foot. Number keys 1–7 jump between sections.
@@ -289,8 +290,13 @@ A "needs you" item is a manual note: an 8px square marker and a plain sentence, 
 ### Go live Procedure
 A numbered list under a 2px ink rule. Each step has a wide-800 number in a 48px column, a title, and a status note. Upcoming steps fade to ink-faint and done numbers turn green.
 
-### Icons
-The icon set is authored SVG (`app/src/icons.rs`): a 24px grid, 2px stroke, square caps, miter joins, `currentColor`. New icons join this set. They are not glyphs or icon fonts.
+### Icons: the misprinted manual
+The icon set is authored SVG (`app/src/icons.rs`): a 24px grid, 2px stroke, square caps, miter joins, `currentColor`. Most pictograms carry a second plate, the **spot**: a flat fill of the brand colour (55% mix; 70% in the rail; brand-ink at 24% on the brand plate) translated 1.6 units down-right, like a two-colour print slightly out of register. Hovering or focusing the control that holds it snaps the spot into register with the spring easing. The ink alone must always read; the spot is decoration.
+
+- Every section has a pictogram (`section_icon`): chat balloon, stacked prints, browser, pen nib, shield, sliders, radio mast. It sits in the rail and, large (stroke 1.25), at the right of the section plate.
+- Kinds of work have pictograms (logo nib, card, envelope, post, video, image, document, page) used on filters, empty states, the chat parade and files without previews.
+- `icon_for_words` picks a pictogram from plain words, so suggestions and typed requests get one automatically.
+- New icons join this set. They are not glyphs or icon fonts.
 
 ## Do's and Don'ts
 
@@ -300,14 +306,18 @@ The icon set is authored SVG (`app/src/icons.rs`): a 24px grid, 2px stroke, squa
 - **Do** present made work as spec sheets: ruled rows, tabular figures, label left and value right.
 - **Do** hang every column from `--inset` and build spacing in multiples of the 8px grid.
 - **Do** keep corners at 4px (tags 2px, overlays 6px).
-- **Do** start entrances from a 6px rise or a `scaleX` draw with content already visible.
+- **Do** start entrances from a rise, a `scaleX` rule draw or a stroke draw, with text already readable.
+- **Do** use the spring (`--spring`) for small, playful moves: icons boing, chips deal in, the approval stamp lands, the rail tab grows.
+- **Do** make motion answer the owner: the parade lights what they are typing about, Send hops when ready, Approve stamps the print, Working juggles.
+- **Do** turn every loop off under `prefers-reduced-motion`; strokes arrive drawn and the juggler becomes three breathing squares.
 - **Do** keep sign-in, setup and loading in Juggernaught green #9fcf6b with the tree-of-life mark, whatever the business brand is.
 
 ### Don't:
 - **Don't** put chat messages in bubbles or use avatars. The role label column does that job.
 - **Don't** use shadows on cards, tiles or buttons. Shadows are for overlays only.
 - **Don't** start an entrance from opacity 0. Text and plates are readable from the first frame.
-- **Don't** add a second authored motion. The plate rule draw is the one moment. Everything else stays quiet: 120–220ms colour transitions and a 6px rise.
+- **Don't** animate for its own sake. Idle loops are slow (5s+), small (≤6px) and only on decorative pictograms. Nothing loops near text the owner is reading.
+- **Don't** let the spot carry meaning or sit under text.
 - **Don't** set "needs you", step or approval status as filled pills. Use a square marker and a plain sentence.
 - **Don't** use 125% width for reading text, or fill large areas with raw `--brand` outside the plate and current rail item.
 - **Don't** put small uppercase labels above headings. Section heads are themselves the headings.

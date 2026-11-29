@@ -3,6 +3,7 @@
 .DS_Store
 *.pk8
 *.key
+.env
 /dist
 
 # Design-tool scratch (decision sketches, review captures)

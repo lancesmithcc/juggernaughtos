@@ -17,40 +17,58 @@ use tower::ServiceExt;
 
 enum Target {
     Admin,
-    Public(String),
+    /// (site id, path)
+    Public(String, String),
     WwwRedirect(String),
 }
 
-fn classify(st: &AppState, req: &Request) -> Target {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").split(':').next().unwrap_or("").to_ascii_lowercase();
-    let path = req.uri().path().to_string();
+async fn classify(st: &AppState, host: String, path: String, path_and_query: String) -> Target {
+    // Another site this box serves, by its own hostname (or `<id>.site.localhost` in development).
+    if let Some(id) = other_site(st, &host).await {
+        return Target::Public(id, path);
+    }
     match &st.cfg.domain {
         Some(d) if !st.cfg.dev => {
             if host == *d {
-                Target::Public(path)
+                Target::Public(crate::site::MAIN.into(), path)
             } else if host == format!("www.{d}") {
-                Target::WwwRedirect(format!("https://{d}{}", req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/")))
+                Target::WwwRedirect(format!("https://{d}{path_and_query}"))
             } else {
                 Target::Admin
             }
         }
-        _ if host == "site.localhost" => Target::Public(path),
+        _ if host == "site.localhost" => Target::Public(crate::site::MAIN.into(), path),
         _ => match path.strip_prefix("/_site") {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => Target::Public(if rest.is_empty() { "/".into() } else { rest.into() }),
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => Target::Public(crate::site::MAIN.into(), if rest.is_empty() { "/".into() } else { rest.into() }),
             _ => Target::Admin,
         },
     }
 }
 
+/// A site other than the main one that this box serves for `host`.
+async fn other_site(st: &AppState, host: &str) -> Option<String> {
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    if let Some(id) = host.strip_suffix(".site.localhost").filter(|_| st.cfg.dev) {
+        return jugg_db::sqlx::query_scalar("SELECT id FROM sites WHERE id = ? AND id != 'main'").bind(id).fetch_optional(&st.pool).await.ok().flatten();
+    }
+    let bare = host.strip_prefix("www.").unwrap_or(host);
+    jugg_db::sqlx::query_scalar("SELECT id FROM sites WHERE host = ? AND id != 'main' AND COALESCE(hosting, 'here') = 'here'").bind(bare).fetch_optional(&st.pool).await.ok().flatten()
+}
+
 pub async fn host_router(State(st): State<AppState>, axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>, req: Request, next: Next) -> Response {
-    match classify(&st, &req) {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").split(':').next().unwrap_or("").to_ascii_lowercase();
+    let path = req.uri().path().to_string();
+    let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+    match classify(&st, host, path, pq).await {
         Target::Admin => next.run(req).await,
         Target::WwwRedirect(to) => Redirect::permanent(&to).into_response(),
-        Target::Public(path) => public(&st, &path, &crate::server::client_ip(&addr), req).await,
+        Target::Public(site, path) => public(&st, &site, &path, &crate::server::client_ip(&addr), req).await,
     }
 }
 
-async fn public(st: &AppState, path: &str, ip: &str, req: Request) -> Response {
+async fn public(st: &AppState, site_id: &str, path: &str, ip: &str, req: Request) -> Response {
     if *req.method() == axum::http::Method::POST {
         if let Some(name) = path.strip_prefix("/forms/").filter(|n| !n.is_empty() && n.len() < 60 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
             return harden(crate::site::handle_form(st, name, ip, req).await);
@@ -60,7 +78,7 @@ async fn public(st: &AppState, path: &str, ip: &str, req: Request) -> Response {
     if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
         return harden(StatusCode::METHOD_NOT_ALLOWED.into_response());
     }
-    let site = st.cfg.site_dir();
+    let site = if site_id == crate::site::MAIN { st.cfg.site_dir() } else { st.cfg.data_dir.join("sites").join(site_id).join("current") };
     if path == "/forms.json" {
         return harden(StatusCode::NOT_FOUND.into_response());
     }

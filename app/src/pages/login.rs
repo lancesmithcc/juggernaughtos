@@ -100,7 +100,13 @@ pub fn LoginPage() -> impl IntoView {
     view! {
         <div class="setup">
             <div class="setup-card narrow">
-                <header class="setup-head"><img class="mark-logo" src="/juggernaught.svg" alt="" width="30" height="30"/></header>
+                <header class="setup-head"><img class="mark-logo" src="/juggernaught.svg" alt="" width="30" height="30"/>
+                    <div class="cover-art" aria-hidden="true">
+                        {["logo", "card", "social", "website", "security"].into_iter().enumerate().map(|(i, n)| view! {
+                            <span style=format!("--i:{i}")><crate::icons::Icon name=n size=64 stroke=1.4/></span>
+                        }).collect_view()}
+                    </div>
+                </header>
                 <div class="setup-body">
                     <h1 class="setup-title">"Welcome back"</h1>
                     {move || match mode.get() {

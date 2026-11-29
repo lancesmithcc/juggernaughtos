@@ -39,6 +39,85 @@ pub struct AssetCard {
     pub summary: String,
     pub findings: Vec<String>,
     pub created_at: i64,
+    /// The asset this one is a tweak of (while that one is still in Assets).
+    #[serde(default)]
+    pub tweak_of: Option<String>,
+    #[serde(default)]
+    pub tweak_of_title: Option<String>,
+    /// Copy Final Pass suggestions on its words (social posts).
+    #[serde(default)]
+    pub copy: Option<CopyReviewView>,
+    /// Where it came from, in plain words ("Made with AI (OpenRouter, …)").
+    #[serde(default)]
+    pub origin: String,
+    /// AI-made (itself, or the image it was made from): posting needs the AI label.
+    #[serde(default)]
+    pub ai: bool,
+    /// An image the owner added that doesn't say where it's from yet.
+    #[serde(default)]
+    pub needs_rights: bool,
+}
+
+/// What to do when posting an AI-made file by hand (shown on its card).
+pub const AI_DISCLOSURE: &str = "Made with AI. When you post it, turn on the platform's AI label: Instagram and Facebook “AI info”, TikTok “AI-generated content”, YouTube “altered or synthetic content”. Ads may need the same in their settings.";
+
+/// Suggest-only copy review: each item is accepted or declined by the owner.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CopyReviewView {
+    pub id: String,
+    pub items: Vec<CopyItemView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CopyItemView {
+    pub id: String,
+    /// Which words: a page field ("Hero · body") or a post field ("headline").
+    pub field: String,
+    pub before: String,
+    pub after: String,
+    pub reasons: Vec<String>,
+    pub flags: Vec<String>,
+    /// open | accepted | declined | note
+    pub decision: String,
+}
+
+#[cfg(feature = "ssr")]
+pub fn copy_view(r: &crate::copy_review::Review, blocks: Option<&serde_json::Value>) -> CopyReviewView {
+    CopyReviewView {
+        id: r.id.clone(),
+        items: r
+            .items
+            .iter()
+            .map(|i| CopyItemView {
+                id: i.id.clone(),
+                field: field_label(&i.suggestion.field, blocks),
+                before: i.suggestion.before.clone(),
+                after: i.suggestion.after.clone(),
+                reasons: i.suggestion.reasons.clone(),
+                flags: i.suggestion.flags.clone(),
+                decision: i.decision.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// "/blocks/0/body" → "Hero · body"; post fields stay as they are.
+#[cfg(feature = "ssr")]
+fn field_label(pointer: &str, page: Option<&serde_json::Value>) -> String {
+    let parts: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
+    match (parts.as_slice(), page) {
+        (["blocks", i, rest @ ..], Some(p)) => {
+            let kind = p.pointer(&format!("/blocks/{i}/type")).or_else(|| p.pointer(&format!("/blocks/{i}/kind"))).and_then(|k| k.as_str()).unwrap_or("section");
+            let mut k = kind.replace('_', " ");
+            if let Some(f) = k.get_mut(0..1) {
+                f.make_ascii_uppercase();
+            }
+            let tail: Vec<&str> = rest.iter().copied().filter(|r| r.parse::<usize>().is_err()).collect();
+            format!("{k} · {}", tail.join(" "))
+        }
+        (["title"], _) => "Page title".into(),
+        _ => pointer.trim_start_matches('/').replace('/', " · "),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -60,12 +139,21 @@ pub struct SubmissionView {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SiteView {
+    /// Which site, and every site (id, name, hostname).
+    pub site: String,
+    pub sites: Vec<(String, String, String)>,
+    /// vps | other | here | "" (not chosen yet)
+    pub hosting: String,
+    pub preview: String,
     pub public_url: String,
     pub live: bool,
     pub pages: Vec<(String, String, String)>,
     pub deploys: Vec<(String, String, i64)>,
     pub submissions: Vec<SubmissionView>,
     pub overrides: Vec<(String, String, String)>,
+    /// Copy Final Pass suggestions per page (slug, review).
+    #[serde(default)]
+    pub copy: Vec<(String, CopyReviewView)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -167,6 +255,122 @@ pub struct BrandView {
     pub heading_font: String,
     pub body_font: String,
     pub design_md: String,
+    #[serde(default)]
+    pub manual: BrandManual,
+    /// The approved voice, and a proposed change waiting for the owner, if any.
+    #[serde(default)]
+    pub voice: VoiceView,
+    #[serde(default)]
+    pub voice_draft: Option<VoiceDraftView>,
+}
+
+/// The brand voice as the editor shows it. Every field defaults, because a
+/// server-function form drops empty lists (an owner clearing a list).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VoiceView {
+    pub traits: Vec<String>,
+    pub reading_level: String,
+    /// The words the voice avoids, as stored (empty may mean the defaults).
+    pub banned: Vec<String>,
+    /// True when the owner chose "no banned words".
+    pub banned_cleared: bool,
+    pub prefer: Vec<String>,
+    pub sample: String,
+    /// (channel, text): website | social | email | other.
+    pub examples: Vec<(String, String)>,
+    /// Exactly what writing tools are given (DESIGN.md's voice section).
+    pub prompt_md: String,
+}
+
+/// A proposed voice change, inactive until the owner approves it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct VoiceDraftView {
+    pub id: String,
+    pub voice: VoiceView,
+    pub changes: Vec<String>,
+    pub warnings: Vec<String>,
+    /// owner | chat
+    pub source: String,
+    pub created_at: i64,
+}
+
+#[cfg(feature = "ssr")]
+pub fn voice_view(b: &jugg_brand::BrandStandards) -> VoiceView {
+    let v = &b.voice;
+    VoiceView {
+        traits: v.traits_or_default(),
+        reading_level: v.reading_level_or_default(),
+        banned: v.banned_or_default(),
+        banned_cleared: v.cleared.iter().any(|c| c == "banned_phrases"),
+        prefer: v.prefer.clone(),
+        sample: v.sample.clone(),
+        examples: v.examples.iter().map(|e| (e.channel.clone(), e.text.clone())).collect(),
+        prompt_md: b.voice_md(),
+    }
+}
+
+/// Everything the standards page shows beyond the basics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BrandManual {
+    pub tagline: String,
+    /// (label, url, "light" | "dark" ground) for each logo version.
+    pub logo_variants: Vec<(String, String, String)>,
+    /// Clear space as a fraction of the logo's height, and the smallest size.
+    pub clearspace: f32,
+    pub min_px: u16,
+    pub logo_donts: Vec<String>,
+    /// Text colour on background colour, with the WCAG result.
+    pub contrast: Vec<ContrastPair>,
+    /// The dark mode palette (slug, hex, usage) and its pairs; empty = light only.
+    #[serde(default)]
+    pub dark: Vec<(String, String, String)>,
+    #[serde(default)]
+    pub dark_contrast: Vec<ContrastPair>,
+    /// (step, px, weight, "heading" | "body").
+    pub type_scale: Vec<(String, f32, u16, String)>,
+    pub heading_weights: Vec<u16>,
+    pub body_weights: Vec<u16>,
+    pub spacing_unit: u16,
+    pub spacing: Vec<u16>,
+    /// sm, md, lg corner radius in px.
+    pub radius: (u16, u16, u16),
+    pub motion: String,
+    pub voice_traits: Vec<String>,
+    pub voice_sample: String,
+    pub reading_level: String,
+    pub banned: Vec<String>,
+    pub audience: String,
+    pub positioning: String,
+    pub promise: String,
+    pub values: Vec<String>,
+    pub imagery_lead: String,
+    pub imagery_style: Vec<String>,
+    pub imagery_avoid: Vec<String>,
+    pub icon_style: String,
+    pub texture_style: String,
+    pub illustration: String,
+    /// (label, the prompt the brand adds to every image of that kind).
+    pub prompts: Vec<(String, String)>,
+    /// Approved imagery (photos, illustrations, textures, icon sets).
+    pub examples: Vec<AssetCard>,
+    /// Approved things made with the brand (cards, posts, signatures, pages).
+    pub applications: Vec<AssetCard>,
+    /// An approved image for the in-context mock-ups, if there is one.
+    pub hero_image: Option<String>,
+    /// The logo icon for mock-ups.
+    pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ContrastPair {
+    pub fg: String,
+    pub fg_hex: String,
+    pub bg: String,
+    pub bg_hex: String,
+    pub ratio: f32,
+    /// AAA | AA | AA large | Fail
+    pub level: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -256,7 +460,13 @@ pub struct GoLiveStep {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GoLiveView {
+    /// The site this view is about, and every site (id, name, hostname).
+    pub site: String,
+    pub site_name: String,
+    pub sites: Vec<(String, String, String)>,
     pub domain: Option<String>,
+    /// The registered domain (the parent, for a subdomain).
+    pub apex: Option<String>,
     pub registered: Option<bool>,
     pub registrar: Option<String>,
     pub cloudflare_connected: bool,
@@ -265,7 +475,21 @@ pub struct GoLiveView {
     pub nameservers: Vec<String>,
     /// What public DNS shows right now.
     pub current_ns: Vec<String>,
+    /// vps | other | here
     pub target: Option<String>,
+    pub platform: String,
+    pub server: String,
+    pub ssh_user: String,
+    pub ssh_port: u16,
+    pub web_root: String,
+    pub server_key_pinned: bool,
+    /// Juggernaught's public SSH key, to add on the server.
+    pub public_key: String,
+    /// Commands to prepare a fresh VPS.
+    pub setup_commands: String,
+    /// DNS records to add by hand when not using Cloudflare's API.
+    pub dns_records: Vec<String>,
+    pub url: String,
     pub error: Option<String>,
     pub checked_at: Option<i64>,
     /// Title of the first step waiting on the owner.
@@ -276,47 +500,108 @@ pub struct GoLiveView {
     pub buy_url: String,
 }
 
-#[server]
-pub async fn go_live() -> Result<GoLiveView, ServerFnError> {
-    let st = ctx::state()?;
-    ctx::owner(&st).await?;
-    Ok(crate::golive::view(&st.site).await)
+/// Hosting details for one site (from the Go live form).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HostingInput {
+    /// vps | other | here
+    pub hosting: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub web_root: String,
+}
+
+#[cfg(feature = "ssr")]
+async fn golive_site(st: &crate::server::AppState, site: Option<String>) -> Result<String, ServerFnError> {
+    st.site.resolve_site(site.as_deref()).await.map_err(ServerFnError::new)
 }
 
 #[server]
-pub async fn go_live_check() -> Result<GoLiveView, ServerFnError> {
+pub async fn go_live(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
     let st = ctx::state()?;
     ctx::owner(&st).await?;
-    crate::golive::refresh(&st.site).await;
-    Ok(crate::golive::view(&st.site).await)
+    let site = golive_site(&st, site).await?;
+    Ok(crate::golive::view(&st.site, &site).await)
 }
 
 #[server]
-pub async fn go_live_domain(domain: String) -> Result<GoLiveView, ServerFnError> {
+pub async fn go_live_check(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
     let st = ctx::state()?;
     ctx::owner(&st).await?;
-    crate::golive::set_domain(&st.site, &domain).await.map_err(ServerFnError::new)
+    let site = golive_site(&st, site).await?;
+    crate::golive::refresh(&st.site, &site).await;
+    Ok(crate::golive::view(&st.site, &site).await)
 }
 
 #[server]
-pub async fn go_live_token(token: String) -> Result<GoLiveView, ServerFnError> {
+pub async fn go_live_domain(site: Option<String>, domain: String) -> Result<GoLiveView, ServerFnError> {
     let st = ctx::state()?;
     ctx::owner(&st).await?;
-    crate::golive::save_token(&st.site, &token).await.map_err(ServerFnError::new)
+    let site = golive_site(&st, site).await?;
+    crate::golive::set_domain(&st.site, &site, &domain).await.map_err(ServerFnError::new)
 }
 
 #[server]
-pub async fn go_live_forget_token() -> Result<GoLiveView, ServerFnError> {
+pub async fn go_live_token(site: Option<String>, token: String) -> Result<GoLiveView, ServerFnError> {
     let st = ctx::state()?;
     ctx::owner(&st).await?;
-    crate::golive::forget_token(&st.site).await.map_err(ServerFnError::new)
+    let site = golive_site(&st, site).await?;
+    crate::golive::save_token(&st.site, &site, &token).await.map_err(ServerFnError::new)
 }
 
 #[server]
-pub async fn go_live_target(target: String) -> Result<GoLiveView, ServerFnError> {
+pub async fn go_live_forget_token(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
     let st = ctx::state()?;
     ctx::owner(&st).await?;
-    crate::golive::set_target(&st.site, &target).await.map_err(ServerFnError::new)
+    let site = golive_site(&st, site).await?;
+    crate::golive::forget_token(&st.site, &site).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn go_live_hosting(site: Option<String>, hosting: HostingInput) -> Result<GoLiveView, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    let site = golive_site(&st, site).await?;
+    crate::golive::set_hosting(&st.site, &site, &hosting).await.map_err(ServerFnError::new)
+}
+
+/// Log in to the site's server and check the web folder can be written.
+#[server]
+pub async fn go_live_test_server(site: Option<String>) -> Result<String, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    let site = golive_site(&st, site).await?;
+    crate::hosting::test(&st.site, &site).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn go_live_forget_server_key(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    let site = golive_site(&st, site).await?;
+    crate::golive::forget_server_key(&st.site, &site).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn go_live_point(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    let site = golive_site(&st, site).await?;
+    crate::golive::point_domain(&st.site, &site).await.map_err(ServerFnError::new)
+}
+
+/// Start another website (its own pages, domain and hosting). Returns its id.
+#[server]
+pub async fn create_site(name: String, domain: Option<String>) -> Result<String, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    crate::golive::create_site(&st.site, &name, domain.as_deref()).await.map_err(ServerFnError::new)
 }
 
 // ---------------------------------------------------------------- overview + chat
@@ -341,15 +626,15 @@ pub async fn get_overview() -> Result<Overview, ServerFnError> {
         provider: provider.label(),
         provider_ready,
         suggestions: crate::server::suggestions(&st, setup_complete, provider_ready).await,
-        go_live_needs_you: crate::golive::view(&st.site).await.needs_you.is_some(),
+        go_live_needs_you: crate::golive::view(&st.site, crate::site::MAIN).await.needs_you.is_some(),
     })
 }
 
 #[server]
-pub async fn start_turn(conversation_id: Option<String>, text: String) -> Result<TurnTicket, ServerFnError> {
+pub async fn start_turn(conversation_id: Option<String>, text: String, tweak: Option<String>) -> Result<TurnTicket, ServerFnError> {
     let st = ctx::state()?;
     let user = ctx::user(&st).await?;
-    crate::server::start_turn(&st, &user, conversation_id, text, vec![]).await.map_err(ServerFnError::new)
+    crate::server::start_turn(&st, &user, conversation_id, text, vec![], tweak).await.map_err(ServerFnError::new)
 }
 
 // ---------------------------------------------------------------- setup + sign-in
@@ -434,7 +719,7 @@ pub async fn get_sign_in_methods() -> Result<MethodsView, ServerFnError> {
     let email = jugg_crypto::open(&st.ring, &enc, format!("users:email:{user}").as_bytes()).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
     Ok(MethodsView {
         email,
-        passkeys: jugg_auth::passkey::list(&st.pool, &user).await.map_err(e)?.into_iter().map(|(_, l, _)| l).collect(),
+        passkeys: jugg_auth::passkey::list(&st.pool, &user).await.map_err(e)?.into_iter().map(|(_, l, at)| format!("{l} · added {}", crate::pages::assets::day(at))).collect(),
         totp: jugg_auth::totp::is_active(&st.pool, &user).await.map_err(e)?,
         recovery_left: jugg_auth::recovery::remaining(&st.pool, &user).await.map_err(e)?,
     })
@@ -513,6 +798,7 @@ pub async fn get_brand() -> Result<BrandView, ServerFnError> {
         Some(l) => crate::assets::logo_files(&st, &b.name, l).await,
         None => vec![],
     };
+    let manual = crate::assets::brand_manual(&st, &b, &logo_files).await;
     Ok(BrandView {
         logo,
         logo_files,
@@ -521,7 +807,68 @@ pub async fn get_brand() -> Result<BrandView, ServerFnError> {
         heading_font: b.typography.heading.family.clone(),
         body_font: b.typography.body.family.clone(),
         design_md: b.to_design_md(),
+        manual,
+        voice: voice_view(&b),
+        voice_draft: crate::voice::pending(&st.site).await.map(|d| {
+            let mut preview = b.clone();
+            preview.voice = d.voice;
+            VoiceDraftView { id: d.id, voice: voice_view(&preview), changes: d.changes, warnings: d.warnings, source: d.source, created_at: d.created_at }
+        }),
     })
+}
+
+/// The owner's voice editor: store the edit as a proposal to review (nothing
+/// changes until it's approved).
+#[server]
+pub async fn propose_voice(voice: VoiceView) -> Result<BrandView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    let current = st.brand.read().await.clone();
+    // Send only what the owner actually changed, compared with what the editor
+    // showed them (defaults included), so an untouched field stays as it was.
+    let shown = voice_view(&current);
+    let mut patch = serde_json::Map::new();
+    if voice.traits != shown.traits {
+        patch.insert("traits".into(), serde_json::json!(voice.traits));
+    }
+    if voice.reading_level.trim() != shown.reading_level.trim() {
+        patch.insert("reading_level".into(), serde_json::json!(voice.reading_level));
+    }
+    if voice.banned != shown.banned {
+        patch.insert("banned_phrases".into(), serde_json::json!(voice.banned));
+    }
+    if voice.prefer != shown.prefer {
+        patch.insert("prefer".into(), serde_json::json!(voice.prefer));
+    }
+    if voice.sample.trim() != shown.sample.trim() {
+        patch.insert("sample".into(), serde_json::json!(voice.sample));
+    }
+    if voice.examples != shown.examples {
+        patch.insert("examples".into(), serde_json::json!(voice.examples.iter().map(|(c, t)| serde_json::json!({ "channel": c, "text": t })).collect::<Vec<_>>()));
+    }
+    if patch.is_empty() {
+        return Err(ServerFnError::new("Nothing changed in the voice."));
+    }
+    let mut next = current.clone();
+    let (changes, warnings) = jugg_brand::edit::apply_edit(&mut next, &serde_json::json!({ "voice": patch })).map_err(ServerFnError::new)?;
+    crate::voice::propose(&st.site, &next, changes, warnings, "owner", &user).await.map_err(ServerFnError::new)?;
+    get_brand().await
+}
+
+#[server]
+pub async fn approve_voice(id: String) -> Result<BrandView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::voice::approve(&st.site, &id, &user).await.map_err(ServerFnError::new)?;
+    get_brand().await
+}
+
+#[server]
+pub async fn discard_voice(id: String) -> Result<BrandView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::voice::discard(&st.site, &id, &user).await.map_err(ServerFnError::new)?;
+    get_brand().await
 }
 
 #[server]
@@ -582,10 +929,10 @@ pub async fn get_suite() -> Result<Vec<SuiteTool>, ServerFnError> {
 // ---------------------------------------------------------------- assets
 
 #[server]
-pub async fn list_assets(kind: Option<String>) -> Result<Vec<AssetCard>, ServerFnError> {
+pub async fn list_assets(kind: Option<String>, query: Option<String>) -> Result<Vec<AssetCard>, ServerFnError> {
     let st = ctx::state()?;
     ctx::user(&st).await?;
-    Ok(crate::assets::list(&st, kind).await)
+    Ok(crate::assets::list(&st, kind, query).await)
 }
 
 #[server]
@@ -621,32 +968,112 @@ pub async fn decide_approval(id: String, approve: bool) -> Result<ApprovalView, 
 }
 
 #[server]
-pub async fn get_site() -> Result<SiteView, ServerFnError> {
+pub async fn get_site(site: Option<String>) -> Result<SiteView, ServerFnError> {
     let st = ctx::state()?;
     ctx::user(&st).await?;
-    let pages = st.site.pages().await.into_iter().map(|(p, s, _)| (p.slug, p.title, s)).collect();
-    let deploys: Vec<(String, String, i64)> = jugg_db::sqlx::query_as("SELECT id, status, created_at FROM site_deploys ORDER BY created_at DESC LIMIT 10").fetch_all(&st.pool).await?;
+    let site = st.site.resolve_site(site.as_deref()).await.map_err(ServerFnError::new)?;
+    let pages = st.site.pages(&site).await.into_iter().map(|(p, s, _)| (p.slug, p.title, s)).collect();
+    let deploys: Vec<(String, String, i64)> = jugg_db::sqlx::query_as("SELECT id, status, created_at FROM site_deploys WHERE site_id = ? ORDER BY created_at DESC LIMIT 10").bind(&site).fetch_all(&st.pool).await?;
     let overrides: Vec<(String, String, String)> = jugg_db::sqlx::query_as("SELECT rule, target, reason FROM standards_overrides WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 20").fetch_all(&st.pool).await?;
-    Ok(SiteView { public_url: st.site.public_url(), live: deploys.iter().any(|d| d.1 == "live"), pages, deploys, submissions: crate::site::submissions(&st).await, overrides })
+    let sites = crate::golive::sites(&st.site).await.into_iter().map(|(id, name, host)| (id, name, host.unwrap_or_default())).collect();
+    let hosting: Option<String> = jugg_db::sqlx::query_scalar("SELECT hosting FROM sites WHERE id = ?").bind(&site).fetch_optional(&st.pool).await?.flatten();
+    let mut copy = Vec::new();
+    for (page, _, _) in st.site.pages(&site).await {
+        if let Some(r) = crate::copy_review::latest(&st.site, "page", &crate::copy_review::page_target(&site, &page.slug)).await {
+            let v = serde_json::to_value(&page).unwrap_or_default();
+            let view = copy_view(&r, Some(&v));
+            // Show what still needs deciding, and notes worth a look.
+            if view.items.iter().any(|i| i.decision == "open" || i.decision == "note") {
+                copy.push((page.slug.clone(), view));
+            }
+        }
+    }
+    Ok(SiteView {
+        copy,
+        preview: if site == crate::site::MAIN { "/_preview/".into() } else { format!("/_preview/@{site}/") },
+        public_url: st.site.url_of(&site).await,
+        live: deploys.iter().any(|d| d.1 == "live"),
+        pages,
+        deploys,
+        submissions: crate::site::submissions(&st).await,
+        overrides,
+        site,
+        sites,
+        hosting: hosting.unwrap_or_default(),
+    })
+}
+
+/// The owner says where an image they added is from: own | licensed | ai.
+#[server]
+pub async fn set_asset_rights(id: String, rights: String) -> Result<AssetCard, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    if !["own", "licensed", "ai"].contains(&rights.as_str()) {
+        return Err(ServerFnError::new("Choose yours, licensed or made with AI."));
+    }
+    jugg_db::sqlx::query("UPDATE assets SET rights = ? WHERE id = ?").bind(&rights).bind(&id).execute(&st.pool).await?;
+    let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), &user, "asset.rights_declared", &serde_json::json!({ "id": id, "rights": rights })).await;
+    crate::assets::card(&st, &id).await.ok_or_else(|| ServerFnError::new("Asset not found."))
+}
+
+/// Accept or decline one copy suggestion. Accepting one on a post remakes the
+/// post with those words as a tweak (returned); the original stays until settled.
+#[server]
+pub async fn decide_copy(review: String, item: String, accept: bool) -> Result<Vec<AssetCard>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    let kind: Option<(String, String)> = jugg_db::sqlx::query_as("SELECT target_kind, target FROM copy_reviews WHERE id = ?").bind(&review).fetch_optional(&st.pool).await?;
+    let (kind, target) = kind.ok_or_else(|| ServerFnError::new("That review is gone."))?;
+    if kind == "page" {
+        crate::copy_review::decide_page(&st.site, &review, &item, accept, &user).await.map_err(ServerFnError::new)?;
+        return Ok(vec![]);
+    }
+    let Some(recipe) = crate::copy_review::decide_asset(&st.site, &review, &item, accept, &user).await.map_err(ServerFnError::new)? else { return Ok(vec![]) };
+    crate::assets::remake(&st, &target, recipe).await.map_err(ServerFnError::new)
 }
 
 /// The owner pressing Publish in the Website panel is the approval.
 #[server]
-pub async fn publish_site() -> Result<String, ServerFnError> {
+pub async fn publish_site(site: Option<String>) -> Result<String, ServerFnError> {
     let st = ctx::state()?;
     let user = ctx::user(&st).await?;
-    st.site.publish(&user).await.map_err(ServerFnError::new)
+    let site = st.site.resolve_site(site.as_deref()).await.map_err(ServerFnError::new)?;
+    st.site.publish(&site, &user).await.map_err(ServerFnError::new)
 }
 
 /// The owner chose to publish despite standards that allow an override.
 #[server]
-pub async fn publish_site_anyway() -> Result<String, ServerFnError> {
+pub async fn publish_site_anyway(site: Option<String>) -> Result<String, ServerFnError> {
     let st = ctx::state()?;
     let user = ctx::owner(&st).await?;
-    st.site.publish_with(&user, true).await.map_err(ServerFnError::new)
+    let site = st.site.resolve_site(site.as_deref()).await.map_err(ServerFnError::new)?;
+    st.site.publish_with(&site, &user, true).await.map_err(ServerFnError::new)
 }
 
 /// Hide an asset from the library (or bring it back).
+#[server]
+pub async fn rename_asset(id: String, title: String) -> Result<AssetCard, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::assets::rename(&st, &user, &id, &title).await.map_err(ServerFnError::new)
+}
+
+/// After approving a tweak: replace the original, or keep both.
+#[server]
+pub async fn settle_tweak(id: String, replace: bool) -> Result<AssetCard, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::assets::settle_tweak(&st, &user, &id, replace).await.map_err(ServerFnError::new)
+}
+
+/// One asset's card (for the chat's tweak banner).
+#[server]
+pub async fn get_asset_card(id: String) -> Result<AssetCard, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    crate::assets::card(&st, &id).await.ok_or_else(|| ServerFnError::new("That asset is gone."))
+}
+
 #[server]
 pub async fn discard_asset(id: String, undo: bool) -> Result<(), ServerFnError> {
     let st = ctx::state()?;
@@ -655,10 +1082,11 @@ pub async fn discard_asset(id: String, undo: bool) -> Result<(), ServerFnError> 
 }
 
 #[server]
-pub async fn rollback_site() -> Result<String, ServerFnError> {
+pub async fn rollback_site(site: Option<String>) -> Result<String, ServerFnError> {
     let st = ctx::state()?;
     let user = ctx::user(&st).await?;
-    st.site.rollback(&user).await.map_err(ServerFnError::new)
+    let site = st.site.resolve_site(site.as_deref()).await.map_err(ServerFnError::new)?;
+    st.site.rollback(&site, &user).await.map_err(ServerFnError::new)
 }
 
 // ---------------------------------------------------------------- brand studio
@@ -713,6 +1141,86 @@ pub async fn save_image_settings(key: Option<String>, model: Option<String>) -> 
     crate::studio::save_image_key(&st.site, key, model).await.map_err(ServerFnError::new)?;
     let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), &user, "provider.images_changed", &serde_json::json!({})).await;
     Ok(())
+}
+
+// ------------------------------------------------------------------ media engines (images, video, voice)
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MediaView {
+    /// chatgpt | openai | openrouter
+    pub image_engine: String,
+    pub openrouter_image_model: String,
+    pub video_enabled: bool,
+    pub video_model: String,
+    /// kokoro | elevenlabs
+    pub voice_engine: String,
+    pub eleven_voice: String,
+    pub eleven_model: String,
+    pub has_openrouter_key: bool,
+    pub has_eleven_key: bool,
+    pub has_openai_key: bool,
+    pub codex_ready: bool,
+}
+
+#[cfg(feature = "ssr")]
+async fn media_view(st: &crate::server::AppState) -> MediaView {
+    let s = crate::media::settings(&st.site).await;
+    MediaView {
+        image_engine: s.image_engine,
+        openrouter_image_model: s.openrouter_image_model,
+        video_enabled: s.video_enabled,
+        video_model: s.video_model,
+        voice_engine: s.voice_engine,
+        eleven_voice: s.eleven_voice,
+        eleven_model: s.eleven_model,
+        has_openrouter_key: crate::media::openrouter_key(&st.site).await.is_some(),
+        has_eleven_key: crate::media::eleven_key(&st.site).await.is_some(),
+        has_openai_key: crate::studio::image_key(&st.site).await.is_some(),
+        codex_ready: crate::images::codex_ready(&st.cfg).await,
+    }
+}
+
+#[server]
+pub async fn media_settings() -> Result<MediaView, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    Ok(media_view(&st).await)
+}
+
+/// Save the media choices; keys are optional (blank keeps the saved one).
+#[server]
+pub async fn save_media_settings(settings: MediaView, openrouter_key: Option<String>, eleven_key: Option<String>) -> Result<MediaView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    let pick = |v: &str, ok: &[&str], d: &str| if ok.contains(&v) { v.to_string() } else { d.to_string() };
+    let model = |m: &str| m.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | ':')).take(120).collect::<String>();
+    let s = crate::media::MediaSettings {
+        image_engine: pick(&settings.image_engine, &["chatgpt", "openai", "openrouter"], "chatgpt"),
+        openrouter_image_model: model(&settings.openrouter_image_model),
+        video_enabled: settings.video_enabled,
+        video_model: model(&settings.video_model),
+        voice_engine: pick(&settings.voice_engine, &["kokoro", "elevenlabs"], "kokoro"),
+        eleven_voice: settings.eleven_voice.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect(),
+        eleven_model: model(&settings.eleven_model),
+    };
+    if let Some(k) = openrouter_key.filter(|k| !k.trim().is_empty()) {
+        crate::media::save_key(&st.site, "openrouter_media", "OpenRouter (images and video)", &k).await.map_err(ServerFnError::new)?;
+    }
+    if let Some(k) = eleven_key.filter(|k| !k.trim().is_empty()) {
+        crate::media::save_key(&st.site, "elevenlabs", "ElevenLabs", &k).await.map_err(ServerFnError::new)?;
+    }
+    crate::media::save_settings(&st.site, &s).await.map_err(ServerFnError::new)?;
+    let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), &user, "provider.media_changed", &serde_json::json!({ "images": s.image_engine, "video": s.video_enabled, "voice": s.voice_engine })).await;
+    Ok(media_view(&st).await)
+}
+
+/// The choices for a model dropdown: claude_code_cli, codex_cli, openrouter,
+/// openai_images, openrouter_images, openrouter_video, elevenlabs_voices, elevenlabs_models.
+#[server]
+pub async fn model_options(kind: String) -> Result<Vec<(String, String)>, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    Ok(crate::media::catalogue(&st.site, &kind).await)
 }
 
 // ------------------------------------------------------------------ image generation (ChatGPT default)
@@ -777,3 +1285,260 @@ pub async fn codex_images_ready() -> Result<bool, ServerFnError> {
 
 
 
+
+// ---------------------------------------------------------------- brand discovery
+
+/// One interview screen (mirrors `jugg_brand::discovery::Step`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct StepView {
+    /// lever | pick | text
+    pub kind: String,
+    pub id: String,
+    pub ask: String,
+    pub left: String,
+    pub left_hint: String,
+    pub right: String,
+    pub right_hint: String,
+    pub left_icon: String,
+    pub right_icon: String,
+    /// (key, label, hint, icon) for picks.
+    #[serde(default)]
+    pub options: Vec<(String, String, String, String)>,
+    /// What the answer decides, shown under the question.
+    #[serde(default)]
+    pub why: String,
+    /// Text questions: helper line, placeholder, tappable example answers.
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub placeholder: String,
+    #[serde(default)]
+    pub chips: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DiscoveryAnswers {
+    pub name: String,
+    #[serde(default)]
+    pub what: String,
+    // Empty lists vanish in form encoding: default them.
+    #[serde(default)]
+    pub levers: Vec<(String, i8)>,
+    #[serde(default)]
+    pub picks: Vec<(String, String)>,
+    #[serde(default)]
+    pub text: Vec<(String, String)>,
+    #[serde(default)]
+    pub avoid: String,
+    /// (reference id, what they like about it).
+    #[serde(default)]
+    pub refs: Vec<(String, String)>,
+    #[serde(default)]
+    pub refs_note: String,
+}
+
+/// The strategy brief written from the interview.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BriefView {
+    pub audience: String,
+    pub need: String,
+    pub alternative: String,
+    pub edge: String,
+    pub positioning: String,
+    pub promise: String,
+    pub values: Vec<String>,
+    /// ai | answers
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SwatchView {
+    pub slug: String,
+    pub hex: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MarkView {
+    /// queued | making | done | failed
+    pub status: String,
+    pub url: Option<String>,
+    pub note: Option<String>,
+    /// The image request, for bringing back an image made in ChatGPT by hand.
+    #[serde(default)]
+    pub handoff: String,
+    /// Opens ChatGPT with this drawing's prompt filled in.
+    #[serde(default)]
+    pub chatgpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DirectionView {
+    pub id: String,
+    pub title: String,
+    pub archetype: String,
+    pub concept: String,
+    pub palette: Vec<SwatchView>,
+    pub heading_font: String,
+    pub body_font: String,
+    pub traits: Vec<String>,
+    pub why: Vec<String>,
+    pub voice_line: String,
+    /// data: URLs (outlined SVG, no fonts needed).
+    pub logo: Option<String>,
+    pub reversed: Option<String>,
+    pub icon: Option<String>,
+    pub sample: Option<String>,
+    pub mark: Option<MarkView>,
+    /// How the colours relate ("Complementary", "Triad", ...).
+    #[serde(default)]
+    pub scheme: String,
+    /// "illustration" or "photo".
+    #[serde(default)]
+    pub imagery_lead: String,
+    /// The suggested photo direction or custom illustration style.
+    #[serde(default)]
+    pub imagery: String,
+    #[serde(default)]
+    pub imagery_why: String,
+    #[serde(default)]
+    pub icon_style: String,
+    /// The idea the mark is built on.
+    #[serde(default)]
+    pub motif: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiscoveryView {
+    pub id: String,
+    pub name: String,
+    pub round: u32,
+    /// open | accepted
+    pub status: String,
+    pub chosen: Option<String>,
+    pub directions: Vec<DirectionView>,
+    /// (key, label) feedback nudges.
+    pub nudges: Vec<(String, String)>,
+    /// codex | api | off: who can draw AI marks.
+    pub ai: String,
+    /// icon (AI pictogram + the name in the brand font) | full (the complete AI logo).
+    #[serde(default)]
+    pub mark_mode: String,
+    pub brief: Option<BriefView>,
+    /// The owner's design references (image URLs and notes).
+    #[serde(default)]
+    pub refs: Vec<RefView>,
+}
+
+/// A design reference the owner shared.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RefView {
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub note: String,
+    /// Main colours found in it (#rrggbb).
+    #[serde(default)]
+    pub colours: Vec<String>,
+}
+
+/// Remove a design reference (before the directions are made).
+#[server]
+pub async fn remove_discovery_ref(id: String) -> Result<(), ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::discover::remove_ref(&st, &user, &id).await.map_err(ServerFnError::new)
+}
+
+/// Add (or remove) a dark mode version of the brand from the Brand page.
+#[server]
+pub async fn set_dark_mode(on: bool) -> Result<BrandView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    let mut b = st.brand.read().await.clone();
+    jugg_brand::edit::apply_edit(&mut b, &serde_json::json!({ "dark_mode": if on { "make" } else { "remove" } })).map_err(ServerFnError::new)?;
+    crate::studio::save_brand(&st.site, &b).await.map_err(ServerFnError::new)?;
+    let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), &user, "brand.dark_mode", &serde_json::json!({ "on": on })).await;
+    get_brand().await
+}
+
+/// The opening questions, plus what we already know (name, what they do) to prefill.
+#[server]
+pub async fn discovery_start_info() -> Result<(Vec<StepView>, String, String, Option<String>), ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    let steps = jugg_brand::discovery::seed_steps().into_iter().map(crate::discover::step_view).collect();
+    let b = st.brand.read().await.clone();
+    let what: Option<String> = jugg_db::sqlx::query_scalar("SELECT json_extract(value_json, '$.what_you_do') FROM settings WHERE key = 'business'").fetch_optional(&st.pool).await.ok().flatten().flatten();
+    let name = if b.name == "Juggernaught" { String::new() } else { b.name.clone() };
+    Ok((steps, name, what.or(b.tagline).unwrap_or_default(), crate::discover::latest(&st, &user).await))
+}
+
+#[cfg(feature = "ssr")]
+fn answers_in(a: DiscoveryAnswers) -> jugg_brand::discovery::Answers {
+    jugg_brand::discovery::Answers {
+        name: a.name,
+        what: a.what,
+        levers: a.levers.into_iter().collect(),
+        picks: a.picks.into_iter().collect(),
+        text: a.text.into_iter().collect(),
+        avoid: a.avoid,
+        brief: None,
+        // Colours are filled in by the server from the stored images.
+        refs: a.refs.into_iter().map(|(id, note)| jugg_brand::discovery::Reference { id, note, colours: vec![] }).collect(),
+        refs_note: a.refs_note,
+    }
+}
+
+/// After the opening questions: the rest of the interview, written for this business.
+/// Returns (interview id, questions, "ai" | "standard").
+#[server]
+pub async fn discovery_questions(answers: DiscoveryAnswers) -> Result<(String, Vec<StepView>, String), ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::discover::questions(&st, &user, answers_in(answers)).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn start_discovery(interview: Option<String>, answers: DiscoveryAnswers) -> Result<DiscoveryView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::discover::start(&st, &user, interview, answers_in(answers)).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn get_discovery(id: String) -> Result<DiscoveryView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::discover::get(&st, &user, &id).await.map_err(ServerFnError::new)
+}
+
+#[server]
+/// `nudges` is comma-separated (an empty list doesn't survive form encoding).
+pub async fn discovery_feedback(id: String, favourite: Option<String>, nudges: String, note: String) -> Result<DiscoveryView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    let fb = jugg_brand::discovery::Feedback { favourite, nudges: nudges.split(',').filter_map(|n| jugg_brand::discovery::Nudge::parse(n.trim())).collect(), note };
+    crate::discover::feedback(&st, &user, &id, fb).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn draw_discovery_marks(id: String, direction: Option<String>) -> Result<DiscoveryView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::discover::draw_marks(&st, &user, &id, direction).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn set_discovery_mark_mode(id: String, mode: String) -> Result<DiscoveryView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::discover::set_mode(&st, &user, &id, &mode).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn accept_discovery(id: String, direction: String, use_mark: bool, dark: bool) -> Result<String, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::discover::accept(&st, &user, &id, &direction, use_mark, dark).await.map_err(ServerFnError::new)
+}

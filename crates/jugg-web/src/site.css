@@ -8,12 +8,14 @@ h3{font-size:var(--text-1)}
 p{margin:0 0 var(--space-4);max-width:65ch}
 img{max-width:100%;height:auto;display:block;border-radius:var(--radius-md)}
 a{color:inherit;text-underline-offset:0.2em}
+button{font:inherit;border:0;cursor:pointer}
 :focus-visible{outline:3px solid var(--color-primary);outline-offset:3px}
 .skip{position:absolute;left:-999px}.skip:focus{left:var(--space-4);top:var(--space-4);z-index:10;background:var(--color-surface-raised);padding:var(--space-2) var(--space-4)}
 .site-header,.site-footer{padding:var(--space-5) clamp(var(--space-4),5vw,var(--space-8))}
 .site-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-3) var(--space-5)}
 .brand{font-family:var(--font-heading);font-weight:700;text-decoration:none}
 .brand img{display:block;height:36px;width:auto;border-radius:0}
+.brand-stacked img{height:56px}
 .site-nav{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-5)}
 .site-nav a{display:inline-flex;align-items:center;min-height:44px;text-decoration:none;font-weight:500;color:var(--color-ink-soft)}
 .site-nav a:hover,.site-nav a[aria-current=page]{color:var(--color-ink)}
@@ -31,6 +33,7 @@ a{color:inherit;text-underline-offset:0.2em}
 .btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 var(--space-5);border-radius:var(--radius-pill);font-weight:600;text-decoration:none;transition:transform var(--motion-fast) var(--ease),background var(--motion-fast) var(--ease)}
 .btn:hover{transform:translateY(-1px)}
 .btn-primary{background:var(--color-primary);color:var(--color-primary-ink)}
+.tone-accent .btn-primary{background:var(--color-ink);color:var(--color-surface)}
 .btn-ghost{border:1px solid currentColor}
 .grid{display:grid;gap:var(--space-5);grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));margin-top:var(--space-6)}
 .card{display:flex;flex-direction:column;gap:var(--space-3);padding:var(--space-5);border:1px solid var(--color-line);border-radius:var(--radius-lg);background:var(--color-surface-raised);color:var(--color-ink)}

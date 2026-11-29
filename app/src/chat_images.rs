@@ -77,6 +77,7 @@ pub async fn upload(
     let result = async {
         let mut text = None;
         let mut conversation = None;
+        let mut tweak = None;
         let mut images = Vec::new();
         while let Some(mut field) = form
             .next_field()
@@ -86,6 +87,7 @@ pub async fn upload(
             let (max, image_name) = match field.name() {
                 Some("text") if text.is_none() => (20_000, None),
                 Some("conversation_id") if conversation.is_none() => (64, None),
+                Some("tweak") if tweak.is_none() => (64, None),
                 Some("image") if images.len() < MAX_CHAT_IMAGES => {
                     let name: String = field
                         .file_name()
@@ -139,14 +141,14 @@ pub async fn upload(
                 images.push(Upload { name, png });
             } else {
                 let value = String::from_utf8(bytes).map_err(|_| "Invalid message text.")?;
-                if field.name() == Some("text") {
-                    text = Some(value);
-                } else {
-                    conversation = Some(value);
+                match field.name() {
+                    Some("text") => text = Some(value),
+                    Some("tweak") => tweak = Some(value),
+                    _ => conversation = Some(value),
                 }
             }
         }
-        crate::server::start_turn(&st, &user, conversation, text.unwrap_or_default(), images).await
+        crate::server::start_turn(&st, &user, conversation, text.unwrap_or_default(), images, tweak).await
     }
     .await;
 

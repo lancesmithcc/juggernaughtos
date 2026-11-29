@@ -27,9 +27,16 @@ export async function uploadHandoff(id, file) {
     { "Content-Type": file.type || "application/octet-stream" }, 25);
 }
 
-export async function sendChatImages(conversation, text, files) {
+// Resolves to {ok:true, json:"…RefView…"} or {ok:false, error:"…"}.
+export async function uploadDiscoveryRef(id, file) {
+  return upload(`/files/discovery-ref/${encodeURIComponent(id)}`, file,
+    { "Content-Type": file.type || "application/octet-stream" }, 25);
+}
+
+export async function sendChatImages(conversation, text, files, tweak) {
   const form = new FormData();
   if (conversation) form.set("conversation_id", conversation);
+  if (tweak) form.set("tweak", tweak);
   form.set("text", text);
   for (const file of files) form.append("image", file);
   return upload("/api/chat/turn", form, { "X-Jugg-Chat": "1" }, 10);

@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 
 pub const API: &str = "openai_api";
 pub const CODEX: &str = "codex";
+pub const OPENROUTER: &str = "openrouter";
 
 /// Pacing for the API fallback, so a runaway agent can't run up the owner's bill.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -137,7 +138,9 @@ async fn paced(env: &SiteEnv, backend: &str, limits: &Limits, make: impl std::fu
         .fetch_one(&env.pool)
         .await
         .map_err(|e| format!("image pacing unavailable: {e}"))?;
-    let r = make.await.and_then(|b| to_png(&b));
+    // The original bytes go on as they came (provenance is read from them before
+    // they're cleaned); here they only have to be a readable image.
+    let r = make.await.and_then(|b| image::load_from_memory(&b).map(|_| b).map_err(|e| format!("not an image: {e}")));
     let note: String = r.as_ref().err().map(|e| e.chars().take(300).collect()).unwrap_or_default();
     let _ = sqlx::query("UPDATE image_generations SET finished_at = ?, outcome = ?, note = ? WHERE id = ?")
         .bind(jugg_core::now_unix())
@@ -221,6 +224,9 @@ pub fn codex_login_args(device_code: bool) -> Vec<&'static str> {
     }
 }
 
+/// Returned for a request withdrawn while it waited.
+const CANCELLED: &str = "cancelled";
+
 static CODEX_READY: std::sync::Mutex<Option<(i64, bool)>> = std::sync::Mutex::new(None);
 static CODEX_ONE_AT_A_TIME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -276,22 +282,40 @@ fn safe_thread_id(t: &str) -> bool {
 }
 
 /// Make one image with GPT Image through the owner's signed-in Codex CLI.
-async fn generate_codex(st: &AppState, prompt: &str, conversation: &str) -> Result<Vec<u8>, String> {
+async fn generate_codex(st: &AppState, prompt: &str, conversation: &str, handoff: &str) -> Result<Vec<u8>, String> {
     let _turn = CODEX_ONE_AT_A_TIME.acquire().await.map_err(|e| e.to_string())?;
+    // Requests wait their turn; one withdrawn meanwhile (a brand was chosen, a new
+    // round replaced it) doesn't spend the owner's image allowance.
+    let still: Option<String> = sqlx::query_scalar("SELECT status FROM image_handoffs WHERE id = ?").bind(handoff).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?;
+    if still.as_deref() != Some("making") {
+        return Err(CANCELLED.into());
+    }
     let job = st.cfg.data_dir.join("jobs").join(conversation);
     std::fs::create_dir_all(&job).map_err(|e| e.to_string())?;
     let home = codex_home(&st.cfg);
+    // Brand discovery logos see the owner's design references.
+    let refs = crate::discover::ref_files_for(st, conversation).await;
     let run = async {
         let mut c = codex_command(&st.cfg, &job);
-        c.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--enable", "image_generation", "-"])
+        c.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--enable", "image_generation"]);
+        for r in &refs {
+            c.arg(format!("--image={}", r.display()));
+        }
+        c.arg("-")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         let mut child = c.spawn().map_err(|e| format!("couldn't start Codex: {e}"))?;
+        let seeing = if refs.is_empty() {
+            ""
+        } else {
+            "The attached images are design references the owner likes: take their feel, weight and colour mood for the new image. \
+             Never copy their logos, text, characters or exact compositions.\n"
+        };
         let ask = format!(
             "Create exactly one image with your built-in image generation tool, then reply with the single word: done. \
-             Don't run commands, read files, open skills or ask questions.\n\nImage prompt:\n{}",
+             Don't run commands, read files, open skills or ask questions.\n{seeing}\nImage prompt:\n{}",
             prompt.trim()
         );
         if let Some(mut stdin) = child.stdin.take() {
@@ -320,7 +344,62 @@ async fn generate_codex(st: &AppState, prompt: &str, conversation: &str) -> Resu
             if why.is_empty() { "Codex finished without an image (your ChatGPT plan's image limit may be used up for now)".to_string() } else { format!("Codex finished without an image: {why}") }
         })
     };
-    paced(&st.site, CODEX, &CODEX_LIMITS, run).await
+    let made = paced(&st.site, CODEX, &CODEX_LIMITS, run).await;
+    if let Err(e) = &made {
+        // ChatGPT's own plan limit: pause Codex until it resets, so the rest of the
+        // queue doesn't each spend a run finding out.
+        if let Some((wait, at)) = usage_limit_wait(e, chrono::Local::now().time()) {
+            let reason = limit_reason(at.as_deref());
+            let _ = sqlx::query("INSERT INTO image_cooldowns (backend, until_at, reason) VALUES (?, ?, ?) ON CONFLICT(backend) DO UPDATE SET until_at = excluded.until_at, reason = excluded.reason")
+                .bind(CODEX)
+                .bind(jugg_core::now_unix() + wait)
+                .bind(&reason)
+                .execute(&st.pool)
+                .await;
+            return Err(format!("{reason}. Make it in ChatGPT yourself, or try again then."));
+        }
+    }
+    made
+}
+
+fn limit_reason(at: Option<&str>) -> String {
+    match at {
+        Some(t) => format!("Your ChatGPT plan's usage limit is reached until {t}"),
+        None => "Your ChatGPT plan's usage limit is reached".to_string(),
+    }
+}
+
+/// A failure note in plain words (older notes carry Codex's raw message).
+pub fn plain_note(note: &str) -> String {
+    match usage_limit_wait(note, chrono::Local::now().time()) {
+        Some(_) if note.starts_with("Your ChatGPT") => note.to_string(),
+        Some((_, at)) => format!("{}. Make it in ChatGPT yourself, or try again then.", limit_reason(at.as_deref())),
+        None => note.to_string(),
+    }
+}
+
+/// Codex relays ChatGPT's plan limit as "You've hit your usage limit. … try again at
+/// 1:13 PM." Seconds to wait (by the local clock) and the reset time, if given.
+pub fn usage_limit_wait(msg: &str, now: chrono::NaiveTime) -> Option<(i64, Option<String>)> {
+    let lower = msg.to_ascii_lowercase();
+    if !lower.contains("usage limit") {
+        return None;
+    }
+    let at = lower.split("try again at ").nth(1).and_then(|rest| {
+        let t: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == ' ').collect();
+        let t = t.trim().to_ascii_uppercase();
+        chrono::NaiveTime::parse_from_str(&t, "%I:%M %p").ok().map(|time| (time, t))
+    });
+    Some(match at {
+        Some((time, label)) => {
+            let mut d = (time - now).num_seconds();
+            if d < 0 {
+                d += 86_400;
+            }
+            (d.max(60), Some(label))
+        }
+        None => (900, None),
+    })
 }
 
 /// Start making a waiting request with Codex in the background. The chat polls
@@ -337,9 +416,12 @@ pub async fn start_codex(st: &AppState, id: &str) -> Result<(), String> {
     let owner: String = sqlx::query_scalar("SELECT user_id FROM conversations WHERE id = ?").bind(&conversation).fetch_optional(&st.pool).await.ok().flatten().unwrap_or_else(|| "agent".into());
     let (st, id) = (st.clone(), id.to_string());
     tokio::spawn(async move {
-        let made = generate_codex(&st, &prompt, &conversation).await;
+        let made = generate_codex(&st, &prompt, &conversation, &id).await;
+        if matches!(&made, Err(e) if e == CANCELLED) {
+            return;
+        }
         let failed = match made {
-            Ok(png) => attach(&st, &owner, &id, &png).await.err(),
+            Ok(png) => attach(&st, &owner, &id, &png, crate::provenance::Source::generated("ChatGPT (Codex)", Some("GPT Image".into()))).await.err(),
             Err(e) => Some(e),
         };
         if let Some(e) = failed {
@@ -354,11 +436,73 @@ pub async fn start_codex(st: &AppState, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Which engine makes images without the owner lifting a finger, if any: the one
+/// chosen in Settings when it's ready, else Codex when signed in.
+pub async fn auto_engine(st: &AppState) -> Option<&'static str> {
+    let chosen = crate::media::settings(&st.site).await.image_engine;
+    match chosen.as_str() {
+        "openrouter" if crate::media::openrouter_key(&st.site).await.is_some() => Some("openrouter"),
+        "openai" if crate::studio::image_key(&st.site).await.is_some() => Some("openai"),
+        _ if codex_ready(&st.cfg).await => Some("codex"),
+        _ => None,
+    }
+}
+
+/// Start a waiting request with the automatic engine. `Ok(false)` when there is
+/// none, so the owner makes it by hand.
+pub async fn start_auto(st: &AppState, id: &str) -> Result<bool, String> {
+    match auto_engine(st).await {
+        Some("codex") => start_codex(st, id).await.map(|_| true),
+        Some(engine) => start_api(st, id, engine).await.map(|_| true),
+        None => Ok(false),
+    }
+}
+
+/// Make a waiting request with an API engine (OpenRouter or OpenAI) in the background.
+async fn start_api(st: &AppState, id: &str, engine: &'static str) -> Result<(), String> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "UPDATE image_handoffs SET status = 'making', note = NULL WHERE id = ? AND status = 'waiting' RETURNING prompt, shape, conversation_id",
+    )
+    .bind(id)
+    .fetch_optional(&st.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((prompt, shape, conversation)) = row else { return Err("This image is already being made or was added.".into()) };
+    let owner: String = sqlx::query_scalar("SELECT user_id FROM conversations WHERE id = ?").bind(&conversation).fetch_optional(&st.pool).await.ok().flatten().unwrap_or_else(|| "agent".into());
+    let (st, id) = (st.clone(), id.to_string());
+    tokio::spawn(async move {
+        let made = match engine {
+            "openrouter" => paced(&st.site, OPENROUTER, &API_LIMITS, crate::media::openrouter_image(&st.site, &prompt, &shape)).await,
+            _ => generate_api(&st.site, &prompt, &shape).await,
+        };
+        let source = match engine {
+            "openrouter" => crate::provenance::Source::generated("OpenRouter", Some(crate::media::settings(&st.site).await.openrouter_image_model).filter(|m| !m.is_empty())),
+            _ => crate::provenance::Source::generated("OpenAI API", crate::studio::image_key(&st.site).await.map(|(_, m)| m)),
+        };
+        let failed = match made {
+            Ok(png) => attach(&st, &owner, &id, &png, source).await.err(),
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            tracing::warn!(handoff = %id, error = %e, engine, "image failed");
+            let _ = sqlx::query("UPDATE image_handoffs SET status = 'waiting', note = ? WHERE id = ? AND status = 'making'")
+                .bind(e.chars().take(300).collect::<String>())
+                .bind(&id)
+                .execute(&st.pool)
+                .await;
+        }
+    });
+    Ok(())
+}
+
 // ------------------------------------------------------------------ hand-off to ChatGPT
 
 /// The text the owner sends in ChatGPT.
 pub fn chatgpt_prompt(full_prompt: &str, shape: &str) -> String {
-    format!("Create an image. {}{}", full_prompt.trim(), shape_hint(shape))
+    // Brand briefs already state the aspect ratio.
+    let hint = if full_prompt.contains("aspect ratio") { "" } else { shape_hint(shape) };
+    let body = full_prompt.trim();
+    if body.starts_with("Create an image") { format!("{body}{hint}") } else { format!("Create an image. {body}{hint}") }
 }
 
 /// Opens ChatGPT with the prompt filled in.
@@ -432,11 +576,9 @@ pub async fn handoffs_since(st: &AppState, conversation: &str, since: i64) -> Ve
         .fetch_all(&st.pool)
         .await
         .unwrap_or_default();
-    if !fresh.is_empty() && codex_ready(&st.cfg).await {
-        for id in &fresh {
-            if let Err(e) = start_codex(st, id).await {
-                tracing::warn!(handoff = %id, error = %e, "couldn't start codex image");
-            }
+    for id in &fresh {
+        if let Err(e) = start_auto(st, id).await {
+            tracing::warn!(handoff = %id, error = %e, "couldn't start image");
         }
     }
     let rows: Vec<HandoffRow> = sqlx::query_as(handoff_row!("WHERE conversation_id = ? AND created_at >= ? AND status IN ('waiting','making') ORDER BY created_at"))
@@ -454,8 +596,13 @@ pub async fn handoffs_since(st: &AppState, conversation: &str, since: i64) -> Ve
 
 /// One request as the owner may see it (only their own conversations).
 pub async fn status(st: &AppState, user: &str, id: &str) -> Result<crate::api::HandoffView, String> {
-    let row: Option<HandoffRow> = sqlx::query_as(handoff_row!("WHERE id = ? AND conversation_id IN (SELECT id FROM conversations WHERE user_id = ?)"))
+    // Chat requests belong to a conversation; brand-discovery logos to a discovery.
+    let row: Option<HandoffRow> = sqlx::query_as(handoff_row!(
+        "WHERE id = ? AND (conversation_id IN (SELECT id FROM conversations WHERE user_id = ?) \
+         OR id IN (SELECT m.handoff_id FROM discovery_marks m JOIN brand_discoveries d ON d.id = m.discovery_id WHERE d.user_id = ?))"
+    ))
         .bind(id)
+        .bind(user)
         .bind(user)
         .fetch_optional(&st.pool)
         .await
@@ -479,7 +626,9 @@ fn handoff_file_name(sha: &str) -> String {
 
 /// Check, clean (re-encode as PNG, which drops metadata) and file the owner's image
 /// under the request, through the same brand gate as everything else.
-pub async fn attach(st: &AppState, user: &str, id: &str, bytes: &[u8]) -> Result<crate::api::HandoffView, String> {
+pub async fn attach(st: &AppState, user: &str, id: &str, bytes: &[u8], source: crate::provenance::Source) -> Result<crate::api::HandoffView, String> {
+    // Provenance first, from the original bytes, before cleaning drops it all.
+    let evidence = crate::provenance::inspect(bytes);
     let row: Option<(String, String, String, String)> =
         sqlx::query_as("SELECT conversation_id, kind, title, status FROM image_handoffs WHERE id = ?").bind(id).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?;
     let (conversation, kind, title, status) = row.ok_or("This image request no longer exists.")?;
@@ -492,6 +641,11 @@ pub async fn attach(st: &AppState, user: &str, id: &str, bytes: &[u8]) -> Result
     let png = clean_image(bytes)?;
     let job = st.cfg.data_dir.join("jobs").join(&conversation);
     std::fs::create_dir_all(&job).map_err(|e| e.to_string())?;
+    if kind == "icon_sheet" {
+        let asset = file_icon_set(st, id, &conversation, &job, &title, png).await?;
+        record_origin(st, &asset, &source, &evidence).await;
+        return finish(st, user, id, &asset).await;
+    }
     let name = handoff_file_name(&jugg_crypto::sha256_hex(&png));
     let path = job.join(&name);
     std::fs::write(&path, &png).map_err(|e| e.to_string())?;
@@ -500,6 +654,44 @@ pub async fn attach(st: &AppState, user: &str, id: &str, bytes: &[u8]) -> Result
     let sha = jugg_crypto::sha256_hex(&png);
     crate::assets::sweep(st, &conversation, &job).await;
     let asset: String = sqlx::query_scalar("SELECT id FROM assets WHERE sha256 = ?").bind(&sha).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.ok_or("That exact image is already in Assets.")?;
+    record_origin(st, &asset, &source, &evidence).await;
+    finish(st, user, id, &asset).await
+}
+
+/// Keep where an asset came from. An image dropped back for a request the owner
+/// was asked to make in ChatGPT counts as declared AI-made (they can change it).
+async fn record_origin(st: &AppState, asset: &str, source: &crate::provenance::Source, ev: &crate::provenance::Evidence) {
+    let rec = crate::provenance::record(source, ev);
+    let rights = match source.method.as_str() {
+        "generated" => Some("ai"),
+        _ if source.declared.is_some() => Some("ai"),
+        _ => None,
+    };
+    let _ = sqlx::query("UPDATE assets SET origin = ?, origin_json = ?, rights = COALESCE(rights, ?) WHERE id = ?")
+        .bind(&source.method)
+        .bind(rec.to_string())
+        .bind(rights)
+        .bind(asset)
+        .execute(&st.pool)
+        .await;
+}
+
+/// Mark the request done with its asset.
+async fn finish(st: &AppState, user: &str, id: &str, asset: &str) -> Result<crate::api::HandoffView, String> {
+    // How it was made (so it can be tweaked later), and what it tweaks, if anything.
+    let _ = sqlx::query(
+        "UPDATE assets SET \
+           tweak_of = COALESCE(tweak_of, (SELECT h.tweak_of FROM image_handoffs h WHERE h.id = ?1)), \
+           recipe_json = COALESCE(recipe_json, (SELECT CASE h.kind \
+             WHEN 'icon_sheet' THEN json_object('tool', 'make_icon_set', 'args', json_object('title', h.title, 'icons', json_extract(h.plan_json, '$.icons'))) \
+             ELSE json_object('tool', 'generate_image', 'args', json_object('title', h.title, 'kind', h.kind, 'shape', h.shape, 'prompt', h.prompt)) END \
+             FROM image_handoffs h WHERE h.id = ?1)) \
+         WHERE id = ?2",
+    )
+    .bind(id)
+    .bind(asset)
+    .execute(&st.pool)
+    .await;
     sqlx::query("UPDATE image_handoffs SET status = 'done', asset_id = ?, done_at = ?, note = NULL WHERE id = ? AND status IN ('waiting','making')")
         .bind(&asset)
         .bind(jugg_core::now_unix())
@@ -512,6 +704,52 @@ pub async fn attach(st: &AppState, user: &str, id: &str, bytes: &[u8]) -> Result
     Ok(view(st, row).await)
 }
 
+/// A sprite sheet came back: cut it into the plan's icons, trace them, and file the
+/// set (sprite SVG with a light/dark contact sheet as its preview) through the gate.
+/// Anything the cutter noticed (an empty cell, an icon cut off) goes on the asset's
+/// report so the owner sees it before approving.
+async fn file_icon_set(st: &AppState, id: &str, conversation: &str, job: &std::path::Path, title: &str, png: Vec<u8>) -> Result<String, String> {
+    let plan: Option<String> = sqlx::query_scalar("SELECT plan_json FROM image_handoffs WHERE id = ?").bind(id).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.flatten();
+    let plan: crate::icon_sets::SheetPlan = plan.and_then(|p| serde_json::from_str(&p).ok()).ok_or("This icon set request has no plan; ask for it again.")?;
+    let brand = st.brand.read().await.clone();
+    let (sprite, preview, problems) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>, Vec<String>), String> {
+        use crate::icon_sets as ic;
+        let (icons, problems) = ic::cut(&png, &plan)?;
+        if icons.len() < 2 {
+            return Err("Couldn't find the icons in that image. Make sure it's the sprite sheet with every icon on a plain background.".into());
+        }
+        let traced = icons.iter().map(|i| Ok((i.name.clone(), i.depicts.clone(), ic::trace(i, &plan)?))).collect::<Result<Vec<_>, String>>()?;
+        let sprite = ic::sprite(&traced, &plan);
+        let surface = brand.color("surface").unwrap_or("#faf8f4");
+        let preview = ic::contact_sheet(&sprite, surface, brand.color("ink").unwrap_or("#1b1a17"), surface)?;
+        Ok((sprite, preview, problems))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let sha = jugg_crypto::sha256_hex(sprite.as_bytes());
+    let stem = format!("icon-set-{}", &sha[..10]);
+    let (svg_name, preview_name) = (format!("{stem}.svg"), format!("{stem}.preview.png"));
+    std::fs::write(job.join(&preview_name), &preview).map_err(|e| e.to_string())?;
+    std::fs::write(job.join(&svg_name), sprite.as_bytes()).map_err(|e| e.to_string())?;
+    jugg_tools::write_meta(&job.join(&svg_name), jugg_core::AssetKind::IconSet, title, Some(&preview_name)).map_err(|e| e.to_string())?;
+    crate::assets::sweep(st, conversation, job).await;
+    let asset: String = sqlx::query_scalar("SELECT id FROM assets WHERE sha256 = ?").bind(&sha).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.ok_or("That exact icon set is already in Assets.")?;
+    if !problems.is_empty() {
+        let report: Option<String> = sqlx::query_scalar("SELECT gate_report_json FROM assets WHERE id = ?").bind(&asset).fetch_optional(&st.pool).await.ok().flatten().flatten();
+        let mut report: Value = report.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_else(|| json!({}));
+        let list = report["findings"].as_array().cloned().unwrap_or_default();
+        let extra = problems.iter().map(|m| json!({ "rule": "icon_set.cut", "severity": "warn", "message": m, "review": true }));
+        report["findings"] = Value::Array(list.into_iter().chain(extra).collect());
+        report["summary"] = json!(format!("{} icon(s) need a look before you use this set.", problems.len()));
+        let _ = sqlx::query("UPDATE assets SET gate_report_json = ?, status = CASE WHEN status = 'final' THEN 'review' ELSE status END WHERE id = ?")
+            .bind(report.to_string())
+            .bind(&asset)
+            .execute(&st.pool)
+            .await;
+    }
+    Ok(asset)
+}
+
 /// Make a waiting request through the API key instead of ChatGPT.
 pub async fn make_with_api(st: &AppState, user: &str, id: &str) -> Result<crate::api::HandoffView, String> {
     status(st, user, id).await?;
@@ -521,10 +759,11 @@ pub async fn make_with_api(st: &AppState, user: &str, id: &str) -> Result<crate:
         return Err("An image was already added for this request.".into());
     }
     let png = generate_api(&st.site, &prompt, &shape).await?;
-    attach(st, user, id, &png).await
+    let model = crate::studio::image_key(&st.site).await.map(|(_, m)| m);
+    attach(st, user, id, &png, crate::provenance::Source::generated("OpenAI API", model)).await
 }
 
-fn clean_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub fn clean_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     let (w, h) = reader.into_dimensions().map_err(|_| "That isn't an image we can read (PNG, JPEG, WebP or GIF).".to_string())?;
     if w as u64 * h as u64 > MAX_PIXELS {
@@ -539,7 +778,8 @@ pub async fn upload(State(st): State<AppState>, Path(id): Path<String>, headers:
     if let Err(e) = status(&st, &user, &id).await {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response();
     }
-    match attach(&st, &user, &id, &body).await {
+    // The owner was asked to make this image in ChatGPT and drop it here.
+    match attach(&st, &user, &id, &body, crate::provenance::Source::upload(Some("made in ChatGPT for this request"))).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -575,6 +815,18 @@ not json
         assert_eq!(r.error, None, "item-level warnings aren't failures");
         let failed = read_codex_events(r#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#);
         assert_eq!(failed.error.as_deref(), Some("usage limit reached"));
+    }
+
+    #[test]
+    fn reads_chatgpt_usage_limit() {
+        let now = chrono::NaiveTime::from_hms_opt(12, 24, 0).unwrap();
+        let msg = "Codex finished without an image: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 1:13 PM.";
+        assert_eq!(usage_limit_wait(msg, now), Some((49 * 60, Some("1:13 PM".into()))));
+        // Past the reset time today means tomorrow.
+        let late = chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap();
+        assert_eq!(usage_limit_wait(msg, late).map(|w| w.0), Some(86_400 - 47 * 60));
+        assert_eq!(usage_limit_wait("usage limit reached", now), Some((900, None)));
+        assert_eq!(usage_limit_wait("Codex took longer than 6 minutes", now), None);
     }
 
     #[test]

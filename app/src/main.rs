@@ -588,6 +588,7 @@ async fn main() {
             let app = Router::new()
                 .route("/brand.css", get(brand_css))
                 .route("/brand-mark.svg", get(brand_mark))
+                .route("/brand-fonts/{name}", get(juggernaught::server::brand_font))
                 .route("/auth/magic/{token}", get(magic_redeem))
                 .route("/auth/passkey/register/start", post(passkey_register_start))
                 .route("/auth/passkey/register/finish", post(passkey_register_finish))
@@ -600,7 +601,9 @@ async fn main() {
                 .route("/files/chat-image/{id}", get(juggernaught::chat_images::serve))
                 .route("/files/asset/{id}", get(juggernaught::assets::serve))
                 .route("/files/handoff/{id}", post(juggernaught::images::upload).layer(axum::extract::DefaultBodyLimit::max(juggernaught::images::MAX_UPLOAD_BYTES + 1024)))
+                .route("/files/discovery-ref/{id}", get(juggernaught::discover::serve_ref).post(juggernaught::discover::upload_ref).layer(axum::extract::DefaultBodyLimit::max(juggernaught::images::MAX_UPLOAD_BYTES + 1024)))
                 .route("/_preview", get(|st: axum::extract::State<AppState>, req: axum::extract::Request| async move { juggernaught::site::preview(st, axum::extract::Path(String::new()), req).await }))
+                .route("/_preview/", get(|st: axum::extract::State<AppState>, req: axum::extract::Request| async move { juggernaught::site::preview(st, axum::extract::Path(String::new()), req).await }))
                 .route("/_preview/{*rest}", get(juggernaught::site::preview))
                 .route("/files/asset/{id}/{variant}", get(juggernaught::assets::serve))
                 .leptos_routes(&state, routes, {

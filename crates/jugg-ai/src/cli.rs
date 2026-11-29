@@ -5,7 +5,7 @@
 //! the CLI in once on the box (`juggernaught connect claude|codex` runs the
 //! vendor's own login flow; we never see or store their credentials).
 
-use crate::{AgentEvent, AgentRequest, AiError, Provider, ProviderKind, Role};
+use crate::{AgentEvent, AgentRequest, AiError, Completion, Provider, ProviderKind, Role};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -135,6 +135,21 @@ async fn pump(mut child: tokio::process::Child, input: String, tx: &mpsc::Sender
     Ok(())
 }
 
+/// Run a CLI to completion with `input` on stdin; stdout as a string.
+async fn run_once(mut cmd: Command, input: &str) -> Result<String, AiError> {
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| AiError::Unavailable(e.to_string()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).await?;
+        drop(stdin);
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        return Err(AiError::Provider(format!("provider exited with {}", out.status)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 #[async_trait]
 impl Provider for ClaudeCodeCli {
     fn kind(&self) -> ProviderKind {
@@ -187,6 +202,23 @@ impl Provider for ClaudeCodeCli {
         let child = cmd.spawn().map_err(|e| AiError::Unavailable(e.to_string()))?;
         let mut parser = ClaudeParser::default();
         pump(child, input, &tx, move |v| parser.parse(v)).await
+    }
+
+    async fn complete(&self, req: Completion<'_>) -> Result<String, AiError> {
+        let mut cmd = cli_command(&self.bin, req.sandbox, req.cwd);
+        // No tools, no MCP, no user/local settings (their hooks and styles), no saved session:
+        // a plain question and a plain answer, under our own system prompt.
+        cmd.args(["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"])
+            .args(["--system-prompt", req.system]);
+        if let Some(m) = &self.model {
+            cmd.args(["--model", m]);
+        }
+        let out = run_once(cmd, req.prompt).await?;
+        let v: Value = serde_json::from_str(out.trim()).map_err(|e| AiError::Provider(format!("unreadable reply: {e}")))?;
+        if v["is_error"].as_bool() == Some(true) {
+            return Err(AiError::Provider(v["result"].as_str().unwrap_or("provider error").chars().take(200).collect()));
+        }
+        v["result"].as_str().map(str::to_string).ok_or_else(|| AiError::Provider("empty reply".into()))
     }
 }
 
@@ -291,6 +323,24 @@ impl Provider for CodexCli {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         let child = cmd.spawn().map_err(|e| AiError::Unavailable(e.to_string()))?;
         pump(child, input, &tx, parse_codex).await
+    }
+
+    async fn complete(&self, req: Completion<'_>) -> Result<String, AiError> {
+        let mut cmd = cli_command(&self.bin, req.sandbox, req.cwd);
+        cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only"]);
+        if let Some(m) = &self.model {
+            cmd.args(["--model", m]);
+        }
+        cmd.args(["--", "-"]);
+        let out = run_once(cmd, &format!("{}\n\n---\n\n{}", req.system, req.prompt)).await?;
+        // The last agent message is the answer.
+        let text = out
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["type"] == "item.completed" && v["item"]["type"] == "agent_message")
+            .filter_map(|v| v["item"]["text"].as_str().map(str::to_string))
+            .last();
+        text.ok_or_else(|| AiError::Provider("empty reply".into()))
     }
 }
 

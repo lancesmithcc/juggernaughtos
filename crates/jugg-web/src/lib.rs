@@ -12,7 +12,8 @@ mod validate;
 
 pub use render::{render_page, site_css, Csp, SECURITY_HEADERS};
 pub use site::{site_css_with_fonts as site_css_with_fonts_pub, build_site, page_path, render_page_with, valid_slug, BuildError, Built, FontFace, SiteContext};
-pub use validate::{rule_level, Level, validate_page, Override, Report, Rule, Violation, RULES};
+pub use validate::{rule_level, validate_buttons, validate_page, Level, Override, Report, Rule, Violation, RULES};
+pub use render::{button_colours, button_contrast};
 
 use serde::{Deserialize, Serialize};
 

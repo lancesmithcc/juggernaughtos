@@ -7,6 +7,7 @@ use jugg_brand::BrandStandards;
 use jugg_core::{AssetKind, Risk};
 use jugg_db::sqlx;
 use jugg_print::logo::{Concept, Variant};
+use jugg_print::LogoKit;
 use jugg_tools::{job_path, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -20,17 +21,53 @@ pub fn parse_concept(s: &str) -> Option<Concept> {
 }
 
 /// Store bytes as an asset directly (used for things the owner already chose).
+///
+/// The same bytes filed again (the same logo from a new adoption, say) are the
+/// same asset, but never a shortcut past the gate: the file is checked against
+/// today's brand and only stays or becomes `final` when it passes.
 pub async fn store(env: &SiteEnv, bytes: &[u8], ext: &str, kind: AssetKind, title: &str, preview_png: Option<&[u8]>, status: &str) -> Result<String, String> {
+    store_from(env, bytes, ext, kind, title, preview_png, status, None).await
+}
+
+/// [`store`], remembering the asset this one was made from.
+#[allow(clippy::too_many_arguments)]
+pub async fn store_from(env: &SiteEnv, bytes: &[u8], ext: &str, kind: AssetKind, title: &str, preview_png: Option<&[u8]>, status: &str, parent: Option<&str>) -> Result<String, String> {
     let sha = jugg_crypto::sha256_hex(bytes);
-    if let Some(id) = sqlx::query_scalar::<_, String>("SELECT id FROM assets WHERE sha256 = ?").bind(&sha).fetch_optional(&env.pool).await.map_err(|e| e.to_string())? {
-        let self_preview = matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "svg").then(|| format!("{sha}.{ext}"));
-        sqlx::query("UPDATE assets SET status = ?, preview_path = COALESCE(preview_path, ?) WHERE id = ?").bind(status).bind(self_preview).bind(&id).execute(&env.pool).await.map_err(|e| e.to_string())?;
-        return Ok(id);
-    }
     let store = env.cfg.assets_dir();
     std::fs::create_dir_all(&store).map_err(|e| e.to_string())?;
     let stored = format!("{sha}.{ext}");
     std::fs::write(store.join(&stored), bytes).map_err(|e| e.to_string())?;
+    let brand = env.brand.read().await.clone();
+    // Typeset here with the brand fonts: cards, posts and the brand book.
+    let typeset = matches!(kind, AssetKind::BusinessCard | AssetKind::SocialPost | AssetKind::Poster) || (kind == AssetKind::Pdf && title.ends_with("brand guidelines"));
+    let mut ctx = crate::assets::gate_context(&brand, kind, typeset);
+    if matches!(kind, AssetKind::Logo | AssetKind::LogoVector) {
+        ctx.strictness = jugg_brand::gate::Strictness::Exact;
+    }
+    let report = jugg_brand::gate::check_file_with(&brand, &store.join(&stored), &ctx);
+    // Even something the owner chose isn't filed as final over a serious finding.
+    let status = report.status(status);
+    let existing: Option<(String, String)> = sqlx::query_as("SELECT id, status FROM assets WHERE sha256 = ?").bind(&sha).fetch_optional(&env.pool).await.map_err(|e| e.to_string())?;
+    if let Some((id, was)) = existing {
+        // An approval stands (the owner already decided); otherwise today's check decides.
+        let now = if was == "final" { "final" } else { status };
+        let self_preview = matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "svg").then(|| format!("{sha}.{ext}"));
+        sqlx::query("UPDATE assets SET status = ?, gate_report_json = ?, preview_path = COALESCE(preview_path, ?), parent_id = COALESCE(parent_id, ?), decided_at = CASE WHEN ? = 'final' THEN COALESCE(decided_at, ?) ELSE decided_at END WHERE id = ?")
+            .bind(now)
+            .bind(serde_json::to_string(&report).unwrap_or_default())
+            .bind(self_preview)
+            .bind(parent)
+            .bind(now)
+            .bind(jugg_core::now_unix())
+            .bind(&id)
+            .execute(&env.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if now != was {
+            let _ = jugg_db::audit::append(&env.pool, Some(&env.signer), "system", "asset.refiled", &json!({ "id": id, "was": was, "now": now, "title": title })).await;
+        }
+        return Ok(id);
+    }
     let preview = match preview_png {
         Some(p) => {
             let name = format!("{sha}.preview.png");
@@ -41,14 +78,11 @@ pub async fn store(env: &SiteEnv, bytes: &[u8], ext: &str, kind: AssetKind, titl
         None if matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "svg") => Some(stored.clone()),
         None => None,
     };
-    let brand = env.brand.read().await.clone();
-    let strict = if matches!(kind, AssetKind::Logo | AssetKind::LogoVector) { jugg_brand::gate::Strictness::Exact } else { jugg_brand::gate::Strictness::Loose };
-    let report = jugg_brand::gate::check_file(&brand, &store.join(&stored), strict);
     let id = jugg_core::new_id();
     let kind_s = serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     sqlx::query(
-        "INSERT INTO assets (id, kind, title, status, storage_path, mime, bytes, sha256, encrypted, brand_version, gate_report_json, preview_path, created_at, decided_at)
-         VALUES (?,?,?,?,?,?,?,?,0,1,?,?,?,?)",
+        "INSERT INTO assets (id, kind, title, status, storage_path, mime, bytes, sha256, encrypted, brand_version, gate_report_json, preview_path, created_at, decided_at, parent_id, origin, origin_json)
+         VALUES (?,?,?,?,?,?,?,?,0,(SELECT COALESCE(MAX(version), 1) FROM brands WHERE is_active = 1),?,?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(kind_s)
@@ -62,6 +96,9 @@ pub async fn store(env: &SiteEnv, bytes: &[u8], ext: &str, kind: AssetKind, titl
     .bind(preview)
     .bind(jugg_core::now_unix())
     .bind((status == "final").then(jugg_core::now_unix))
+    .bind(parent)
+    .bind(if parent.is_some() { "derived" } else { "rendered" })
+    .bind(json!({ "method": if parent.is_some() { "derived" } else { "rendered" }, "recorded_at": jugg_core::now_unix() }).to_string())
     .execute(&env.pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -97,17 +134,18 @@ pub async fn adopt(env: &SiteEnv, concept: Concept) -> Result<(String, Vec<Strin
     save_brand(env, &updated).await?;
 
     // Brand book and a first social post, so the kit is usable on day one.
-    let (b3, l3) = (updated.clone(), logos.clone());
-    let (book, cover) = tokio::task::spawn_blocking(move || jugg_print::brand_book(&b3, concept, &l3)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    let get = |v: Variant| logos.iter().find(|l| l.variant == v).map(|l| l.svg.clone()).unwrap_or_default();
+    let kit = LogoKit { primary: get(Variant::Primary), reversed: get(Variant::Reversed), mono: get(Variant::Mono), icon: get(Variant::Icon) };
+    let (b3, k3) = (updated.clone(), kit.clone());
+    let (book, cover) = tokio::task::spawn_blocking(move || jugg_print::brand_book(&b3, Some(concept.label()), &k3)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
     ids.push(store(env, &book, "pdf", AssetKind::Pdf, &format!("{} brand guidelines", updated.name), Some(&cover), "final").await?);
-    let icon = logos.iter().find(|l| l.variant == Variant::Icon).map(|l| l.svg.clone());
     let b4 = updated.clone();
     let headline = updated.tagline.clone().unwrap_or_else(|| format!("Welcome to {}", updated.name));
-    let post = tokio::task::spawn_blocking(move || jugg_print::social_post(&b4, &jugg_print::SocialInput { headline, body: None, cta: Some("Say hello".into()), tone: None, photo: None, icon_svg: icon }, jugg_print::SocialSize::Square))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    ids.push(store(env, &post.1, "png", AssetKind::SocialPost, "Launch post · Square", None, "review").await?);
+    let post = tokio::task::spawn_blocking(move || jugg_print::social_post(&b4, &jugg_print::SocialInput { headline, body: None, cta: Some("Say hello".into()), tone: None, photo: None, logo: Some(kit) }, jugg_print::SocialSize::Square)).await.map_err(|e| e.to_string())?;
+    // A tagline too long for a post isn't worth failing the adoption over.
+    if let Ok(post) = post {
+        ids.push(store(env, &post.1, "png", AssetKind::SocialPost, "Launch post · Square", None, "review").await?);
+    }
     let _ = jugg_db::audit::append(&env.pool, Some(&env.signer), "owner", "brand.logo_adopted", &json!({ "concept": concept_key(concept), "assets": ids })).await;
     Ok((format!("Logo adopted ({}). Saved four logo files, the brand guidelines PDF and a launch post.", concept.label()), ids))
 }
@@ -115,6 +153,9 @@ pub async fn adopt(env: &SiteEnv, concept: Concept) -> Result<(String, Vec<Strin
 /// Every file a finished logo ships as.
 struct LogoPack {
     svg: String,
+    /// Reversed, one-colour and icon versions with their previews.
+    kit: LogoKit,
+    previews: [Vec<u8>; 3],
     pdf: Vec<u8>,
     eps: Vec<u8>,
     png_high: Vec<u8>,
@@ -137,8 +178,8 @@ fn webp(png: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Raster (or SVG) logo → traced, cropped vector plus print and screen files. Blocking.
-fn build_logo_pack(bytes: &[u8], is_svg: bool, title: &str) -> Result<LogoPack, String> {
-    let svg = if is_svg {
+fn build_logo_pack(brand: &BrandStandards, bytes: &[u8], is_svg: bool, title: &str) -> Result<LogoPack, String> {
+    let raw = if is_svg {
         String::from_utf8(bytes.to_vec()).map_err(|_| "That SVG isn't valid text.".to_string())?
     } else {
         let mut settings = vectorverter_core::Preset::Logo.settings();
@@ -148,9 +189,20 @@ fn build_logo_pack(bytes: &[u8], is_svg: bool, title: &str) -> Result<LogoPack, 
         let traced = vectorverter_core::trace_bytes(bytes, &settings).map_err(|e| format!("Vectorverter couldn't trace it: {e}"))?;
         jugg_print::trim_to_artwork(&traced.svg, 0.04).map_err(|e| e.to_string())?
     };
+    // Exact palette colours, plus the reversed, one-colour and icon versions.
+    let kit = LogoKit::from_lockup(brand, &raw).map_err(|e| e.to_string())?;
+    let svg = kit.primary.clone();
+    let ink = brand.color("ink").unwrap_or("#1b1a17");
+    let previews = [
+        jugg_print::logo::preview(&kit.reversed, Some(ink), LOGO_SCREEN_PX).map_err(|e| e.to_string())?,
+        jugg_print::logo::preview(&kit.mono, None, LOGO_SCREEN_PX).map_err(|e| e.to_string())?,
+        jugg_print::logo::preview(&kit.icon, None, 512).map_err(|e| e.to_string())?,
+    ];
     let png_high = jugg_print::png_fit(&svg, LOGO_HIGH_PX).map_err(|e| e.to_string())?;
     let png_screen = jugg_print::png_fit(&svg, LOGO_SCREEN_PX).map_err(|e| e.to_string())?;
     Ok(LogoPack {
+        kit,
+        previews,
         pdf: jugg_print::logo_pdf(&svg, title).map_err(|e| e.to_string())?,
         eps: jugg_print::eps_from_svg(&svg, title).map_err(|e| e.to_string())?,
         webp_high: webp(&png_high)?,
@@ -165,10 +217,21 @@ fn build_logo_pack(bytes: &[u8], is_svg: bool, title: &str) -> Result<LogoPack, 
 /// SVG, PDF, EPS, PNG and WebP (high-res and screen) files, and make it the brand's
 /// logo (website header, favicon, sidebar). Returns a summary and the new asset ids.
 pub async fn finish_logo(env: &SiteEnv, actor: &str, asset_id: &str) -> Result<(String, Vec<String>), String> {
-    let row: Option<(String, String)> = sqlx::query_as("SELECT kind, storage_path FROM assets WHERE id = ?").bind(asset_id).fetch_optional(&env.pool).await.map_err(|e| e.to_string())?;
-    let (kind, stored) = row.ok_or("That logo is no longer in Assets.")?;
+    // One at a time: a double click or a second tab never makes the set twice.
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = RUNNING.lock().await;
+    let row: Option<(String, String, String)> = sqlx::query_as("SELECT kind, storage_path, status FROM assets WHERE id = ?").bind(asset_id).fetch_optional(&env.pool).await.map_err(|e| e.to_string())?;
+    let (kind, stored, status) = row.ok_or("That logo is no longer in Assets.")?;
     if kind != "logo" && kind != "logo_vector" {
         return Err("Only logos get the logo file set.".into());
+    }
+    // Only a logo the owner approved becomes the brand's logo.
+    if status != "final" {
+        return Err("Approve this logo in Assets first; approving it makes the file set.".into());
+    }
+    let made: Vec<String> = sqlx::query_scalar("SELECT id FROM assets WHERE parent_id = ? AND discarded_at IS NULL ORDER BY created_at").bind(asset_id).fetch_all(&env.pool).await.map_err(|e| e.to_string())?;
+    if made.len() >= 10 {
+        return Ok(("The file set for this logo is already made; it's in Assets.".into(), made));
     }
     if stored.contains('/') || stored.contains("..") {
         return Err("That file can't be read.".into());
@@ -181,8 +244,8 @@ pub async fn finish_logo(env: &SiteEnv, actor: &str, asset_id: &str) -> Result<(
     let brand = env.brand.read().await.clone();
     let name = brand.name.clone();
     let title = format!("{name} logo");
-    let t2 = title.clone();
-    let pack = tokio::task::spawn_blocking(move || build_logo_pack(&bytes, ext == "svg", &t2)).await.map_err(|e| e.to_string())??;
+    let (t2, b2) = (title.clone(), brand.clone());
+    let pack = tokio::task::spawn_blocking(move || build_logo_pack(&b2, &bytes, ext == "svg", &t2)).await.map_err(|e| e.to_string())??;
 
     let files: [(&[u8], &str, AssetKind, String, Option<&[u8]>); 7] = [
         (pack.svg.as_bytes(), "svg", AssetKind::LogoVector, format!("{title} · Vector (SVG)"), Some(&pack.png_screen)),
@@ -195,25 +258,47 @@ pub async fn finish_logo(env: &SiteEnv, actor: &str, asset_id: &str) -> Result<(
     ];
     let mut ids = Vec::new();
     for (bytes, ext, kind, title, preview) in files {
-        ids.push(store(env, bytes, ext, kind, &title, preview, "final").await?);
+        ids.push(store_from(env, bytes, ext, kind, &title, preview, "final", Some(asset_id)).await?);
+    }
+    // The versions every other tool uses: reversed for dark grounds, one colour,
+    // and the icon (the mark alone, or the monogram if it can't be separated).
+    let variants = [
+        (&pack.kit.reversed, Variant::Reversed, &pack.previews[0]),
+        (&pack.kit.mono, Variant::Mono, &pack.previews[1]),
+        (&pack.kit.icon, Variant::Icon, &pack.previews[2]),
+    ];
+    let mut slots = std::collections::HashMap::new();
+    for (svg, variant, preview) in variants {
+        let id = store_from(env, svg.as_bytes(), "svg", AssetKind::LogoVector, &format!("{title} · {}", variant.label()), Some(preview), "final", Some(asset_id)).await?;
+        slots.insert(variant, id.clone());
+        ids.push(id);
     }
     let mut updated = brand.clone();
     updated.logo.primary_asset = ids.first().cloned();
-    updated.logo.mark_asset = ids.first().cloned();
-    // The old concept's reversed and one-colour versions no longer match.
-    updated.logo.reversed_asset = None;
-    updated.logo.mono_asset = None;
+    updated.logo.reversed_asset = slots.get(&Variant::Reversed).cloned();
+    updated.logo.mono_asset = slots.get(&Variant::Mono).cloned();
+    updated.logo.mark_asset = slots.get(&Variant::Icon).cloned();
     updated.logo.concept = None;
     save_brand(env, &updated).await?;
     let _ = jugg_db::audit::append(&env.pool, Some(&env.signer), actor, "brand.logo_finished", &json!({ "from": asset_id, "assets": ids })).await;
     Ok((
-        format!("Your logo is vectorized and saved as SVG, PDF and EPS (print), plus PNG and WebP at {LOGO_HIGH_PX} px and {LOGO_SCREEN_PX} px. It's now your brand logo: the website header and favicon use it from the next publish."),
+        format!("Your logo is vectorized and saved as SVG, PDF and EPS (print), plus PNG and WebP at {LOGO_HIGH_PX} px and {LOGO_SCREEN_PX} px, with a reversed version for dark backgrounds, a one-colour version and an icon. It's now your brand logo: business cards, social posts, the brand guidelines and the website header and favicon all use it (the website from the next publish)."),
         ids,
     ))
 }
 
 pub async fn save_brand(env: &SiteEnv, b: &BrandStandards) -> Result<(), String> {
     let version: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM brands").fetch_one(&env.pool).await.map_err(|e| e.to_string())?;
+    // Remember when the logo changed, so layouts made with the old one are flagged.
+    let mut b = b.clone();
+    {
+        let old = env.brand.read().await;
+        let (o, n) = (&old.logo, &b.logo);
+        if (&o.primary_asset, &o.mark_asset, &o.concept) != (&n.primary_asset, &n.mark_asset, &n.concept) {
+            b.logo.changed_at_version = u32::try_from(version).ok();
+        }
+    }
+    let b = &b;
     let mut tx = env.pool.begin().await.map_err(|e| e.to_string())?;
     sqlx::query("UPDATE brands SET is_active = 0").execute(&mut *tx).await.map_err(|e| e.to_string())?;
     sqlx::query("INSERT INTO brands (id, version, standards_json, is_active, created_at) VALUES ('brand', ?, ?, 1, ?)")
@@ -232,6 +317,52 @@ pub async fn logo_file(env: &SiteEnv, asset: &Option<String>) -> Option<String> 
     let id = asset.as_ref()?;
     let stored: String = sqlx::query_scalar("SELECT storage_path FROM assets WHERE id = ?").bind(id).fetch_optional(&env.pool).await.ok()??;
     std::fs::read_to_string(env.cfg.assets_dir().join(stored)).ok()
+}
+
+/// The brand's one logo kit, used by every tool (brand book, social posts,
+/// business cards, email signature, website header and favicon). Adopted logo
+/// files first; any slot without its own file is derived from the adopted
+/// primary; with no adopted logo, the generated concept kit. `true` when the
+/// owner adopted a logo.
+pub async fn logo_kit(env: &SiteEnv) -> (LogoKit, bool) {
+    let brand = env.brand.read().await.clone();
+    let l = &brand.logo;
+    if let Some(primary) = logo_file(env, &l.primary_asset).await {
+        let reversed = logo_file(env, &l.reversed_asset).await;
+        let mono = logo_file(env, &l.mono_asset).await;
+        // Older brands stored the full lockup as the mark: derive a real icon.
+        let icon = if l.mark_asset.is_some() && l.mark_asset != l.primary_asset { logo_file(env, &l.mark_asset).await } else { None };
+        let b2 = brand.clone();
+        let kit = tokio::task::spawn_blocking(move || {
+            let mut kit = LogoKit::from_lockup(&b2, &primary).ok()?;
+            if let Some(r) = reversed {
+                kit.reversed = r;
+            }
+            if let Some(m) = mono {
+                kit.mono = m;
+            }
+            if let Some(i) = icon {
+                kit.icon = i;
+            }
+            Some(kit)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(kit) = kit {
+            return (kit, true);
+        }
+    }
+    let b2 = brand.clone();
+    let kit = tokio::task::spawn_blocking(move || LogoKit::generated(&b2).unwrap_or_default()).await.unwrap_or_default();
+    (kit, false)
+}
+
+/// The icon as a 112 px PNG for email signatures (email apps don't show SVG),
+/// with its published file name.
+pub fn email_icon(kit: &LogoKit) -> Option<(String, Vec<u8>)> {
+    let png = jugg_print::png_fit(&kit.icon, 112).ok()?;
+    Some((format!("media/logo-icon-{}.png", &jugg_crypto::sha256_hex(&png)[..10]), png))
 }
 
 pub async fn cards(st: &crate::server::AppState, ids: &[String]) -> Vec<AssetCard> {
@@ -258,7 +389,7 @@ fn spec(name: &str, d: &str, schema: Value, risk: Risk) -> ToolSpec {
 #[async_trait]
 impl Tool for LogoConcepts {
     fn spec(&self) -> ToolSpec {
-        spec("logo_concepts", "Draw four logo concepts (monogram, wordmark, badge, initials) as clean vector files in the brand's colours and fonts. Show them to the owner and ask which one to adopt.", json!({"type":"object","properties":{}}), Risk::Create)
+        spec("logo_concepts", "Draw five logo concepts (monogram, wordmark, badge, initials, symbol: a simple mark drawn from the business's trade) as clean vector files in the brand's colours and fonts. Show them to the owner and ask which one to adopt.", json!({"type":"object","properties":{}}), Risk::Create)
     }
     async fn run(&self, _args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let b = self.0.brand.read().await.clone();
@@ -271,7 +402,7 @@ impl Tool for LogoConcepts {
             jugg_tools::write_meta(&job_path(ctx, &format!("{base}.svg"))?, AssetKind::Logo, &format!("Logo concept · {}", l.concept.label()), Some(&format!("{base}.png")))?;
             files.push(format!("{base}.svg").into());
         }
-        Ok(ToolOutput { summary: "Four logo concepts are ready: monogram, wordmark, badge and initials. Ask the owner which one they like; adopt it with adopt_logo.".into(), files, data: Value::Null })
+        Ok(ToolOutput { summary: "Five logo concepts are ready: monogram, wordmark, badge, initials and symbol. Ask the owner which one they like; adopt it with adopt_logo.".into(), files, data: Value::Null })
     }
 }
 
@@ -279,10 +410,10 @@ impl Tool for LogoConcepts {
 impl Tool for AdoptLogo {
     fn spec(&self) -> ToolSpec {
         spec("adopt_logo", "Make one of the concepts the official logo (after the owner chose it). Creates primary, reversed, one-colour and icon versions, updates the brand, and produces the brand guidelines PDF.",
-            json!({"type":"object","required":["concept"],"properties":{"concept":{"type":"string","enum":["monogram","wordmark","badge","initials"]}}}), Risk::Modify)
+            json!({"type":"object","required":["concept"],"properties":{"concept":{"type":"string","enum":["monogram","wordmark","badge","initials","symbol"]}}}), Risk::Modify)
     }
     async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let c = parse_concept(args["concept"].as_str().unwrap_or_default()).ok_or_else(|| ToolError::Args("concept must be monogram, wordmark, badge or initials".into()))?;
+        let c = parse_concept(args["concept"].as_str().unwrap_or_default()).ok_or_else(|| ToolError::Args("concept must be monogram, wordmark, badge, initials or symbol".into()))?;
         let (summary, ids) = adopt(&self.0, c).await.map_err(ToolError::Failed)?;
         Ok(ToolOutput { summary: format!("{summary} They're in Assets. The website header and favicon will use the new logo next time it's published."), files: vec![], data: json!({ "assets": ids }) })
     }
@@ -294,11 +425,26 @@ pub struct LogoFiles(pub Arc<SiteEnv>);
 impl Tool for LogoFiles {
     fn spec(&self) -> ToolSpec {
         spec("finish_logo", "The owner chose a logo image (for example one made in ChatGPT): vectorize it with Vectorverter 5000 and make the complete logo file set (SVG, print PDF, EPS, PNG and WebP in high-res and screen sizes), then make it the brand's logo. Pass the asset id from the message that named it. Approving a logo in Assets does this by itself, so only call it when the owner asks in chat.",
-            json!({"type":"object","required":["asset"],"properties":{"asset":{"type":"string","description":"asset id of the chosen logo image"}}}), Risk::Modify)
+            json!({"type":"object","required":["asset"],"properties":{"asset":{"type":"string","description":"asset id of the chosen logo image"}}}), Risk::Publish)
     }
-    async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    fn approval_summary(&self, _args: &Value) -> String {
+        "Make this image the brand's logo (website, cards, posts) and create the full logo file set".into()
+    }
+    async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let asset = args["asset"].as_str().map(str::trim).filter(|a| !a.is_empty()).ok_or_else(|| ToolError::Args("asset is required".into()))?;
-        let _ = sqlx::query("UPDATE assets SET status = 'final', decided_at = ? WHERE id = ? AND status != 'final'").bind(jugg_core::now_unix()).bind(asset).execute(&self.0.pool).await;
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM assets WHERE id = ?").bind(asset).fetch_optional(&self.0.pool).await.map_err(|e| ToolError::Failed(e.to_string()))?;
+        match status.as_deref() {
+            None => return Err(ToolError::Failed("That logo is no longer in Assets.".into())),
+            // The brand check failed: only the owner can override that, in Assets.
+            Some("rejected") => return Err(ToolError::Failed("This logo didn't pass the brand check. The owner can choose Use anyway on it in Assets (that's recorded), which makes the file set too.".into())),
+            Some("final") => {}
+            // The owner approved this call in chat: that is their decision.
+            Some(was) if ctx.approved => {
+                let _ = sqlx::query("UPDATE assets SET status = 'final', decided_at = ? WHERE id = ? AND status = ?").bind(jugg_core::now_unix()).bind(asset).bind(was).execute(&self.0.pool).await;
+                let _ = jugg_db::audit::append(&self.0.pool, Some(&self.0.signer), "owner", "asset.approved", &json!({ "id": asset, "was": was, "via": "chat approval" })).await;
+            }
+            Some(_) => return Err(ToolError::Failed("The owner needs to approve this first.".into())),
+        }
         let (summary, ids) = finish_logo(&self.0, "agent", asset).await.map_err(ToolError::Failed)?;
         Ok(ToolOutput { summary: format!("{summary} The files are in Assets."), files: vec![], data: json!({ "assets": ids }) })
     }
@@ -319,7 +465,7 @@ impl Tool for SocialPost {
             return Err(ToolError::Args("headline is required (keep it short)".into()));
         }
         let b = self.0.brand.read().await.clone();
-        input.icon_svg = logo_file(&self.0, &b.logo.mark_asset).await;
+        input.logo = Some(logo_kit(&self.0).await.0);
         if let Some(id) = args["photo"].as_str().and_then(|p| p.strip_prefix("asset:")) {
             let row: Option<(String, String, String)> = sqlx::query_as("SELECT storage_path, mime, status FROM assets WHERE id = ?").bind(id).fetch_optional(&self.0.pool).await.ok().flatten();
             match row {
@@ -336,13 +482,73 @@ impl Tool for SocialPost {
                 continue;
             }
             let (b2, i2) = (b.clone(), input.clone());
-            let (_, png) = tokio::task::spawn_blocking(move || jugg_print::social_post(&b2, &i2, size)).await.map_err(|e| ToolError::Failed(e.to_string()))?.map_err(|e| ToolError::Failed(e.to_string()))?;
+            let (_, png) = tokio::task::spawn_blocking(move || jugg_print::social_post(&b2, &i2, size)).await.map_err(|e| ToolError::Failed(e.to_string()))?.map_err(print_err)?;
             let name = format!("social-{slug}-{key}.png");
             std::fs::write(job_path(ctx, &name)?, png).map_err(|e| ToolError::Failed(e.to_string()))?;
             jugg_tools::write_meta(&job_path(ctx, &name)?, AssetKind::SocialPost, &format!("{} · {label} {w}×{h}", input.headline), None)?;
             files.push(name.into());
         }
-        Ok(ToolOutput { summary: format!("Made {} social image(s) for “{}”.", files.len(), input.headline), files, data: Value::Null })
+        let mut summary = format!("Made {} social image(s) for “{}”.", files.len(), input.headline);
+        if let Some(note) = jugg_print::font_finding(&b) {
+            summary.push(' ');
+            summary.push_str(&note);
+        }
+        Ok(ToolOutput { summary, files, data: Value::Null })
+    }
+}
+
+/// Text that can't fit goes back to the agent as an argument problem (what to
+/// shorten), not a crash.
+fn print_err(e: jugg_print::PrintError) -> ToolError {
+    match e {
+        jugg_print::PrintError::Fit(m) => ToolError::Args(m),
+        other => ToolError::Failed(other.to_string()),
+    }
+}
+
+/// `business_card` with the brand's adopted logo kit (replaces the built-in,
+/// which only knows the generated kit).
+pub struct BusinessCardTool(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for BusinessCardTool {
+    fn spec(&self) -> ToolSpec {
+        jugg_tools::builtin::business_card_spec()
+    }
+    async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let kit = logo_kit(&self.0).await.0;
+        jugg_tools::builtin::make_business_card(args, ctx, Some(kit)).await
+    }
+}
+
+/// `email_signature` that uses the brand icon from the published website
+/// when no logo URL is given.
+pub struct EmailSignatureTool(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for EmailSignatureTool {
+    fn spec(&self) -> ToolSpec {
+        jugg_tools::builtin::EmailSignature.spec()
+    }
+    async fn run(&self, mut args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let mut note = None;
+        if args["logo_url"].as_str().map(str::trim).unwrap_or_default().is_empty() {
+            let domain = self.0.cfg.domain.as_ref().filter(|_| !self.0.cfg.dev).cloned();
+            let (kit, _) = logo_kit(&self.0).await;
+            match (domain, email_icon(&kit)) {
+                (Some(d), Some((path, _))) => {
+                    args["logo_url"] = json!(format!("https://{d}/{path}"));
+                    note = Some("The logo in it is the brand icon from the website; it shows once the site has been published with the current logo.");
+                }
+                _ => note = Some("It has no logo yet: the logo image is served from the business's website, which isn't online yet."),
+            }
+        }
+        let mut out = jugg_tools::builtin::EmailSignature.run(args, ctx).await?;
+        if let Some(n) = note {
+            out.summary.push(' ');
+            out.summary.push_str(n);
+        }
+        Ok(out)
     }
 }
 
@@ -353,19 +559,246 @@ impl Tool for BrandBook {
     }
     async fn run(&self, _args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let b = self.0.brand.read().await.clone();
-        let concept = b.logo.concept.as_deref().and_then(parse_concept).unwrap_or(Concept::Monogram);
+        let (kit, adopted) = logo_kit(&self.0).await;
+        // A logo style label only for generated concepts; an owner's own logo is just "Logo".
+        let style = match (adopted, b.logo.concept.as_deref().and_then(parse_concept)) {
+            (true, Some(c)) => Some(c.label()),
+            (true, None) => None,
+            (false, c) => Some(c.unwrap_or(Concept::Monogram).label()),
+        };
         let b2 = b.clone();
-        let (pdf, cover) = tokio::task::spawn_blocking(move || {
-            let logos = jugg_print::logo::variants(&b2, concept)?;
-            jugg_print::brand_book(&b2, concept, &logos)
-        })
+        let (pdf, cover) = tokio::task::spawn_blocking(move || jugg_print::brand_book(&b2, style, &kit))
         .await
         .map_err(|e| ToolError::Failed(e.to_string()))?
         .map_err(|e| ToolError::Failed(e.to_string()))?;
         std::fs::write(job_path(ctx, "brand-guidelines.pdf")?, pdf).map_err(|e| ToolError::Failed(e.to_string()))?;
         std::fs::write(job_path(ctx, "brand-guidelines-cover.png")?, cover).map_err(|e| ToolError::Failed(e.to_string()))?;
         jugg_tools::write_meta(&job_path(ctx, "brand-guidelines.pdf")?, AssetKind::Pdf, &format!("{} brand guidelines", b.name), Some("brand-guidelines-cover.png"))?;
-        Ok(ToolOutput { summary: "Brand guidelines PDF ready (6 pages: cover, logo, don'ts, colour, type, voice & imagery).".into(), files: vec!["brand-guidelines.pdf".into()], data: Value::Null })
+        let summary = format!("Brand guidelines PDF ready (6 pages: cover, logo, don'ts, colour, type, voice & imagery).{}", jugg_print::font_finding(&b).map(|n| format!(" {n}")).unwrap_or_default());
+        Ok(ToolOutput { summary, files: vec!["brand-guidelines.pdf".into()], data: Value::Null })
+    }
+}
+
+// ------------------------------------------------------------------ brand edits
+
+pub struct UpdateBrand(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for UpdateBrand {
+    fn spec(&self) -> ToolSpec {
+        spec("update_brand", "Change the brand standards when the owner asks (\"make the green a bit darker\", \"use Fraunces for headings\", \"never say solutions\", \"our audience is really retirees\", \"add a dark mode\"). Send only what changes. Colours are #rrggbb by slug (ink, surface, primary, secondary, accent, ink-soft, line, primary-ink); fonts are Google Fonts family names. The change is checked (readable text, valid colours) and saved as a new brand version, so it can be undone with undo_brand_change. Everything made from now on uses it; existing assets stay as they were, so offer to remake the ones that matter. Tell the owner in a sentence what changed. Voice changes (traits, words to use or avoid, sample, examples) are different: they become a proposal the owner approves on the Brand page, and writing keeps the current voice until then.",
+            json!({"type":"object","properties":{
+                "name":{"type":"string"},
+                "tagline":{"type":"string","description":"empty string removes it"},
+                "colors":{"type":"object","additionalProperties":{"type":"string"},"description":"slug → #rrggbb"},
+                "remove_colors":{"type":"array","items":{"type":"string"},"description":"optional colours only: secondary, accent, ink-soft, surface-raised, line, primary-ink"},
+                "heading_font":{"type":"string"},
+                "body_font":{"type":"string"},
+                "heading_weight":{"type":"integer","minimum":100,"maximum":900},
+                "corners":{"type":"string","enum":["rounded","sharp","default"]},
+                "dark_mode":{"type":"string","enum":["make","remove"],"description":"make: add a dark mode version derived from the light colours (readable by construction); remove: light only"},
+                "dark_colors":{"type":"object","additionalProperties":{"type":"string"},"description":"adjust dark mode colours by slug → #rrggbb (makes a dark version first if there isn't one)"},
+                "voice":{"type":"object","description":"proposed to the owner for approval, not applied at once","properties":{"traits":{"type":"array","items":{"type":"string"}},"sample":{"type":"string"},"reading_level":{"type":"string"},"add_banned":{"type":"array","items":{"type":"string"}},"remove_banned":{"type":"array","items":{"type":"string"}},"prefer":{"type":"array","items":{"type":"string"},"description":"words they like to use (replaces the list)"},"examples":{"type":"array","items":{"type":"object","properties":{"channel":{"type":"string","enum":["website","social","email","other"]},"text":{"type":"string"}}},"description":"short examples of the voice per channel (replaces the list)"}}},
+                "imagery":{"type":"object","properties":{"style":{"type":"array","items":{"type":"string"}},"avoid":{"type":"array","items":{"type":"string"}},"icon_style":{"type":"string"},"texture_style":{"type":"string"},"illustration":{"type":"string"},"lead":{"type":"string","enum":["photo","illustration"]}}},
+                "strategy":{"type":"object","properties":{"audience":{"type":"string"},"need":{"type":"string"},"alternative":{"type":"string"},"edge":{"type":"string"},"positioning":{"type":"string"},"promise":{"type":"string"},"values":{"type":"array","items":{"type":"string"}}}}}}), Risk::Modify)
+    }
+    async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let mut args = args;
+        // Voice changes wait for the owner: they become a proposal they approve in
+        // Brand → Voice. Everything else applies now.
+        let voice_patch = args.as_object_mut().and_then(|o| o.remove("voice")).filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
+        let has_rest = args.as_object().is_some_and(|o| !o.is_empty());
+        if voice_patch.is_none() && !has_rest {
+            return Err(ToolError::Args("nothing to change: send only what changes".into()));
+        }
+        let mut parts = Vec::new();
+        let mut data = json!({});
+        if has_rest {
+            let mut b = self.0.brand.read().await.clone();
+            let (changes, warnings) = jugg_brand::edit::apply_edit(&mut b, &args).map_err(ToolError::Args)?;
+            save_brand(&self.0, &b).await.map_err(ToolError::Failed)?;
+            // New fonts are fetched now, so the next card or post uses them.
+            let _ = self.0.fonts(&b).await;
+            let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM brands").fetch_one(&self.0.pool).await.unwrap_or(0);
+            let _ = jugg_db::audit::append(&self.0.pool, Some(&self.0.signer), "agent", "brand.edited", &json!({ "version": version, "changes": changes })).await;
+            let warn = if warnings.is_empty() { String::new() } else { format!(" Worth knowing: {}.", warnings.join("; ")) };
+            parts.push(format!("Brand updated (version {version}): {}.{warn} Existing assets keep the old look until remade; undo_brand_change goes back.", changes.join("; ")));
+            data["version"] = json!(version);
+            data["changes"] = json!(changes);
+        }
+        if let Some(vp) = voice_patch {
+            let mut next = self.0.brand.read().await.clone();
+            let (changes, warnings) = jugg_brand::edit::apply_edit(&mut next, &json!({ "voice": vp })).map_err(ToolError::Args)?;
+            let draft = crate::voice::propose(&self.0, &next, changes.clone(), warnings.clone(), "chat", "agent").await.map_err(ToolError::Args)?;
+            let warn = if warnings.is_empty() { String::new() } else { format!(" Worth knowing: {}.", warnings.join("; ")) };
+            parts.push(format!("Voice change proposed, not applied yet: {}.{warn} The owner reviews and approves it on the Brand page under Voice; until then you keep writing in the current voice. Tell them that in a sentence.", changes.join("; ")));
+            data["voice_proposal"] = json!(draft.id);
+        }
+        Ok(ToolOutput { summary: parts.join(" "), files: vec![], data })
+    }
+}
+
+pub struct UndoBrandChange(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for UndoBrandChange {
+    fn spec(&self) -> ToolSpec {
+        spec("undo_brand_change", "Put the brand standards back the way they were before the last change (saved as a new version, so it can itself be undone). Use when the owner says undo, go back, or they preferred it before.", json!({"type":"object","properties":{}}), Risk::Modify)
+    }
+    async fn run(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT version, standards_json FROM brands ORDER BY version DESC LIMIT 2").fetch_all(&self.0.pool).await.map_err(|e| ToolError::Failed(e.to_string()))?;
+        let [(now, _), (prev, json)] = rows.as_slice() else { return Err(ToolError::Args("there's no earlier version of the brand to go back to".into())) };
+        let b: BrandStandards = serde_json::from_str(json).map_err(|e| ToolError::Failed(e.to_string()))?;
+        save_brand(&self.0, &b).await.map_err(ToolError::Failed)?;
+        let _ = self.0.fonts(&b).await;
+        let _ = jugg_db::audit::append(&self.0.pool, Some(&self.0.signer), "agent", "brand.reverted", &json!({ "from": now, "to": prev })).await;
+        Ok(ToolOutput { summary: format!("Brand put back to how it was in version {prev} (saved as a new version)."), files: vec![], data: Value::Null })
+    }
+}
+
+// ------------------------------------------------------------------ video and voice
+
+pub struct GenerateVideo(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for GenerateVideo {
+    fn spec(&self) -> ToolSpec {
+        let mut s = spec("generate_video", "Make a short AI video clip (a few seconds) that starts from an approved brand image, so it keeps the brand's look: the image is the first frame and style reference, and the brand's palette and imagery rules go into the prompt. Uses the video model chosen in Settings (OpenRouter). Only when video generation is turned on in Settings; it costs the owner money per clip, so make one clip per request unless asked for more. Use these clips inside videos (render_video) when the owner wants motion. Runs in the background and lands in Assets.",
+            json!({"type":"object","required":["prompt"],"properties":{
+                "prompt":{"type":"string","description":"what happens in the clip: motion, camera, mood"},
+                "image":{"type":"string","description":"asset id of an APPROVED image to start from; the newest approved brand image if left out"},
+                "seconds":{"type":"integer","minimum":2,"maximum":15},
+                "aspect":{"type":"string","enum":["16:9","9:16","1:1","4:5"]},
+                "title":{"type":"string"}}}), Risk::Create);
+        s.long_running = true;
+        s
+    }
+    async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let st = crate::media::settings(&self.0).await;
+        if !st.video_enabled {
+            return Err(ToolError::Failed("Video generation is off. The owner can turn it on in Settings → Video generation.".into()));
+        }
+        let prompt = args["prompt"].as_str().unwrap_or_default().trim().to_string();
+        if prompt.is_empty() || prompt.len() > 1500 {
+            return Err(ToolError::Args("describe the clip in a sentence or two".into()));
+        }
+        // The style reference: the image asked for, or the newest approved brand image.
+        let image = match args["image"].as_str().filter(|i| !i.is_empty()) {
+            Some(id) => Some(id.to_string()),
+            None => sqlx::query_scalar("SELECT id FROM assets WHERE status = 'final' AND discarded_at IS NULL AND kind IN ('image','texture') AND mime LIKE 'image/%' ORDER BY created_at DESC LIMIT 1")
+                .fetch_optional(&self.0.pool)
+                .await
+                .ok()
+                .flatten(),
+        }
+        .ok_or_else(|| ToolError::Args("there's no approved brand image to start from yet; make and approve one first (generate_image)".into()))?;
+        let row: Option<(String, String, String)> = sqlx::query_as("SELECT storage_path, status, title FROM assets WHERE id = ? AND discarded_at IS NULL").bind(&image).fetch_optional(&self.0.pool).await.map_err(|e| ToolError::Failed(e.to_string()))?;
+        let (stored, status, image_title) = row.ok_or_else(|| ToolError::Args(format!("no asset {image}")))?;
+        if status != "final" {
+            return Err(ToolError::Args("that image isn't approved yet; clips only start from approved brand images".into()));
+        }
+        let raw = std::fs::read(self.0.cfg.assets_dir().join(&stored)).map_err(|e| ToolError::Failed(e.to_string()))?;
+        let png = crate::images::clean_image(&raw).map_err(ToolError::Args)?;
+        let brand = self.0.brand.read().await.clone();
+        let full = crate::media::video_brief(&brand, &prompt);
+        let aspect = args["aspect"].as_str().filter(|a| ["16:9", "9:16", "1:1", "4:5"].contains(a)).unwrap_or("16:9");
+        let seconds = args["seconds"].as_u64().map(|s| s.clamp(2, 15) as u32);
+        let mp4 = crate::media::openrouter_video(&self.0, &full, &png, seconds, aspect).await.map_err(ToolError::Failed)?;
+        let title: String = args["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or_else(|| format!("Clip · {}", prompt.chars().take(40).collect::<String>())).chars().take(80).collect();
+        let name = format!("clip-{}.mp4", &jugg_crypto::sha256_hex(&mp4)[..10]);
+        std::fs::write(job_path(ctx, &name)?, &mp4).map_err(|e| ToolError::Failed(e.to_string()))?;
+        jugg_tools::write_meta(&job_path(ctx, &name)?, AssetKind::Video, &title, None)?;
+        Ok(ToolOutput {
+            summary: format!("Clip “{title}” made from “{image_title}” ({} model). It's in Assets for review.", st.video_model),
+            files: vec![name.into()],
+            data: json!({ "from_image": image }),
+        })
+    }
+}
+
+pub struct Voiceover(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for Voiceover {
+    fn spec(&self) -> ToolSpec {
+        spec("voiceover", "Read a script aloud as an audio file for videos, ads or the website, in the voice chosen in Settings → Voice: ElevenLabs (the owner's account) or Kokoro on this machine. Write the script in the brand's voice first. Lands in Assets.",
+            json!({"type":"object","required":["text"],"properties":{
+                "text":{"type":"string","description":"the script, up to about 5000 characters"},
+                "voice":{"type":"string","description":"ElevenLabs voice id, or a Kokoro voice like af_heart; the Settings choice if left out"},
+                "title":{"type":"string"}}}), Risk::Create)
+    }
+    async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let text = args["text"].as_str().unwrap_or_default().trim().to_string();
+        if text.is_empty() || text.chars().count() > 5000 {
+            return Err(ToolError::Args("the script should be 1 to 5000 characters".into()));
+        }
+        let st = crate::media::settings(&self.0).await;
+        let title: String = args["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or_else(|| format!("Voiceover · {}", text.chars().take(40).collect::<String>())).chars().take(80).collect();
+        if st.voice_engine != "elevenlabs" {
+            return Err(ToolError::Args("Voice is set to Kokoro (on this machine): use the speak tool for this script.".into()));
+        }
+        let mp3 = crate::media::elevenlabs_speech(&self.0, &text, args["voice"].as_str()).await.map_err(ToolError::Failed)?;
+        let name = format!("voiceover-{}.mp3", &jugg_crypto::sha256_hex(&mp3)[..10]);
+        std::fs::write(job_path(ctx, &name)?, &mp3).map_err(|e| ToolError::Failed(e.to_string()))?;
+        jugg_tools::write_meta(&job_path(ctx, &name)?, AssetKind::Audio, &title, None)?;
+        Ok(ToolOutput { summary: format!("Voiceover “{title}” made with ElevenLabs. It's in Assets."), files: vec![name.into()], data: Value::Null })
+    }
+}
+
+// ------------------------------------------------------------------ icon sets
+
+pub struct MakeIconSet(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for MakeIconSet {
+    fn spec(&self) -> ToolSpec {
+        spec("make_icon_set", "Make a custom icon set for the brand: up to 12 matching icons drawn by GPT Image as one sprite sheet in the brand's icon style and colours, then cut, cleaned, recoloured exactly to the brand and traced to vector. It lands in Assets as one icon set (preview of every icon light and dark; downloads as SVG, PNG at 24/48/96/512 px and a sprite). Drawn automatically when Codex is signed in, otherwise the owner gets an Open in ChatGPT button and drops the sheet back here. Use for service icons, contact icons, feature icons, anything the website, social posts or print need as a family. Each icon is a concrete object (\"a spanner\", not \"quality\"). Name icons in a word or two. More than 12: call again for the rest, after the first set is in. Then tell the owner in one short sentence the set is on its way.",
+            json!({"type":"object","required":["icons"],"properties":{
+                "icons":{"type":"array","minItems":2,"maxItems":12,"items":{"type":"object","required":["name","depicts"],"properties":{
+                    "name":{"type":"string","description":"short name, e.g. 'phone'"},
+                    "depicts":{"type":"string","description":"the concrete thing drawn, e.g. 'a phone handset'"}}}},
+                "title":{"type":"string","description":"name for the set, e.g. 'Service icons'"}}}), Risk::Create)
+    }
+    async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let text: Vec<String> = args["icons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| {
+                let name = i["name"].as_str()?.replace([':', ';', '\n'], " ");
+                let depicts = i["depicts"].as_str().unwrap_or(&name).replace([';', '\n'], " ");
+                Some(format!("{name}: {depicts}"))
+            })
+            .collect();
+        let icons = crate::icon_sets::parse_icons(&text.join(";"));
+        if icons.len() < 2 {
+            return Err(ToolError::Args("give at least two icons, each with a name and what it depicts".into()));
+        }
+        if icons.len() > crate::icon_sets::MAX_PER_SHEET {
+            return Err(ToolError::Args(format!("at most {} icons per set; make the rest as a second set", crate::icon_sets::MAX_PER_SHEET)));
+        }
+        let title: String = args["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or("Icon set").trim().chars().take(60).collect();
+        let conversation = ctx.job_dir.file_name().map(|n| n.to_string_lossy().to_string()).ok_or_else(|| ToolError::Failed("no conversation".into()))?;
+        let brand = self.0.brand.read().await.clone();
+        let plan = crate::icon_sets::plan(&brand, icons);
+        let prompt = crate::icon_sets::sheet_prompt(&brand, &plan);
+        let id = crate::images::create_handoff(&self.0, &conversation, &prompt, "icon_sheet", &plan.shape, &title).await.map_err(ToolError::Failed)?;
+        sqlx::query("UPDATE image_handoffs SET plan_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&plan).unwrap_or_default())
+            .bind(&id)
+            .execute(&self.0.pool)
+            .await
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
+        let n = plan.icons.len();
+        Ok(ToolOutput {
+            summary: if crate::images::codex_ready(&self.0.cfg).await {
+                format!("Icon set “{title}” ({n} icons) is being drawn automatically in the owner's ChatGPT (a minute or two). It's cut, recoloured and traced by itself and lands in Assets; the owner has nothing to do.")
+            } else {
+                format!("Icon set “{title}” ({n} icons) is ready for the owner to make: they get an Open in ChatGPT button with the prompt filled in, then drop the sheet back here. It's then cut into separate icons and lands in Assets.")
+            },
+            files: vec![],
+            data: json!({ "handoff": id, "icons": plan.icons.iter().map(|i| &i.name).collect::<Vec<_>>() }),
+        })
     }
 }
 
@@ -405,7 +838,7 @@ impl Tool for GenerateImage {
             json!({"type":"object","required":["prompt"],"properties":{
                 "prompt":{"type":"string","description":"what to show; the brand rules are added automatically"},
                 "title":{"type":"string","description":"short name for the asset, e.g. 'Homepage hero'"},
-                "kind":{"type":"string","enum":["image","texture","icon_set","logo"]},
+                "kind":{"type":"string","enum":["image","illustration","texture","icon_set","logo"],"description":"image = a realistic photo; illustration = flat brand-palette artwork; icon_set = one single pictogram (for a family of icons use make_icon_set instead); texture = a quiet background; logo = a logo exploration. Each gets its own brand brief."},
                 "shape":{"type":"string","enum":["square","landscape","portrait"]}}}), Risk::Create)
     }
     async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -413,8 +846,11 @@ impl Tool for GenerateImage {
         if prompt.is_empty() || prompt.len() > 2000 {
             return Err(ToolError::Args("prompt is required".into()));
         }
-        let kind = match args["kind"].as_str() {
-            Some(k @ ("texture" | "icon_set" | "logo")) => k,
+        let requested = args["kind"].as_str().unwrap_or("image");
+        let brief = jugg_brand::ImageKind::parse(requested);
+        // Library kind (an illustration is filed as an image).
+        let kind = match requested {
+            k @ ("texture" | "icon_set" | "logo") => k,
             _ => "image",
         };
         let shape = match args["shape"].as_str() {
@@ -424,7 +860,7 @@ impl Tool for GenerateImage {
         let title: String = args["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&prompt).trim().chars().take(60).collect();
         let conversation = ctx.job_dir.file_name().map(|n| n.to_string_lossy().to_string()).ok_or_else(|| ToolError::Failed("no conversation".into()))?;
         let brand = self.0.brand.read().await.clone();
-        let full = format!("{} {}", brand.image_prompt_preamble(), prompt);
+        let full = brand.image_prompt(brief, jugg_brand::Aspect::parse(shape), &prompt);
         let id = crate::images::create_handoff(&self.0, &conversation, &full, kind, shape, &title).await.map_err(ToolError::Failed)?;
         Ok(ToolOutput {
             summary: if crate::images::codex_ready(&self.0.cfg).await {

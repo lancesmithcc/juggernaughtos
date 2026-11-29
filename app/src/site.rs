@@ -35,12 +35,16 @@ pub struct SiteEnv {
 }
 
 const KEEP_RELEASES: usize = 5;
+/// The first website (the one Juggernaught started with).
+pub const MAIN: &str = "main";
 
 impl SiteEnv {
-    fn site_root(&self) -> PathBuf {
-        self.cfg.data_dir.join("site")
+    /// Where a site's releases live on this box: the main site keeps its old place.
+    fn site_root(&self, site: &str) -> PathBuf {
+        if site == MAIN { self.cfg.data_dir.join("site") } else { self.cfg.data_dir.join("sites").join(site) }
     }
 
+    /// The main site's address when it's served from this box.
     pub fn public_url(&self) -> String {
         match (&self.cfg.domain, self.cfg.dev) {
             (Some(d), false) => format!("https://{d}"),
@@ -48,12 +52,44 @@ impl SiteEnv {
         }
     }
 
-    pub async fn pages(&self) -> Vec<(Page, String, i64)> {
-        let rows: Vec<(String, String, i64)> = sqlx::query_as("SELECT blocks_json, status, updated_at FROM site_pages WHERE status != 'archived' ORDER BY slug").fetch_all(&self.pool).await.unwrap_or_default();
+    /// A site's public address: its own domain once it has one, else where this box
+    /// shows it.
+    pub async fn url_of(&self, site: &str) -> String {
+        let host: Option<String> = sqlx::query_scalar("SELECT host FROM sites WHERE id = ?").bind(site).fetch_optional(&self.pool).await.ok().flatten().flatten();
+        match host {
+            Some(h) if !self.cfg.dev || site != MAIN => format!("https://{h}"),
+            _ if site == MAIN => self.public_url(),
+            _ => format!("http://{site}.site.localhost:{}", self.cfg.listen_http.rsplit(':').next().unwrap_or("3700")),
+        }
+    }
+
+    /// The site id for `site` (an id, a name or a hostname); the main site when empty.
+    pub async fn resolve_site(&self, site: Option<&str>) -> Result<String, String> {
+        let Some(s) = site.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(MAIN.into()) };
+        let s = s.to_ascii_lowercase();
+        let id: Option<String> = sqlx::query_scalar("SELECT id FROM sites WHERE id = ? OR lower(name) = ? OR host = ? LIMIT 1").bind(&s).bind(&s).bind(&s).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
+        match id {
+            Some(id) => Ok(id),
+            None => Err(format!("There's no website called “{s}”. Sites: {}", self.site_names().await.join(", "))),
+        }
+    }
+
+    pub async fn site_names(&self) -> Vec<String> {
+        sqlx::query_scalar::<_, String>("SELECT name FROM sites ORDER BY created_at").fetch_all(&self.pool).await.unwrap_or_default()
+    }
+
+    pub async fn pages(&self, site: &str) -> Vec<(Page, String, i64)> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as("SELECT blocks_json, status, updated_at FROM site_pages WHERE site_id = ? AND status != 'archived' ORDER BY slug").bind(site).fetch_all(&self.pool).await.unwrap_or_default();
         rows.into_iter().filter_map(|(j, s, at)| serde_json::from_str::<Page>(&j).ok().map(|p| (p, s, at))).collect()
     }
 
-    pub async fn save_page(&self, page: Page) -> Result<jugg_web::Report, String> {
+    pub async fn save_page(&self, site: &str, page: Page) -> Result<jugg_web::Report, String> {
+        self.save_page_reviewed(site, page, true).await
+    }
+
+    /// Save a page draft; `review` runs the copy Final Pass on it (an accepted
+    /// suggestion saves without a new review, since it was the review's own edit).
+    pub async fn save_page_reviewed(&self, site: &str, page: Page, review: bool) -> Result<jugg_web::Report, String> {
         if !jugg_web::valid_slug(&page.slug) {
             return Err(format!("“{}” isn't a valid page address. Use / for the homepage or /about, /services/web …", page.slug));
         }
@@ -63,10 +99,11 @@ impl SiteEnv {
         let report = jugg_web::validate_page(&page, &ov);
         let json = serde_json::to_string(&page).map_err(|e| e.to_string())?;
         sqlx::query(
-            "INSERT INTO site_pages (id, slug, title, blocks_json, status, updated_at) VALUES (?,?,?,?,'draft',?)
-             ON CONFLICT(slug) DO UPDATE SET title = excluded.title, blocks_json = excluded.blocks_json, status = 'draft', updated_at = excluded.updated_at",
+            "INSERT INTO site_pages (id, site_id, slug, title, blocks_json, status, updated_at) VALUES (?,?,?,?,?,'draft',?)
+             ON CONFLICT(site_id, slug) DO UPDATE SET title = excluded.title, blocks_json = excluded.blocks_json, status = 'draft', updated_at = excluded.updated_at",
         )
         .bind(jugg_core::new_id())
+        .bind(site)
         .bind(&page.slug)
         .bind(&page.title)
         .bind(json)
@@ -74,7 +111,10 @@ impl SiteEnv {
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        let _ = jugg_db::audit::append(&self.pool, Some(&self.signer), "agent", "site.page_saved", &json!({ "slug": page.slug })).await;
+        let _ = jugg_db::audit::append(&self.pool, Some(&self.signer), "agent", "site.page_saved", &json!({ "site": site, "slug": page.slug })).await;
+        if review {
+            crate::copy_review::review_page(self, site, &page).await?;
+        }
         Ok(report)
     }
 
@@ -92,28 +132,31 @@ impl SiteEnv {
         let mut faces = Vec::new();
         let mut files = Vec::new();
         for family in brand.font_families() {
-            let found = if family == "Plus Jakarta Sans" {
-                bundled_jakarta().map(|b| ("PlusJakartaSans-Variable.ttf".to_string(), b, "200 800".to_string()))
+            let found: Vec<(String, Vec<u8>, String)> = if family == "Plus Jakarta Sans" {
+                bundled_jakarta().map(|b| ("PlusJakartaSans-Variable.ttf".to_string(), b, "200 800".to_string())).into_iter().collect()
             } else {
                 let f = google_font(&self.cfg.data_dir.join("fonts"), family).await;
-                if f.is_some() {
+                if !f.is_empty() {
                     jugg_print::load_fonts(&self.cfg.data_dir.join("fonts"));
                 }
                 f
             };
-            if let Some((name, bytes, weight)) = found {
+            if found.is_empty() {
+                tracing::warn!(family, "font not available; the site falls back to system fonts");
+            }
+            for (name, bytes, weight) in found {
                 faces.push(FontFace { family: family.to_string(), url: format!("/fonts/{name}"), weight, format: "truetype".into() });
                 files.push((format!("fonts/{name}"), bytes));
-            } else {
-                tracing::warn!(family, "font not available; the site falls back to system fonts");
             }
         }
         (faces, files)
     }
 
     /// Resolve `asset:<id>` images: approved assets only, resized and re-encoded.
-    async fn media(&self, pages: &mut [Page]) -> (Vec<(String, Vec<u8>)>, HashMap<String, Vec<String>>) {
+    async fn media(&self, pages: &mut [Page]) -> (Vec<(String, Vec<u8>)>, HashMap<String, Vec<String>>, Vec<(String, String)>) {
         let mut files = Vec::new();
+        // Which asset each published media file came from.
+        let mut used: Vec<(String, String)> = Vec::new();
         let mut problems: HashMap<String, Vec<String>> = HashMap::new();
         let mut cache: HashMap<String, Image> = HashMap::new();
         for page in pages.iter_mut() {
@@ -127,50 +170,78 @@ impl SiteEnv {
                     img.bytes = done.bytes;
                     continue;
                 }
-                let row: Option<(String, String)> = sqlx::query_as("SELECT storage_path, status FROM assets WHERE id = ?").bind(&id).fetch_optional(&self.pool).await.ok().flatten();
-                let Some((stored, status)) = row else {
+                let row: Option<(String, String, String, Option<i64>, Option<String>, Option<String>)> =
+                    sqlx::query_as("SELECT storage_path, status, sha256, discarded_at, origin, rights FROM assets WHERE id = ?").bind(&id).fetch_optional(&self.pool).await.ok().flatten();
+                let Some((stored, status, sha, discarded, origin, rights)) = row else {
                     problems.entry(slug.clone()).or_default().push(format!("image {id} doesn't exist"));
                     continue;
                 };
-                if status != "final" {
-                    problems.entry(slug.clone()).or_default().push(format!("image {id} isn't approved yet ({status})"));
+                if stored.contains('/') || stored.contains("..") {
+                    problems.entry(slug.clone()).or_default().push(format!("image {id} can't be read"));
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(self.cfg.assets_dir().join(&stored)) else { continue };
+                let Ok(bytes) = std::fs::read(self.cfg.assets_dir().join(&stored)) else {
+                    problems.entry(slug.clone()).or_default().push(format!("image {id} is missing its file"));
+                    continue;
+                };
+                let mut state = crate::export::asset_state(&status, discarded.is_some(), &sha, &bytes);
+                state.extend(crate::export::rights(origin.as_deref(), rights.as_deref()));
+                if crate::export::blocked(&state) {
+                    let why: Vec<&str> = state.iter().map(|f| f.message.as_str()).collect();
+                    problems.entry(slug.clone()).or_default().push(format!("image {id}: {}", why.join("; ")));
+                    continue;
+                }
                 match tokio::task::spawn_blocking(move || optimise(&stored, &bytes)).await {
                     Ok(Some((name, out, w, h))) => {
                         img.src = format!("/media/{name}");
                         img.width = w;
                         img.height = h;
                         img.bytes = Some(out.len() as u64);
-                        cache.insert(id, img.clone());
+                        cache.insert(id.clone(), img.clone());
+                        used.push((format!("media/{name}"), id));
                         files.push((format!("media/{name}"), out));
                     }
                     _ => problems.entry(slug.clone()).or_default().push(format!("image {id} couldn't be processed")),
                 }
             }
         }
-        (files, problems)
+        (files, problems, used)
     }
 
-    pub async fn build(&self) -> Result<(jugg_web::Built, Vec<(String, Vec<u8>)>), String> {
+    pub async fn build(&self, site: &str) -> Result<(jugg_web::Built, Vec<(String, Vec<u8>)>, Vec<(String, String)>), String> {
         let brand = self.brand.read().await.clone();
-        let mut pages: Vec<Page> = self.pages().await.into_iter().map(|(p, _, _)| p).collect();
+        let mut pages: Vec<Page> = self.pages(site).await.into_iter().map(|(p, _, _)| p).collect();
         if pages.is_empty() {
             return Err("There are no pages yet. Ask me to build your homepage first.".into());
         }
-        let (mut extra, problems) = self.media(&mut pages).await;
+        let (mut extra, problems, used) = self.media(&mut pages).await;
         let (faces, font_files) = self.fonts(&brand).await;
         extra.extend(font_files);
         let overrides = self.overrides().await;
-        let base = self.cfg.domain.as_ref().filter(|_| !self.cfg.dev).map(|d| format!("https://{d}"));
+        let host: Option<String> = sqlx::query_scalar("SELECT host FROM sites WHERE id = ?").bind(site).fetch_optional(&self.pool).await.ok().flatten().flatten();
+        let base = host.map(|h| format!("https://{h}")).or_else(|| self.cfg.domain.as_ref().filter(|_| !self.cfg.dev && site == MAIN).map(|d| format!("https://{d}")));
         let mut built = jugg_web::build_site(&pages, &brand, &faces, &overrides, base.as_deref()).map_err(|e| e.to_string())?;
-        // Adopted logo: header image + favicon from the icon.
-        if let Some(svg) = crate::studio::logo_file(self, &brand.logo.primary_asset).await {
-            let attr = |n: &str| svg[..svg.find('>').unwrap_or(0)].split(&format!(" {n}=\"")).nth(1).and_then(|v| v.split('"').next()).and_then(|v| v.parse::<f32>().ok());
-            let (w, h) = (attr("width").unwrap_or(300.0), attr("height").unwrap_or(80.0));
+        // The brand logo kit: header lockup (adopted logos only; otherwise the
+        // name in type), favicon from the icon, and the icon PNG email
+        // signatures link to.
+        let (kit, adopted) = crate::studio::logo_kit(self).await;
+        let surface = brand.color("surface").unwrap_or("#faf8f4").to_string();
+        let k2 = kit.clone();
+        let b2 = brand.clone();
+        let (header_svg, icon_svg) = tokio::task::spawn_blocking(move || (k2.lockup_on(&b2, &surface), k2.icon_on(&b2, &surface))).await.map_err(|e| e.to_string())?;
+        if let Some(f) = built.files.iter_mut().find(|(p, _)| p == "favicon.svg") {
+            f.1 = icon_svg.into_bytes();
+        }
+        if let Some((path, png)) = crate::studio::email_icon(&kit) {
+            extra.push((path, png));
+        }
+        if adopted {
+            let svg = header_svg;
+            let ar = jugg_print::logo::aspect(&svg);
+            // Stacked lockups (mark above the name) need more height to stay legible.
+            let (class, h) = if ar < 2.2 { ("brand brand-stacked", 56.0) } else { ("brand", 36.0) };
             let name = format!("media/logo-{}.svg", &jugg_crypto::sha256_hex(svg.as_bytes())[..10]);
-            let img = format!("<a class=\"brand\" href=\"/\"><img src=\"/{name}\" alt=\"{alt}\" width=\"{iw}\" height=\"36\"></a>", alt = brand.name.replace('"', "&quot;").replace('<', "&lt;"), iw = (w / h * 36.0).round());
+            let img = format!("<a class=\"{class}\" href=\"/\"><img src=\"/{name}\" alt=\"{alt}\" width=\"{iw}\" height=\"{h}\"></a>", alt = brand.name.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;"), iw = (ar * h).round());
             let plain = format!("<a class=\"brand\" href=\"/\">{}</a>", brand.name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;"));
             for (path, bytes) in built.files.iter_mut() {
                 if path.ends_with(".html") {
@@ -179,30 +250,24 @@ impl SiteEnv {
             }
             extra.push((name, svg.into_bytes()));
         }
-        if let Some(icon) = crate::studio::logo_file(self, &brand.logo.mark_asset).await {
-            if let Some(f) = built.files.iter_mut().find(|(p, _)| p == "favicon.svg") {
-                f.1 = icon.into_bytes();
-            }
-        }
         for (slug, report) in built.reports.iter_mut() {
-            let mut ov = overrides.get(slug.as_str()).cloned().unwrap_or_default();
-            ov.extend(overrides.get("*").cloned().unwrap_or_default());
             for p in problems.get(slug.as_str()).into_iter().flatten() {
-                report.violations.push(jugg_web::Violation { rule: "site.unapproved_media".into(), level: jugg_web::rule_level("site.unapproved_media"), message: p.clone(), overridden: ov.iter().any(|o| o.rule == "site.unapproved_media") });
+                // Not overridable: only approved, unchanged images go public.
+                report.violations.push(jugg_web::Violation { rule: "site.unapproved_media".into(), level: jugg_web::rule_level("site.unapproved_media"), message: p.clone(), overridden: false });
             }
         }
-        Ok((built, extra))
+        Ok((built, extra, used))
     }
 
     /// Build, validate and switch the live site. Only runs after owner approval.
-    pub async fn publish(&self, by: &str) -> Result<String, String> {
-        self.publish_with(by, false).await
+    pub async fn publish(&self, site: &str, by: &str) -> Result<String, String> {
+        self.publish_with(site, by, false).await
     }
 
     /// `anyway`: the owner chose to publish despite standards that allow it; each
     /// broken rule is recorded as their override. Security rules still block.
-    pub async fn publish_with(&self, by: &str, anyway: bool) -> Result<String, String> {
-        let (mut built, mut extra) = self.build().await?;
+    pub async fn publish_with(&self, site: &str, by: &str, anyway: bool) -> Result<String, String> {
+        let (mut built, mut extra, mut used) = self.build(site).await?;
         if !built.publishable() && anyway {
             let mut recorded = 0;
             for (slug, r) in &built.reports {
@@ -222,7 +287,7 @@ impl SiteEnv {
             }
             if recorded > 0 {
                 let _ = jugg_db::audit::append(&self.pool, Some(&self.signer), by, "site.published_anyway", &json!({ "overrides": recorded })).await;
-                (built, extra) = self.build().await?;
+                (built, extra, used) = self.build(site).await?;
             }
         }
         if !built.publishable() {
@@ -243,8 +308,37 @@ impl SiteEnv {
             };
             return Err(format!("Not published yet. {} to sort out:\n{}\n\n{next}", if lines.len() == 1 { "One thing".to_string() } else { format!("{} things", lines.len()) }, lines.join("\n")));
         }
+        // Copy Final Pass: suggestions must be decided first. Publish anyway
+        // keeps the copy as written (recorded as declining them).
+        let waiting = crate::copy_review::waiting_pages(self, site).await;
+        if !waiting.is_empty() {
+            if anyway {
+                crate::copy_review::decline_site(self, site, by).await?;
+            } else {
+                let pages: Vec<String> = waiting.iter().map(|s| if s == "/" { "the homepage".to_string() } else { s.clone() }).collect();
+                return Err(format!("Not published yet. There are copy suggestions waiting on {}: accept or decline them under Copy suggestions on the Website page, or press Publish anyway to keep the words as written.", pages.join(", ")));
+            }
+        }
+        // Final export: every file is checked as the bytes that go out (after
+        // resizing and re-encoding), before anything is written or uploaded.
+        // These checks can't be skipped, Publish anyway included.
+        let mut findings = Vec::new();
+        let mut media = Vec::new();
+        for (path, bytes) in built.files.iter().chain(extra.iter()) {
+            let f = crate::export::check_bytes(path, bytes);
+            if path.starts_with("media/") || !f.is_empty() {
+                let asset = used.iter().find(|(p, _)| p == path).map(|(_, a)| a.clone());
+                media.push(json!({ "path": path, "asset": asset, "sha256": jugg_crypto::sha256_hex(bytes), "findings": f }));
+            }
+            findings.extend(f);
+        }
+        let site_dest = format!("site:{site}");
+        if crate::export::blocked(&findings) {
+            crate::export::record(&self.pool, None, &site_dest, "", &findings, Some(by)).await;
+            return Err(format!("Not published. {}\n\nAsk me in chat to remake it; this check can't be skipped.", crate::export::explain("The website", &findings)));
+        }
         let id = jugg_core::new_id();
-        let releases = self.site_root().join("releases");
+        let releases = self.site_root(site).join("releases");
         let dir = releases.join(&id);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut hasher = Vec::new();
@@ -260,38 +354,82 @@ impl SiteEnv {
             hasher.extend_from_slice(path.as_bytes());
             hasher.extend_from_slice(jugg_crypto::sha256_hex(bytes).as_bytes());
         }
-        swap_current(&self.site_root(), &id).map_err(|e| e.to_string())?;
-        let report = json!({ "pages": built.reports.iter().map(|(s, r)| json!({ "slug": s, "violations": r.violations })).collect::<Vec<_>>() });
-        sqlx::query("UPDATE site_deploys SET status = 'superseded' WHERE status = 'live'").execute(&self.pool).await.map_err(|e| e.to_string())?;
-        sqlx::query("INSERT INTO site_deploys (id, status, report_json, content_sha256, created_by, created_at, live_at) VALUES (?,'live',?,?,?,?,?)")
+        swap_current(&self.site_root(site), &id).map_err(|e| e.to_string())?;
+        // Hosted elsewhere: send the same files to the site's server.
+        let remote = crate::hosting::upload(self, site, &dir).await;
+        let content_sha = jugg_crypto::sha256_hex(&hasher);
+        crate::export::record(&self.pool, None, &site_dest, &content_sha, &findings, Some(by)).await;
+        let report = json!({
+            "pages": built.reports.iter().map(|(s, r)| json!({ "slug": s, "violations": r.violations })).collect::<Vec<_>>(),
+            "export": { "policy": crate::export::POLICY, "media": media },
+        });
+        sqlx::query("UPDATE site_deploys SET status = 'superseded' WHERE status = 'live' AND site_id = ?").bind(site).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO site_deploys (id, status, report_json, content_sha256, created_by, created_at, live_at, site_id) VALUES (?,'live',?,?,?,?,?,?)")
             .bind(&id)
             .bind(report.to_string())
-            .bind(jugg_crypto::sha256_hex(&hasher))
+            .bind(&content_sha)
             .bind(Some(by).filter(|b| b.len() == 36))
             .bind(jugg_core::now_unix())
             .bind(jugg_core::now_unix())
+            .bind(site)
             .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE site_pages SET status = 'published' WHERE status = 'draft'").execute(&self.pool).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE site_pages SET status = 'published' WHERE status = 'draft' AND site_id = ?").bind(site).execute(&self.pool).await.map_err(|e| e.to_string())?;
         prune_releases(&releases, &id);
-        let _ = jugg_db::audit::append(&self.pool, Some(&self.signer), by, "site.published", &json!({ "deploy": id, "pages": built.reports.len() })).await;
+        let _ = jugg_db::audit::append(&self.pool, Some(&self.signer), by, "site.published", &json!({ "site": site, "deploy": id, "pages": built.reports.len() })).await;
         let warnings: usize = built.reports.iter().map(|(_, r)| r.warnings().count()).sum();
-        Ok(format!("The website is live at {} ({} page(s){}).", self.public_url(), built.reports.len(), if warnings > 0 { format!(", {warnings} note(s) to look at") } else { String::new() }))
+        let url = self.url_of(site).await;
+        let notes = if warnings > 0 { format!(", {warnings} note(s) to look at") } else { String::new() };
+        match remote {
+            Some(Err(e)) => Err(format!("The new version is ready here, but sending it to your server failed: {e}. Fix that on the Go live page and publish again.")),
+            Some(Ok(server)) => Ok(format!("The website is live at {url} ({} page(s){notes}), sent to {server}.", built.reports.len())),
+            None => Ok(format!("The website is live at {url} ({} page(s){notes}).", built.reports.len())),
+        }
     }
 
-    pub async fn rollback(&self, by: &str) -> Result<String, String> {
-        let prev: Option<String> = sqlx::query_scalar("SELECT id FROM site_deploys WHERE status = 'superseded' ORDER BY live_at DESC LIMIT 1").fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
+    pub async fn rollback(&self, site: &str, by: &str) -> Result<String, String> {
+        let prev: Option<String> = sqlx::query_scalar("SELECT id FROM site_deploys WHERE status = 'superseded' AND site_id = ? ORDER BY live_at DESC LIMIT 1").bind(site).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
         let Some(prev) = prev else { return Err("There's no earlier version to go back to.".into()) };
-        if !self.site_root().join("releases").join(&prev).exists() {
+        let dir = self.site_root(site).join("releases").join(&prev);
+        if !dir.exists() {
             return Err("The earlier version was cleaned up and can't be restored.".into());
         }
-        swap_current(&self.site_root(), &prev).map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE site_deploys SET status = 'rolled_back' WHERE status = 'live'").execute(&self.pool).await.map_err(|e| e.to_string())?;
+        // An image approved then has since been discarded or rejected: going back
+        // would put it public again.
+        let report: Option<String> = sqlx::query_scalar("SELECT report_json FROM site_deploys WHERE id = ?").bind(&prev).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?.flatten();
+        let ids = released_assets(report.as_deref().unwrap_or("{}"));
+        let mut withdrawn = Vec::new();
+        for a in &ids {
+            let row: Option<(String, String, Option<i64>)> = sqlx::query_as("SELECT title, status, discarded_at FROM assets WHERE id = ?").bind(a).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
+            match row {
+                Some((_, status, None)) if status == "final" => {}
+                Some((title, _, _)) => withdrawn.push(format!("“{title}”")),
+                None => withdrawn.push("an image that's no longer in Assets".into()),
+            }
+        }
+        if !withdrawn.is_empty() {
+            return Err(format!("The earlier version uses {} that you've since withdrawn, so it can't go back up. Publish the current pages instead, or ask me to rebuild that version without it.", withdrawn.join(", ")));
+        }
+        if let Some(Err(e)) = crate::hosting::upload(self, site, &dir).await {
+            return Err(format!("Couldn't send the earlier version to your server: {e}"));
+        }
+        swap_current(&self.site_root(site), &prev).map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE site_deploys SET status = 'rolled_back' WHERE status = 'live' AND site_id = ?").bind(site).execute(&self.pool).await.map_err(|e| e.to_string())?;
         sqlx::query("UPDATE site_deploys SET status = 'live', live_at = ? WHERE id = ?").bind(jugg_core::now_unix()).bind(&prev).execute(&self.pool).await.map_err(|e| e.to_string())?;
-        let _ = jugg_db::audit::append(&self.pool, Some(&self.signer), by, "site.rolled_back", &json!({ "to": prev })).await;
-        Ok(format!("Rolled back. {} is showing the previous version again.", self.public_url()))
+        let _ = jugg_db::audit::append(&self.pool, Some(&self.signer), by, "site.rolled_back", &json!({ "site": site, "to": prev })).await;
+        Ok(format!("Rolled back. {} is showing the previous version again.", self.url_of(site).await))
     }
+}
+
+/// The assets a release was built from (empty for releases made before export
+/// checks were recorded).
+fn released_assets(report_json: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(report_json).unwrap_or_default();
+    let mut ids: Vec<String> = v["export"]["media"].as_array().into_iter().flatten().filter_map(|m| m["asset"].as_str().map(str::to_string)).collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 fn images_mut(page: &mut Page) -> Vec<&mut Image> {
@@ -386,36 +524,89 @@ fn bundled_jakarta() -> Option<Vec<u8>> {
 }
 
 /// Fetch a family from the google/fonts repo once; cached with its licence.
-async fn google_font(cache: &FsPath, family: &str) -> Option<(String, Vec<u8>, String)> {
+/// CSS weight for a static Google Fonts file name ("Poppins-SemiBold.ttf" → 600).
+fn static_weight(name: &str) -> Option<u16> {
+    let style = name.rsplit_once('-').map(|(_, s)| s).unwrap_or("").trim_end_matches(".ttf");
+    Some(match style {
+        "Thin" => 100,
+        "ExtraLight" => 200,
+        "Light" => 300,
+        "Regular" => 400,
+        "Medium" => 500,
+        "SemiBold" => 600,
+        "Bold" => 700,
+        "ExtraBold" => 800,
+        "Black" => 900,
+        _ => return None,
+    })
+}
+
+/// The family's upright files as (public name, bytes, CSS weight): one variable file
+/// ("100 900"), or the static weights from Regular to Black (renderers without
+/// variable-font support need real weights to draw bold headings bold).
+async fn google_font(cache: &FsPath, family: &str) -> Vec<(String, Vec<u8>, String)> {
     let dir_name: String = family.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     if dir_name.is_empty() {
-        return None;
+        return vec![];
     }
     let local = cache.join(&dir_name);
-    if let Some(found) = std::fs::read_dir(&local).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "ttf"))) {
-        let name = found.file_name()?.to_string_lossy().to_string();
-        let weight = if name.contains("wght") { "100 900" } else { "400" };
-        return Some((public_font_name(&name), std::fs::read(&found).ok()?, weight.into()));
+    let describe = |name: &str| -> Option<String> {
+        if name.contains("wght") {
+            Some("100 900".into())
+        } else {
+            static_weight(name).or(Some(400)).map(|w| w.to_string())
+        }
+    };
+    let cached: Vec<(String, Vec<u8>, String)> = std::fs::read_dir(&local)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "ttf"))
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_string_lossy().to_string();
+                    Some((public_font_name(&name), std::fs::read(&p).ok()?, describe(&name)?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Older caches kept a single static file (often Bold): refetch until Regular is there.
+    if cached.iter().any(|(_, _, w)| w == "100 900" || w == "400") {
+        return cached;
     }
-    let http = reqwest::Client::builder().user_agent("juggernaught-os").timeout(std::time::Duration::from_secs(30)).build().ok()?;
+    let Ok(http) = reqwest::Client::builder().user_agent("juggernaught-os").timeout(std::time::Duration::from_secs(30)).build() else { return vec![] };
     for license in ["ofl", "apache", "ufl"] {
         let list: Value = match http.get(format!("https://api.github.com/repos/google/fonts/contents/{license}/{dir_name}")).send().await {
-            Ok(r) if r.status().is_success() => r.json().await.ok()?,
+            Ok(r) if r.status().is_success() => match r.json().await {
+                Ok(v) => v,
+                Err(_) => return vec![],
+            },
             _ => continue,
         };
-        let files = list.as_array()?;
-        let pick = files
-            .iter()
-            .filter(|f| f["name"].as_str().is_some_and(|n| n.ends_with(".ttf") && !n.to_lowercase().contains("italic")))
-            .min_by_key(|f| f["name"].as_str().map(|n| n.len()).unwrap_or(usize::MAX))?;
-        let name = pick["name"].as_str()?.to_string();
-        let url = pick["download_url"].as_str()?;
-        if !url.starts_with("https://raw.githubusercontent.com/google/fonts/") {
-            return None;
+        let Some(files) = list.as_array() else { return vec![] };
+        let upright: Vec<&Value> = files.iter().filter(|f| f["name"].as_str().is_some_and(|n| n.ends_with(".ttf") && !n.to_lowercase().contains("italic"))).collect();
+        // A variable file covers every weight; otherwise take Regular..Black statics.
+        let picks: Vec<&Value> = match upright.iter().find(|f| f["name"].as_str().is_some_and(|n| n.contains("wght"))) {
+            Some(v) => vec![*v],
+            None => {
+                let statics: Vec<&Value> = upright.iter().copied().filter(|f| f["name"].as_str().and_then(static_weight).is_some_and(|w| w >= 400)).collect();
+                if statics.is_empty() { upright.iter().copied().min_by_key(|f| f["name"].as_str().map(|n| n.len()).unwrap_or(usize::MAX)).into_iter().collect() } else { statics }
+            }
+        };
+        let mut out = Vec::new();
+        for pick in picks {
+            let (Some(name), Some(url)) = (pick["name"].as_str(), pick["download_url"].as_str()) else { continue };
+            if !url.starts_with("https://raw.githubusercontent.com/google/fonts/") {
+                continue;
+            }
+            let Ok(resp) = http.get(url).send().await else { continue };
+            let Ok(bytes) = resp.bytes().await else { continue };
+            if std::fs::create_dir_all(&local).is_err() || std::fs::write(local.join(name), &bytes).is_err() {
+                continue;
+            }
+            if let Some(w) = describe(name) {
+                out.push((public_font_name(name), bytes.to_vec(), w));
+            }
         }
-        let bytes = http.get(url).send().await.ok()?.bytes().await.ok()?.to_vec();
-        std::fs::create_dir_all(&local).ok()?;
-        std::fs::write(local.join(&name), &bytes).ok()?;
         if let Some(lic) = files.iter().find(|f| f["name"].as_str().is_some_and(|n| n == "OFL.txt" || n == "LICENSE.txt")).and_then(|f| f["download_url"].as_str()) {
             if let Ok(r) = http.get(lic).send().await {
                 if let Ok(t) = r.bytes().await {
@@ -423,10 +614,9 @@ async fn google_font(cache: &FsPath, family: &str) -> Option<(String, Vec<u8>, S
                 }
             }
         }
-        let weight = if name.contains("wght") { "100 900" } else { "400" };
-        return Some((public_font_name(&name), bytes, weight.into()));
+        return out;
     }
-    None
+    vec![]
 }
 
 fn public_font_name(name: &str) -> String {
@@ -477,17 +667,23 @@ fn spec(name: &str, description: String, input_schema: Value, risk: Risk) -> Too
 #[async_trait]
 impl Tool for SitePages {
     fn spec(&self) -> ToolSpec {
-        spec("site_pages", "List the website's pages, or get one page's full JSON (pass slug).".into(), json!({"type":"object","properties":{"slug":{"type":"string"}}}), Risk::Read)
+        spec("site_pages", "List the websites and one site's pages, or get one page's full JSON (pass slug). The owner can have several sites (each with its own domain and pages).".into(), json!({"type":"object","properties":{"slug":{"type":"string"},"site":{"type":"string","description":"which website (its name, id or domain) when there is more than one; the main site if left out"}}}), Risk::Read)
     }
     async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let pages = self.0.pages().await;
+        let site = self.0.resolve_site(args["site"].as_str()).await.map_err(ToolError::Args)?;
+        let pages = self.0.pages(&site).await;
         if let Some(slug) = args["slug"].as_str() {
             let p = pages.into_iter().find(|(p, _, _)| p.slug == slug).ok_or_else(|| ToolError::Args(format!("no page {slug}")))?;
             return Ok(ToolOutput { summary: format!("{} ({})", p.0.title, p.1), files: vec![], data: serde_json::to_value(&p.0).unwrap_or_default() });
         }
         let list: Vec<Value> = pages.iter().map(|(p, s, _)| json!({ "slug": p.slug, "title": p.title, "status": s, "nav": p.nav })).collect();
-        let live: Option<String> = sqlx::query_scalar("SELECT id FROM site_deploys WHERE status = 'live'").fetch_optional(&self.0.pool).await.ok().flatten();
-        Ok(ToolOutput { summary: format!("{} page(s); site {}", list.len(), if live.is_some() { format!("live at {}", self.0.public_url()) } else { "not published yet".into() }), files: vec![], data: json!(list) })
+        let live: Option<String> = sqlx::query_scalar("SELECT id FROM site_deploys WHERE status = 'live' AND site_id = ?").bind(&site).fetch_optional(&self.0.pool).await.ok().flatten();
+        let sites = self.0.site_names().await;
+        Ok(ToolOutput {
+            summary: format!("Site “{site}”: {} page(s); {}. All sites: {}.", list.len(), if live.is_some() { format!("live at {}", self.0.url_of(&site).await) } else { "not published yet".into() }, sites.join(", ")),
+            files: vec![],
+            data: json!(list),
+        })
     }
 }
 
@@ -495,13 +691,15 @@ impl Tool for SitePages {
 impl Tool for SiteSavePage {
     fn spec(&self) -> ToolSpec {
         spec("site_save_page", format!("Create or replace a website page (saved as a draft; the owner previews it, then publishing makes it live). {PAGE_HELP}"),
-            json!({"type":"object","required":["page"],"properties":{"page":{"type":"object","description":"the page JSON described above"}}}), Risk::Modify)
+            json!({"type":"object","required":["page"],"properties":{"page":{"type":"object","description":"the page JSON described above"},"site":{"type":"string","description":"which website (its name, id or domain) when there is more than one; the main site if left out"}}}), Risk::Modify)
     }
     async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let site = self.0.resolve_site(args["site"].as_str()).await.map_err(ToolError::Args)?;
         let page: Page = serde_json::from_value(args["page"].clone()).map_err(|e| ToolError::Args(format!("page JSON doesn't match the block schema: {e}")))?;
-        let report = self.0.save_page(page.clone()).await.map_err(ToolError::Args)?;
+        let report = self.0.save_page(&site, page.clone()).await.map_err(ToolError::Args)?;
         let issues: Vec<String> = report.violations.iter().filter(|v| !v.overridden).map(|v| format!("[{}] {} — {}", format!("{:?}", v.level).to_lowercase(), v.message, v.rule)).collect();
-        let preview = format!("/_preview{}", if page.slug == "/" { "/" } else { &page.slug });
+        let prefix = if site == MAIN { "/_preview".to_string() } else { format!("/_preview/@{site}") };
+        let preview = format!("{prefix}{}", if page.slug == "/" { "/" } else { &page.slug });
         Ok(ToolOutput {
             summary: if issues.is_empty() { format!("Saved {} as a draft. It passes every web standard. Owner preview: {preview}", page.slug) } else { format!("Saved {} as a draft with {} issue(s) to fix before publishing:\n{}\nPreview: {preview}", page.slug, issues.len(), issues.join("\n")) },
             files: vec![],
@@ -542,13 +740,17 @@ impl Tool for SiteOverride {
 #[async_trait]
 impl Tool for SitePublish {
     fn spec(&self) -> ToolSpec {
-        spec("site_publish", "Publish the website: builds every page, checks all web standards, and switches the live site in one step (the previous version is kept for rollback). Needs the owner's approval.".into(), json!({"type":"object","properties":{}}), Risk::Publish)
+        spec("site_publish", "Publish a website: builds every page, checks all web standards, and switches the live site in one step (the previous version is kept for rollback); a site hosted on the owner's server is sent there. Needs the owner's approval.".into(), json!({"type":"object","properties":{"site":{"type":"string","description":"which website (its name, id or domain) when there is more than one; the main site if left out"}}}), Risk::Publish)
     }
-    fn approval_summary(&self, _args: &Value) -> String {
-        format!("Publish the website to {}", self.0.public_url())
+    fn approval_summary(&self, args: &Value) -> String {
+        match args["site"].as_str().filter(|s| !s.trim().is_empty()) {
+            Some(s) => format!("Publish the website “{}”", s.trim()),
+            None => "Publish the main website".into(),
+        }
     }
-    async fn run(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let msg = self.0.publish("owner").await.map_err(ToolError::Failed)?;
+    async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let site = self.0.resolve_site(args["site"].as_str()).await.map_err(ToolError::Args)?;
+        let msg = self.0.publish(&site, "owner").await.map_err(ToolError::Failed)?;
         Ok(ToolOutput { summary: msg, files: vec![], data: Value::Null })
     }
 }
@@ -556,13 +758,17 @@ impl Tool for SitePublish {
 #[async_trait]
 impl Tool for SiteRollback {
     fn spec(&self) -> ToolSpec {
-        spec("site_rollback", "Put the previous version of the website back live. Needs the owner's approval.".into(), json!({"type":"object","properties":{}}), Risk::Publish)
+        spec("site_rollback", "Put the previous version of a website back live. Needs the owner's approval.".into(), json!({"type":"object","properties":{"site":{"type":"string","description":"which website (its name, id or domain) when there is more than one; the main site if left out"}}}), Risk::Publish)
     }
-    fn approval_summary(&self, _args: &Value) -> String {
-        "Roll the website back to its previous version".into()
+    fn approval_summary(&self, args: &Value) -> String {
+        match args["site"].as_str().filter(|s| !s.trim().is_empty()) {
+            Some(s) => format!("Roll the website “{}” back to its previous version", s.trim()),
+            None => "Roll the main website back to its previous version".into(),
+        }
     }
-    async fn run(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let msg = self.0.rollback("owner").await.map_err(ToolError::Failed)?;
+    async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let site = self.0.resolve_site(args["site"].as_str()).await.map_err(ToolError::Args)?;
+        let msg = self.0.rollback(&site, "owner").await.map_err(ToolError::Failed)?;
         Ok(ToolOutput { summary: msg, files: vec![], data: Value::Null })
     }
 }
@@ -640,9 +846,20 @@ pub async fn preview(State(st): State<AppState>, Path(rest): Path<String>, req: 
     let env = st.site.clone();
     let brand = st.brand.read().await.clone();
     let rest = rest.trim_matches('/');
+    // `/_preview/@<site>/…` previews another site; plain `/_preview/…` the main one.
+    let (site, prefix, rest) = match rest.strip_prefix('@') {
+        Some(r) => {
+            let (id, tail) = r.split_once('/').unwrap_or((r, ""));
+            if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            (id.to_string(), format!("/_preview/@{id}"), tail)
+        }
+        None => (MAIN.to_string(), "/_preview".to_string(), rest),
+    };
     if rest == "site.css" {
         let (faces, _) = env.fonts(&brand).await;
-        let faces: Vec<FontFace> = faces.into_iter().map(|f| FontFace { url: format!("/_preview{}", f.url), ..f }).collect();
+        let faces: Vec<FontFace> = faces.into_iter().map(|f| FontFace { url: format!("{prefix}{}", f.url), ..f }).collect();
         return ([(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], jugg_web::site_css_with_fonts_pub(&brand, &faces)).into_response();
     }
     if let Some(font) = rest.strip_prefix("fonts/") {
@@ -652,6 +869,14 @@ pub async fn preview(State(st): State<AppState>, Path(rest): Path<String>, req: 
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
+    // The logo kit, so the draft shows the same header logo and favicon a publish will.
+    if rest == "favicon.svg" || rest == "media/logo-preview.svg" {
+        let (kit, _) = crate::studio::logo_kit(&env).await;
+        let surface = brand.color("surface").unwrap_or("#faf8f4").to_string();
+        let (b2, icon) = (brand.clone(), rest == "favicon.svg");
+        let svg = tokio::task::spawn_blocking(move || if icon { kit.icon_on(&b2, &surface) } else { kit.lockup_on(&b2, &surface) }).await.unwrap_or_default();
+        return ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")], svg).into_response();
+    }
     if let Some(id) = rest.strip_prefix("media/asset-") {
         let row: Option<(String, String)> = sqlx::query_as("SELECT storage_path, mime FROM assets WHERE id = ?").bind(id).fetch_optional(&st.pool).await.ok().flatten();
         return match row.and_then(|(p, m)| std::fs::read(st.cfg.assets_dir().join(p)).ok().map(|b| (m, b))) {
@@ -660,7 +885,7 @@ pub async fn preview(State(st): State<AppState>, Path(rest): Path<String>, req: 
         };
     }
     let slug = if rest.is_empty() { "/".to_string() } else { format!("/{rest}") };
-    let pages = env.pages().await;
+    let pages = env.pages(&site).await;
     let nav: Vec<(String, String)> = pages.iter().filter_map(|(p, _, _)| p.nav.clone().map(|l| (l, p.slug.clone()))).collect();
     let Some((mut page, _, _)) = pages.into_iter().find(|(p, _, _)| p.slug == slug) else {
         return (StatusCode::NOT_FOUND, "No such page yet.").into_response();
@@ -670,8 +895,21 @@ pub async fn preview(State(st): State<AppState>, Path(rest): Path<String>, req: 
             img.src = format!("/media/asset-{id}");
         }
     }
-    let ctx = SiteContext { nav, css_href: "/site.css".into(), prefix: "/_preview".into(), noindex: true, ..Default::default() };
-    let mut res = ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], jugg_web::render_page_with(&page, &brand, &ctx)).into_response();
+    let ctx = SiteContext { nav, css_href: "/site.css".into(), prefix: prefix.clone(), noindex: true, ..Default::default() };
+    let mut html = jugg_web::render_page_with(&page, &brand, &ctx);
+    let (kit, adopted) = crate::studio::logo_kit(&env).await;
+    if adopted {
+        let surface = brand.color("surface").unwrap_or("#faf8f4").to_string();
+        let b2 = brand.clone();
+        let svg = tokio::task::spawn_blocking(move || kit.lockup_on(&b2, &surface)).await.unwrap_or_default();
+        let ar = jugg_print::logo::aspect(&svg);
+        let (class, h) = if ar < 2.2 { ("brand brand-stacked", 56.0) } else { ("brand", 36.0) };
+        let name = brand.name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+        let plain = format!("<a class=\"brand\" href=\"{prefix}/\">{name}</a>");
+        let img = format!("<a class=\"{class}\" href=\"{prefix}/\"><img src=\"{prefix}/media/logo-preview.svg\" alt=\"{name}\" width=\"{iw}\" height=\"{h}\"></a>", iw = (ar * h).round());
+        html = html.replacen(&plain, &img, 1);
+    }
+    let mut res = ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response();
     res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(jugg_web::Csp::PUBLIC));
     res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
@@ -773,5 +1011,17 @@ pub fn starter_homepage(brand: &BrandStandards, what_you_do: &str, audience: &st
                 tone: Tone::Accent,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    #[test]
+    fn releases_remember_their_assets() {
+        let r = r#"{"pages":[],"export":{"policy":1,"media":[{"path":"media/a.jpg","asset":"A"},{"path":"media/b.png","asset":"A"},{"path":"media/logo.svg","asset":null},{"path":"media/c.jpg","asset":"C"}]}}"#;
+        assert_eq!(super::released_assets(r), vec!["A".to_string(), "C".to_string()]);
+        // Releases from before export records: nothing to check, rollback allowed.
+        assert!(super::released_assets(r#"{"pages":[]}"#).is_empty());
+        assert!(super::released_assets("not json").is_empty());
     }
 }

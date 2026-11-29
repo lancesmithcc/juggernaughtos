@@ -14,14 +14,22 @@ pub struct Finding {
     pub rule: String,
     pub severity: Severity,
     pub message: String,
+    /// Serious enough that the owner must look before the asset can count as
+    /// done: the gate never auto-passes (or files as final) an asset with one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
 }
 
 impl Finding {
     pub fn error(rule: &str, message: impl Into<String>) -> Self {
-        Self { rule: rule.into(), severity: Severity::Error, message: message.into() }
+        Self { rule: rule.into(), severity: Severity::Error, message: message.into(), review: false }
     }
     pub fn warn(rule: &str, message: impl Into<String>) -> Self {
-        Self { rule: rule.into(), severity: Severity::Warn, message: message.into() }
+        Self { rule: rule.into(), severity: Severity::Warn, message: message.into(), review: false }
+    }
+    /// A warning the owner must look at: the asset goes to review, never straight to final.
+    pub fn review(rule: &str, message: impl Into<String>) -> Self {
+        Self { rule: rule.into(), severity: Severity::Warn, message: message.into(), review: true }
     }
 }
 
@@ -67,7 +75,7 @@ fn normalise_hex(h: &str) -> String {
 pub fn contrast_ratio(a: &str, b: &str) -> Option<f64> {
     fn lum(hex: &str) -> Option<f64> {
         let h = hex.trim_start_matches('#');
-        if h.len() != 6 {
+        if h.len() != 6 || !h.is_ascii() {
             return None;
         }
         let ch = |i: usize| -> Option<f64> {

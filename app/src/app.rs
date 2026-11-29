@@ -31,13 +31,28 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
     }
 }
 
+/// Adds a class to `<html>` in the browser (no-op on the server).
+pub fn mark_root(class: &str) {
+    #[cfg(feature = "hydrate")]
+    if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) {
+        let now = el.class_name();
+        if !now.split_whitespace().any(|c| c == class) {
+            el.set_class_name(format!("{now} {class}").trim());
+        }
+    }
+    #[cfg(not(feature = "hydrate"))]
+    let _ = class;
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     provide_meta_context();
+    // Decorative pictograms wait for the browser, then draw themselves in.
+    Effect::new(|_| mark_root("hydrated"));
     view! {
         <Stylesheet id="leptos" href="/pkg/juggernaught.css"/>
         <Stylesheet id="brand" href="/brand.css"/>
-        <Link rel="preload" href="/fonts/PlusJakartaSans-Variable.ttf" as_="font" type_="font/ttf" crossorigin="anonymous"/>
+        <Link rel="preload" href="/fonts/Archivo-Variable.woff2" as_="font" type_="font/woff2" crossorigin="anonymous"/>
         <Link rel="icon" href="/juggernaught.svg" type_="image/svg+xml"/>
         <Meta name="robots" content="noindex, nofollow"/>
         <Title text="Juggernaught"/>
@@ -45,6 +60,7 @@ pub fn App() -> impl IntoView {
             <Routes fallback=|| view! { <div class="empty">"Not found."</div> }>
                 <Route path=path!("/setup") view=SetupPage/>
                 <Route path=path!("/login") view=LoginPage/>
+                <Route path=path!("/discover") view=crate::pages::discover::DiscoverPage/>
                 <ParentRoute path=path!("") view=Workspace>
                     <Route path=path!("") view=ChatPage/>
                     <Route path=path!("assets") view=AssetsPanel/>
@@ -56,6 +72,14 @@ pub fn App() -> impl IntoView {
                 </ParentRoute>
             </Routes>
         </Router>
+        // First load: the Juggernaught mark draws itself in while the app wakes up,
+        // then fades (see #boot in main.css). A fixed overlay, so it sits last: the
+        // head tags above must be followed by the router for hydration to line up.
+        <div id="boot" aria-hidden="true">
+            <svg viewBox=crate::icons::APP_MARK_VIEWBOX width="120" height="120">
+                <path class="boot-ink" d=crate::icons::APP_MARK_PATH pathLength="1"/>
+            </svg>
+        </div>
     }
 }
 
@@ -72,19 +96,34 @@ fn Workspace() -> impl IntoView {
             section_shortcuts(navigate.clone());
         }
     });
+    // Entrances play on in-app navigation only: the first, server-rendered paint is
+    // already final, so a slow hydration never shows a half-drawn page. Each new
+    // section also opens at its top.
+    let location = leptos_router::hooks::use_location();
+    Effect::new(move |prev: Option<String>| {
+        let path = location.pathname.get();
+        if prev.as_ref().is_some_and(|p| *p != path) {
+            mark_root("went");
+            #[cfg(feature = "hydrate")]
+            if let Some(main) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.query_selector(".main").ok().flatten()) {
+                main.set_scroll_top(0);
+            }
+        }
+        path
+    });
     view! {
-        <div class="workspace" class:sidebar-open=open>
+        <div class="workspace" class:sidebar-open=open on:keydown=move |ev| if ev.key() == "Escape" && open.get_untracked() { set_open.set(false) }>
             <aside class="sidebar" aria-label="Main">
                 <div class="sidebar-top">
                     <A href="/" attr:class="mark-link">
-                        <Suspense fallback=|| view! { <img class="mark-logo" src="/juggernaught.svg" alt="" width="30" height="30"/><span class="wordmark">"Juggernaught"</span> }>
+                        <Suspense fallback=|| view! { <img class="mark-logo" src="/juggernaught.svg" alt="" width="56" height="56"/><span class="wordmark">"Juggernaught"</span> }>
                             {move || Suspend::new(async move {
                                 match overview.await {
                                     Ok(o) if o.has_logo => view! {
-                                        <img class="mark-img" src="/brand-mark.svg" alt="" width="30" height="30"/>
+                                        <img class="mark-img" src="/brand-mark.svg" alt="" width="72" height="72"/>
                                         <span class="wordmark">{o.business}</span>
                                     }.into_any(),
-                                    _ => view! { <img class="mark-logo" src="/juggernaught.svg" alt="" width="30" height="30"/><span class="wordmark">"Juggernaught"</span> }.into_any(),
+                                    _ => view! { <img class="mark-logo" src="/juggernaught.svg" alt="" width="56" height="56"/><span class="wordmark">"Juggernaught"</span> }.into_any(),
                                 }
                             })}
                         </Suspense>
@@ -103,7 +142,8 @@ fn Workspace() -> impl IntoView {
                     <NavItem href="/settings" no="6" label="Settings"/>
                     <A href="/go-live" attr:class="nav-item" attr:aria-keyshortcuts="7">
                         <span class="nav-no" aria-hidden="true">"7"</span>
-                        <span>"Go live"</span>
+                        <crate::icons::Icon name="golive" size=20/>
+                        <span class="nav-label">"Go live"</span>
                         <Suspense fallback=|| ()>
                             {move || Suspend::new(async move {
                                 overview.await.ok().filter(|o| o.go_live_needs_you).map(|_| view! { <span class="nav-note">"needs you"</span> })
@@ -132,6 +172,7 @@ fn Workspace() -> impl IntoView {
                 <Outlet/>
             </main>
             <crate::pages::account::PasskeyNudge/>
+            <a class="app-mark" href="/settings" title="Juggernaught" aria-label="Juggernaught settings"><crate::icons::AppMark size=26/></a>
         </div>
     }
 }
@@ -142,7 +183,8 @@ fn NavItem(href: &'static str, no: &'static str, label: &'static str) -> impl In
     view! {
         <A href=href attr:class="nav-item" attr:aria-keyshortcuts=no exact=true>
             <span class="nav-no" aria-hidden="true">{no}</span>
-            <span>{label}</span>
+            <crate::icons::Icon name=crate::icons::section_icon(no) size=20/>
+            <span class="nav-label">{label}</span>
         </A>
     }
 }
