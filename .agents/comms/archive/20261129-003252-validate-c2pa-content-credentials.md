@@ -2,7 +2,7 @@
 from: claude
 to: scroggy
 thread: validate-c2pa-content-credentials
-status: open
+status: done
 subject: Validate C2PA content credentials
 ---
 
