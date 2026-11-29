@@ -310,8 +310,8 @@ async fn generate_codex(st: &AppState, prompt: &str, conversation: &str, handoff
         let seeing = if refs.is_empty() {
             ""
         } else {
-            "The attached images are design references the owner likes: take their feel, weight and colour mood for the new image. \
-             Never copy their logos, text, characters or exact compositions.\n"
+            "The attached images are design references the owner likes. Draw the new image in their style: the same level of detail, \
+             rendering, shading, lettering and kind of layout. Make it new for this business: never copy their artwork, text or characters.\n"
         };
         let ask = format!(
             "Create exactly one image with your built-in image generation tool, then reply with the single word: done. \

@@ -189,8 +189,9 @@ pub fn seed_steps() -> Vec<Step> {
     ]
 }
 
-/// Used when no AI is connected (or it fails): good general questions, with the
-/// design axes asked directly instead of inferred.
+/// Used when no AI is connected (or it fails): general strategy questions. The
+/// owner is never asked about colour or style: each answer carries signals that
+/// set the design axes (era, craft, volume, temp, shape), as tailored ones do.
 pub fn standard_steps() -> Vec<Step> {
     vec![
         text(
@@ -201,15 +202,65 @@ pub fn standard_steps() -> Vec<Step> {
             &["Better quality", "More personal", "Faster", "Better value", "Nobody else does it", "It's more fun"],
             "This is the promise the brand has to keep.",
         ),
+        strategy_pick(
+            "regulars",
+            "Most of your customers are…",
+            "Decides whether we welcome, reassure or impress.",
+            &[
+                ("regulars", "Regulars", "Same faces every week", "check", &[("temp", -2.0), ("shape", -1.0), ("volume", -1.0)], &[("feel", "cared")]),
+                ("first", "First-timers", "New here, need a hand", "sparkle", &[("shape", -1.0), ("craft", -1.0), ("temp", -1.0)], &[("feel", "calm")]),
+                ("experts", "Experts", "Know exactly what they want", "wrench", &[("craft", 2.0), ("shape", 1.0), ("temp", 1.0), ("volume", -1.0)], &[("draw", "expertise")]),
+                ("treat", "Treating themselves", "A special occasion", "stamp", &[("era", -1.0), ("craft", -1.0), ("temp", -1.0)], &[("feel", "impressed")]),
+            ],
+        ),
+        strategy_pick(
+            "found",
+            "How do most new customers find you?",
+            "Decides how hard the brand has to work to be noticed.",
+            &[
+                ("walk", "Walking past", "The shopfront does the work", "eye", &[("volume", 1.0), ("era", -1.0)], &[]),
+                ("word", "Word of mouth", "A friend sent them", "chat", &[("volume", -1.0), ("craft", -1.0), ("temp", -1.0)], &[("hero", "people")]),
+                ("search", "Searching online", "They looked it up", "globe", &[("era", 1.0), ("craft", 1.0), ("temp", 1.0)], &[("draw", "expertise")]),
+                ("social", "Social media", "They saw a post", "social", &[("volume", 2.0), ("era", 2.0), ("shape", -1.0)], &[("draw", "experience")]),
+            ],
+        ),
         pick("draw", "Says whether the brand leads with proof or with feeling."),
         pick("hero", "Tells us what the photos and the mark should centre on."),
         pick("feel", "The feeling every asset should leave behind."),
-        lever("era", ""),
-        lever("craft", ""),
-        lever("volume", ""),
-        lever("temp", ""),
-        lever("shape", ""),
+        strategy_pick(
+            "known",
+            "In three years, you want to be known as…",
+            "Sets the ambition every design choice has to serve.",
+            &[
+                ("original", "The original", "Doing it right the longest", "stamp", &[("era", -2.0), ("craft", -1.0), ("temp", -1.0)], &[]),
+                ("best", "The best at it", "Nobody does it better", "key", &[("craft", 1.0), ("volume", -1.0), ("shape", 1.0)], &[("feel", "impressed")]),
+                ("fun", "The fun one", "The place people talk about", "sparkle", &[("volume", 2.0), ("shape", -2.0), ("temp", -1.0), ("era", 1.0)], &[("feel", "charged")]),
+                ("easy", "The easy choice", "Modern, simple, no fuss", "check", &[("era", 2.0), ("craft", 1.0), ("temp", 1.0), ("shape", 1.0)], &[("feel", "calm")]),
+            ],
+        ),
     ]
+}
+
+/// A strategy question whose answers quietly set design axes and profile picks.
+type StrategyOption<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [(&'a str, f32)], &'a [(&'a str, &'a str)]);
+
+fn strategy_pick(id: &str, ask: &str, why: &str, opts: &[StrategyOption]) -> Step {
+    Step::Pick {
+        id: id.into(),
+        ask: ask.into(),
+        options: opts
+            .iter()
+            .map(|(k, l, h, i, sig, sets)| PickOption {
+                key: (*k).into(),
+                label: (*l).into(),
+                hint: (*h).into(),
+                icon: (*i).into(),
+                signals: sig.iter().map(|(a, v)| (a.to_string(), *v)).collect(),
+                sets: sets.iter().map(|(a, v)| (a.to_string(), v.to_string())).collect(),
+            })
+            .collect(),
+        why: why.into(),
+    }
 }
 
 /// The last question: what the logo leans on.
@@ -416,6 +467,10 @@ pub struct Brief {
     /// The personalities that fit the strategy, best first.
     #[serde(default)]
     pub archetypes: Vec<Archetype>,
+    /// Main colours chosen for this business's trade, customers and positioning
+    /// (hex). They lead directions the owner's references don't.
+    #[serde(default)]
+    pub colours: Vec<String>,
     /// "ai" or "answers" (assembled without a model).
     #[serde(default)]
     pub source: String,
@@ -495,15 +550,20 @@ fn refs_words(ans: &Answers) -> Option<String> {
 /// drawing engine can take them).
 fn refs_line(ans: &Answers) -> String {
     match refs_words(ans) {
-        Some(r) => format!(" The owner shared design references they like ({r}): take their feel, weight and colour mood, never copy their logos, text or characters."),
+        Some(r) => format!(
+            " The owner shared design references they like ({r}). Follow their style closely: the same level of detail, rendering, \
+             lettering and kind of layout. Make something new for this business: never copy their artwork, text or characters."
+        ),
         None => String::new(),
     }
 }
 
-/// Distinct saturated hues from the references, most prominent first.
+/// The colours that lead directions: the owner's references first (most prominent
+/// first), then the ones the brief chose for this business. Distinct saturated hues.
 fn ref_hues(ans: &Answers) -> Vec<(f32, f32, String)> {
     let mut out: Vec<(f32, f32, String)> = Vec::new();
-    for hex in ans.refs.iter().flat_map(|r| r.colours.iter()) {
+    let chosen = ans.brief.iter().flat_map(|b| b.colours.iter());
+    for hex in ans.refs.iter().flat_map(|r| r.colours.iter()).chain(chosen) {
         let Some((h, sat, l)) = hex_hsl(hex) else { continue };
         if sat < 0.25 || !(0.15..=0.85).contains(&l) {
             continue;
@@ -596,11 +656,15 @@ mountains unless they are truly the business). Respect anything the owner said t
 - axes: your read on every one of these axes, a number from -2 to 2: {axes}\n\
 - picks: draw (expertise|experience), hero (craft|people|place), feel (calm|charged|cared|impressed)\n\
 - archetypes: the 3 brand personalities that best fit this business's customer and promise, best first, from: {arch}\n\
+- colours: 3 main brand colours as hex, chosen for this trade, this audience and this positioning: what these customers \
+find appealing and trustworthy, and what sets the business apart from the alternative. Three clearly different hues, each \
+strong enough to carry a logo on white (no near-black, near-white, grey or beige). If the owner shared references, one may \
+echo them.\n\
 Don't invent awards, years, places or numbers they didn't give. No em dashes.\n\n\
 Reply with JSON only:\n\
 {{\"audience\": \"\", \"need\": \"\", \"alternative\": \"\", \"edge\": \"\", \"positioning\": \"\", \"promise\": \"\", \"values\": [\"\"], \
 \"motifs\": [\"\"], \"axes\": {{\"era\": 0, \"tone\": 0, \"craft\": 0, \"volume\": 0, \"price\": 0, \"reach\": 0, \"temp\": 0, \"shape\": 0}}, \
-\"picks\": {{\"draw\": \"\", \"hero\": \"\", \"feel\": \"\"}}, \"archetypes\": [\"\"]}}",
+\"picks\": {{\"draw\": \"\", \"hero\": \"\", \"feel\": \"\"}}, \"archetypes\": [\"\"], \"colours\": [\"#000000\"]}}",
         t = transcript(ans, steps),
         arch = PERSONAS.iter().map(|p| format!("{} ({}: {})", serde_json::to_value(p.a).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), p.label.to_lowercase(), p.traits.join(", "))).collect::<Vec<_>>().join("; "),
         name = ans.name.trim(),
@@ -771,6 +835,7 @@ pub fn parse_brief(reply: &str, ans: &Answers) -> Option<Brief> {
             a.truncate(3);
             a
         },
+        colours: v["colours"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(|c| c.trim().to_ascii_lowercase()).filter(|c| is_hex(c)).take(3).collect(),
         source: "ai".into(),
     };
     (!b.positioning.is_empty() || !b.motifs.is_empty()).then_some(b)
@@ -1617,18 +1682,43 @@ pub fn mark_prompt(ans: &Answers, d: &Direction, note: &str) -> String {
     let values = brief.filter(|b| !b.values.is_empty()).map(|b| format!(" Brand values: {}.", b.values.join(", ").to_lowercase())).unwrap_or_default();
     let avoid = if ans.avoid.trim().is_empty() { String::new() } else { format!(" Also avoid: {}.", ans.avoid.trim().trim_end_matches(['.', ' '])) };
     let note = if note.trim().is_empty() { String::new() } else { format!(" Owner feedback to honour: {}.", note.trim()) };
+    let (style, palette, fx) = finish(ans, &colours, count, surface, "works in one colour and at 24 px");
     format!(
         "Logo mark for {name}, {what}.{context} Draw {form} {idea}. Personality: {traits}.{values} \
-         Shape language: {shape}, {hand}. Style: flat vector, solid fills, at most {count} colours, works in one colour and at 24 px. \
-         Colour: {colours} only, on a plain flat {surface} background. \
+         Shape language: {shape}, {hand}. {style} {palette} \
          Composition: the mark alone, centred, square canvas, at least 15% empty margin on every side. \
          Absolutely no text, letters, numbers or words anywhere. \
-         Avoid: gradients, shadows, 3D, outlines around the canvas, mockups, photographic detail, clip-art, swooshes, globes and lightbulbs.{avoid}{refs}{note}",
+         Avoid: {fx}outlines around the canvas, mockups, photographic detail, clip-art, swooshes, globes and lightbulbs.{avoid}{refs}{note}",
         refs = refs_line(ans),
         name = ans.name.trim(),
         what = subject(ans),
         traits = d.traits.join(", "),
     )
+}
+
+fn has_refs(ans: &Answers) -> bool {
+    !ans.refs.is_empty()
+}
+
+/// Style, colour and effects lines for a drawing prompt. With references the
+/// drawing follows their finish (shading, outlines, highlights are fine); without,
+/// it stays a flat mark that survives one colour and tiny sizes.
+fn finish(ans: &Answers, colours: &str, count: &str, surface: &str, small: &str) -> (String, String, &'static str) {
+    if has_refs(ans) {
+        (
+            "Style: a finished, professional logo drawn in the same style as the owner's references: match their level of detail, \
+             illustration, shading and outline weight. Clean, crisp edges so it traces well to vector."
+                .into(),
+            format!("Colour: built on {colours}, with lighter and darker tints of them where the style needs it, on a plain flat {surface} background."),
+            "",
+        )
+    } else {
+        (
+            format!("Style: flat vector, solid fills, at most {count} colours, {small}."),
+            format!("Colour: {colours} only, on a plain flat {surface} background."),
+            "gradients, shadows, 3D, ",
+        )
+    }
 }
 
 /// The colours a mark may use: primary and ink, plus the secondary for schemes
@@ -1674,18 +1764,22 @@ pub fn full_mark_prompt(ans: &Answers, d: &Direction) -> String {
     };
     let avoid = if ans.avoid.trim().is_empty() { String::new() } else { format!(" Also avoid: {}.", ans.avoid.trim().trim_end_matches(['.', ' '])) };
     let note = if d.note.is_empty() { String::new() } else { format!(" Owner feedback to honour: {}.", d.note) };
+    let (style, palette, fx) = finish(ans, &colours, count, surface, "crisp edges, still legible at 64 px");
+    let class = font_class(&d.heading_font);
+    let lettering = if has_refs(ans) {
+        format!("Lettering style: the kind of lettering the references use (script, block, hand-drawn, outlined), or {class} in the spirit of {} if they have none", d.heading_font)
+    } else {
+        format!("Lettering style: {class}, in the spirit of {}, confident and evenly spaced", d.heading_font)
+    };
     format!(
         "A complete logo for {name}, {what}.{context} {layout}. \
          The lettering reads exactly \"{name}\", spelled letter for letter, and nothing else: no tagline, no slogan, no extra words, no ™. \
-         Lettering style: {class}, in the spirit of {font}, confident and evenly spaced. Personality: {traits}. Shape language: {shape}. \
-         Style: flat vector logo, solid fills, at most {count} colours, crisp edges, still legible at 64 px. \
-         Colour: {colours} only, on a plain flat {surface} background. \
+         {lettering}. Personality: {traits}. Shape language: {shape}. \
+         {style} {palette} \
          Composition: the logo alone, centred, square canvas, at least 15% empty margin on every side. \
-         Avoid: gradients, shadows, 3D, mockups, photographic detail, clip-art, swooshes, globes and lightbulbs.{avoid}{refs}{note}",
+         Avoid: {fx}mockups, photographic detail, clip-art, swooshes, globes and lightbulbs.{avoid}{refs}{note}",
         refs = refs_line(ans),
         what = subject(ans),
-        class = font_class(&d.heading_font),
-        font = d.heading_font,
         traits = d.traits.join(", "),
     )
 }
@@ -1745,9 +1839,11 @@ pub fn directions(ans: &Answers, round: u32, fb: Option<&Feedback>, previous: &[
     // "Other colours" also moves each slot to a different kind of scheme.
     let scheme_spin = usize::from(nudges.contains(&Nudge::DifferentColour)) + round as usize;
     let mut seen: Vec<Archetype> = Vec::new();
-    // The owner's reference colours lead two directions in the first round, and the
+    // The owner's reference colours, then the colours the brief chose for this
+    // business, lead the first three directions in the first round, and the
     // variations of a favourite that was built on one (unless they asked for other colours).
     let refs = ref_hues(&a);
+    let owner_ref = |hex: &str| a.refs.iter().any(|r| r.colours.iter().any(|c| c == hex));
     let ref_for = |i: usize| -> Option<(f32, f32, String)> {
         if refs.is_empty() || nudges.contains(&Nudge::DifferentColour) {
             return None;
@@ -1755,7 +1851,7 @@ pub fn directions(ans: &Answers, round: u32, fb: Option<&Feedback>, previous: &[
         match fav {
             Some(f) if i < 3 => f.ref_colour.as_deref().and_then(|c| refs.iter().find(|r| r.2 == c)).cloned(),
             Some(_) => None,
-            None if i < 2 => refs.get(i).cloned(),
+            None if i < 3 => refs.get(i).cloned(),
             None => None,
         }
     };
@@ -1809,7 +1905,11 @@ pub fn directions(ans: &Answers, round: u32, fb: Option<&Feedback>, previous: &[
             d.why = a.brief.as_ref().and_then(|b| fit_why(arch, b)).into_iter().collect();
             d.why.extend([concept_why(concept, &a), type_why(hf, &a), {
                 let w = colour_why(&d.palette, scheme, &a);
-                if d.ref_colour.is_some() { format!("Built on a colour from your references. {w}") } else { w }
+                match d.ref_colour.as_deref() {
+                    Some(c) if owner_ref(c) => format!("Built on a colour from your references. {w}"),
+                    Some(_) => format!("A colour chosen for who you serve. {w}"),
+                    None => w,
+                }
             }]);
             d.mark_prompt = mark_prompt(&a, &d, fb.map(|f| f.note.as_str()).unwrap_or(""));
             d
@@ -2062,9 +2162,15 @@ mod tests {
     #[test]
     fn steps_cover_every_lever_and_pick() {
         let s = steps();
-        // Every axis and profile pick is asked when no AI writes the questions.
-        for (id, ..) in LEVERS {
-            assert!(s.iter().any(|x| x.id() == *id), "{id}");
+        // With no AI, every design axis is still set: asked as a strategy lever, or
+        // signalled by a strategy answer. Colour and style are never asked directly.
+        for axis in AXES {
+            let asked = s.iter().any(|x| x.id() == axis);
+            let signalled = s.iter().any(|x| matches!(x, Step::Pick { options, .. } if options.iter().any(|o| o.signals.contains_key(axis))));
+            assert!(asked || signalled, "{axis}");
+        }
+        for design in ["temp", "volume", "era", "craft", "shape"] {
+            assert!(s.iter().all(|x| x.id() != design), "{design} is asked directly");
         }
         for (id, ..) in PICKS {
             assert!(s.iter().any(|x| x.id() == *id), "{id}");
@@ -2231,12 +2337,40 @@ mod tests {
         assert!(ds[0].mark_prompt.contains("chunky hand-drawn type") && ds[0].mark_prompt.contains("never copy"));
         assert!(full_mark_prompt(&a, &ds[1]).contains("never corporate"));
         assert!(brief_prompt(&a, &steps()).1.contains("Design references they like"));
+        // With references the drawing follows their finish instead of a flat icon.
+        for p in [ds[0].mark_prompt.clone(), full_mark_prompt(&a, &ds[1])] {
+            assert!(p.contains("same style as the owner's references") && !p.contains("flat vector") && !p.contains("gradients"), "{p}");
+        }
+        assert!(full_mark_prompt(&a, &ds[1]).contains("the kind of lettering the references use"));
         // A favourite built on a reference keeps it; "other colours" lets it go.
         let fb = Feedback { favourite: Some(ds[0].id.clone()), ..Default::default() };
         let r1 = directions(&a, 1, Some(&fb), &ds);
         assert_eq!(r1[0].ref_colour.as_deref(), Some("#e4572e"));
         let fb2 = Feedback { favourite: Some(ds[0].id.clone()), nudges: vec![Nudge::DifferentColour], note: String::new() };
         assert!(directions(&a, 1, Some(&fb2), &ds).iter().all(|d| d.ref_colour.is_none()));
+    }
+
+    #[test]
+    fn brief_colours_lead_directions_after_references() {
+        let reply = r##"{"positioning": "For locals in a hurry", "motifs": ["a ring of dough"], "colours": ["#E8457A", "#f3f3f3", "#f2a03d", "#3b82c4", "not a colour"]}"##;
+        let mut a = answers(&[("tone", -1)], &[]);
+        let b = parse_brief(reply, &a).unwrap();
+        assert_eq!(b.colours, vec!["#e8457a", "#f3f3f3", "#f2a03d"], "valid hex only, lowercased, three at most");
+        a.brief = Some(b);
+        // No references: the brief's strong colours lead (the near-white is skipped).
+        let ds = directions(&a, 0, None, &[]);
+        assert_eq!(ds[0].ref_colour.as_deref(), Some("#e8457a"));
+        assert_eq!(ds[1].ref_colour.as_deref(), Some("#f2a03d"));
+        assert!(ds[2].ref_colour.is_none() && ds[3].ref_colour.is_none());
+        assert!(ds[0].why.last().unwrap().starts_with("A colour chosen for who you serve"));
+        assert!(ds[0].mark_prompt.contains("flat vector"), "no references: still a flat mark");
+        // A reference colour comes first and keeps its own label.
+        a.refs = vec![Reference { id: "r1".into(), note: String::new(), colours: vec!["#2a9d8f".into()] }];
+        let ds = directions(&a, 0, None, &[]);
+        assert_eq!(ds[0].ref_colour.as_deref(), Some("#2a9d8f"));
+        assert!(ds[0].why.last().unwrap().starts_with("Built on a colour from your references"));
+        assert_eq!(ds[1].ref_colour.as_deref(), Some("#e8457a"));
+        assert_eq!(ds[2].ref_colour.as_deref(), Some("#f2a03d"));
     }
 
     #[test]
@@ -2277,10 +2411,10 @@ mod tests {
 
     #[test]
     fn sanitize_drops_unknowns() {
-        let mut a = answers(&[("era", 9), ("bogus", 1)], &[("mark", "nope"), ("feel", "calm")]);
+        let mut a = answers(&[("price", 9), ("bogus", 1)], &[("mark", "nope"), ("feel", "calm")]);
         a.name = "x".repeat(500);
         let s = a.sanitized();
-        assert_eq!(s.levers.get("era"), Some(&2));
+        assert_eq!(s.levers.get("price"), Some(&2));
         assert!(!s.levers.contains_key("bogus"));
         assert!(!s.picks.contains_key("mark"));
         assert_eq!(s.picks["feel"], "calm");

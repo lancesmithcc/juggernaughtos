@@ -3,9 +3,39 @@
 use crate::api::{regenerate_recovery_codes, totp_begin, totp_confirm, TotpSetup};
 use leptos::prelude::*;
 
+/// True once the server says this page is in the desktop app's window. That
+/// webview can't make or use passkeys (WKWebView needs an Apple entitlement for
+/// them), so passkey offers are replaced with a note there.
+fn native_window() -> RwSignal<bool> {
+    let native = RwSignal::new(false);
+    Effect::new(move |_| {
+        leptos::task::spawn_local(async move {
+            if let Ok(true) = crate::api::native_host().await {
+                native.set(true);
+            }
+        });
+    });
+    native
+}
+
 /// "Add a passkey" button. Calls `on_done` after a successful registration.
 #[component]
 pub fn AddPasskey(#[prop(into)] on_done: Callback<()>) -> impl IntoView {
+    let native = native_window();
+    view! {
+        <Show
+            when=move || !native.get()
+            fallback=|| view! {
+                <p class="hint">"Passkeys can't be added in the app window yet. Sign in to Juggernaught in Safari or Chrome to add one there. In the app, sign in with your authenticator code or an email link."</p>
+            }
+        >
+            <PasskeyButton on_done=on_done/>
+        </Show>
+    }
+}
+
+#[component]
+fn PasskeyButton(on_done: Callback<()>) -> impl IntoView {
     let status = RwSignal::new(None::<String>);
     let working = RwSignal::new(false);
     let add = move |_| {
@@ -139,6 +169,10 @@ pub fn PasskeyNudge() -> impl IntoView {
             return;
         }
         leptos::task::spawn_local(async move {
+            // The app window can't add a passkey, so don't offer one there.
+            if let Ok(true) = crate::api::native_host().await {
+                return;
+            }
             if let Ok(m) = crate::api::get_sign_in_methods().await {
                 elsewhere.set(!m.passkeys.is_empty());
                 show.set(true);

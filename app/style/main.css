@@ -1281,6 +1281,27 @@ html.went .brief-grid div { animation: deal var(--slow) var(--spring) calc(var(-
 @keyframes ref-in { from { opacity: 0; transform: translateY(6px) scale(.98); } }
 @media (prefers-reduced-motion: reduce) { .ref { animation: none; } }
 
+/* Discovery is black and white, so the only colour on screen is the owner's
+   brand-to-be (the direction cards). Dots and handles are round. */
+.discover { --brand: var(--ink); --brand-ink: var(--surface); --brand-text: var(--ink); --primary: var(--ink-soft); --primary-ink: var(--surface);
+  --primary-soft: color-mix(in srgb, var(--ink) 10%, var(--surface)); }
+.discover .disc-lights li, .discover .lever-slot i, .discover .lever-knob, .discover .press i,
+.discover .confetti i, .discover .disc-sound { border-radius: 50%; }
+.discover .disc-lights li { width: 10px; height: 10px; box-shadow: none; }
+.discover .disc-lights li.lit { background: var(--ink-soft); }
+.discover .disc-lights li.now { background: var(--ink); transform: scale(1.4); }
+.discover .disc-lights li.tbd { background: transparent; box-shadow: inset 0 0 0 1.5px var(--line-strong); }
+.discover .lever-slot { border-radius: 999px; }
+.discover .lever-slot i { width: 10px; height: 10px; }
+.discover .lever-slot i.on { transform: scale(1.4); }
+.discover .lever-knob { box-shadow: 0 3px 10px rgb(0 0 0 / .25); }
+.discover .pick.on, .discover .pick.on span { color: var(--surface); }
+.discover .pick.on { box-shadow: 6px 6px 0 var(--line-strong); }
+.discover .pick.on .icon .spot { fill: var(--surface); }
+.discover .press i, .discover .confetti i { box-shadow: none; }
+.discover .disc-sound { box-shadow: none; }
+.discover .disc-sound:active { box-shadow: none; }
+
 /* ------------------------------------------------------------ tweaks, rename, search */
 .asset-title { display: flex; align-items: flex-start; gap: 6px; }
 .asset-title span { min-width: 0; overflow-wrap: anywhere; }

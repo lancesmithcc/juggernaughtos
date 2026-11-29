@@ -361,10 +361,10 @@ pub async fn start(st: &AppState, user: &str, interview: Option<String>, answers
     let previews = tokio::task::spawn_blocking(move || render(&b2, &a2, &d2)).await.map_err(|e| e.to_string())?;
     let now = jugg_core::now_unix();
     sqlx::query(
-        "INSERT INTO brand_discoveries (id, user_id, answers_json, round, directions_json, previews_json, steps_json, status, created_at, updated_at) \
-         VALUES (?,?,?,0,?,?,?,'open',?,?) \
+        "INSERT INTO brand_discoveries (id, user_id, answers_json, round, directions_json, previews_json, steps_json, mark_mode, status, created_at, updated_at) \
+         VALUES (?,?,?,0,?,?,?,?,'open',?,?) \
          ON CONFLICT(id) DO UPDATE SET answers_json = excluded.answers_json, directions_json = excluded.directions_json, \
-         previews_json = excluded.previews_json, status = 'open', updated_at = excluded.updated_at",
+         previews_json = excluded.previews_json, mark_mode = excluded.mark_mode, status = 'open', updated_at = excluded.updated_at",
     )
     .bind(&id)
     .bind(user)
@@ -372,6 +372,9 @@ pub async fn start(st: &AppState, user: &str, interview: Option<String>, answers
     .bind(serde_json::to_string(&ds).map_err(|e| e.to_string())?)
     .bind(serde_json::to_string(&previews).map_err(|e| e.to_string())?)
     .bind(serde_json::to_string(&steps).map_err(|e| e.to_string())?)
+    // References are usually whole logos (lettering, badge, illustration), so with
+    // references the AI draws complete logos rather than a bare icon.
+    .bind(if ans.refs.is_empty() { "icon" } else { "full" })
     .bind(now)
     .bind(now)
     .execute(&st.pool)

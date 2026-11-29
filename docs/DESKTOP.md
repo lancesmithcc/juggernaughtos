@@ -36,7 +36,7 @@ somewhere else, such as Cloudflare Pages, a static host or a VPS.
 What "native" unlocks today:
 - **Sign-in shortcuts.** The desktop runs `Config::desktop()`: development semantics plus restrictions.
   - Tokenless first-run setup and the on-screen sign-in link (with no mail server) work **only in the app's window**. A browser or another local page on the same port gets the normal behaviour: no link shown, and no hint about whether an email has an account.
-- **No passkeys in the window.** The login and setup pages hide passkeys there (`api::native_host()`); WKWebView needs an Apple entitlement for them. Setup defaults to authenticator + email instead.
+- **No passkeys in the window.** WKWebView needs an Apple entitlement for them (`api::native_host()`). The login and setup pages hide passkeys there, and setup defaults to authenticator + email. In Settings, "Add a passkey" becomes a note pointing to Safari or Chrome. The "add a passkey" prompt after sign-in isn't shown in the window.
 - **Microphone policy.** Admin pages send `Permissions-Policy: microphone=(self)`. `/_preview`, `/_site`, `/files/`, `/pkg/`, `/api/` and every browser keep `microphone=()`.
 - **Voice input** (below).
 
