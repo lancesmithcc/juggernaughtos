@@ -17,6 +17,9 @@ pub struct Config {
     pub listen_https: String,
     /// Dev mode: plain HTTP on loopback, no ACME, verbose logs.
     pub dev: bool,
+    /// Desktop app (implies `dev`): only the app's own window gets the
+    /// development sign-in shortcuts, and requests must name this loopback host.
+    pub desktop: bool,
     pub mail: MailConfig,
     pub steward: StewardConfig,
     pub updates: UpdatePolicy,
@@ -88,6 +91,7 @@ impl Default for Config {
             listen_http: "0.0.0.0:80".into(),
             listen_https: "0.0.0.0:443".into(),
             dev: false,
+            desktop: false,
             mail: MailConfig::default(),
             steward: StewardConfig::default(),
             updates: UpdatePolicy::default(),
@@ -120,6 +124,12 @@ impl Config {
             steward_dir: base.join("steward"),
             ..Self::default()
         }
+    }
+
+    /// The desktop app: development semantics on a loopback listener, plus the
+    /// desktop restrictions (see `desktop`).
+    pub fn desktop(listen_http: String) -> Self {
+        Self { listen_http, desktop: true, ..Self::dev() }
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, String> {

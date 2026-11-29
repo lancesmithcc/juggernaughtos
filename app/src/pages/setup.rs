@@ -33,6 +33,21 @@ pub fn SetupPage() -> impl IntoView {
         methods: vec!["passkey".into(), "magic_link".into()],
         ..Default::default()
     });
+    // Desktop window: no passkeys (see the login page); default to authenticator + email.
+    let native = RwSignal::new(false);
+    Effect::new(move |_| {
+        leptos::task::spawn_local(async move {
+            if let Ok(true) = crate::api::native_host().await {
+                native.set(true);
+                form.update(|f| {
+                    f.methods.retain(|m| m != "passkey");
+                    if !f.methods.iter().any(|m| m == "totp") {
+                        f.methods.insert(0, "totp".into());
+                    }
+                });
+            }
+        });
+    });
     let query = use_query_map();
     let save = Action::new(move |input: &WizardInput| {
         let mut input = input.clone();
@@ -53,7 +68,7 @@ pub fn SetupPage() -> impl IntoView {
 
     view! {
         <div class="setup">
-            <Show when=finished fallback=move || view! { <WizardCard step=step form=form save=save titles=titles can_next=can_next/> }>
+            <Show when=finished fallback=move || view! { <WizardCard step=step form=form save=save titles=titles can_next=can_next native=native/> }>
                 <SecureStep save=save form=form/>
             </Show>
         </div>
@@ -67,6 +82,7 @@ fn WizardCard(
     save: Action<WizardInput, Result<crate::api::SetupResult, ServerFnError>>,
     titles: [&'static str; 5],
     can_next: impl Fn() -> bool + Copy + Send + Sync + 'static,
+    native: RwSignal<bool>,
 ) -> impl IntoView {
     view! {
             <div class="setup-card">
@@ -184,7 +200,9 @@ fn WizardCard(
                                 <fieldset>
                                     <legend>"How do you want to sign in? No passwords, ever."</legend>
                                     <div class="methods">
-                                        <Method form=form key="passkey" title="Face or fingerprint" body="Passkey on this device. Fastest and phishing-proof."/>
+                                        <Show when=move || !native.get()>
+                                            <Method form=form key="passkey" title="Face or fingerprint" body="Passkey on this device. Fastest and phishing-proof."/>
+                                        </Show>
                                         <Method form=form key="totp" title="Authenticator app" body="6-digit codes from Google Authenticator, 1Password, Authy…"/>
                                         <Method form=form key="magic_link" title="Email link" body="A one-time sign-in link, valid 15 minutes."/>
                                     </div>

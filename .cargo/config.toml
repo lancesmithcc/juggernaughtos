@@ -1,0 +1,5 @@
+[env]
+# Leptos reads this at compile time to name the client wasm (`juggernaught.wasm`,
+# not `juggernaught_bg.wasm`). cargo-leptos sets it; plain `cargo build` (the
+# desktop app, scripts/build-linux.sh) needs it too.
+LEPTOS_OUTPUT_NAME = "juggernaught"

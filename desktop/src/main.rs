@@ -1,0 +1,204 @@
+//! Juggernaught desktop: the whole app in one window, no server to host.
+//!
+//! The Axum server runs in this process on a random loopback port. The window
+//! loads it through `/native/claim`, which marks this webview (and only this
+//! webview) as the trusted native host; see `juggernaught::native`. Tauri still
+//! injects its IPC bridge, but the app grants no capabilities (and none for remote
+//! URLs), so the page can't call into the shell. Links that leave the app open in
+//! the default browser; camera, microphone and other permissions are refused.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use tauri::webview::{DownloadEvent, NewWindowResponse, PermissionResponse};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+fn main() {
+    // Agent CLIs reach the tools through `<this exe> mcp-proxy --socket …`
+    // (see `server::run_turn`), so the desktop binary must answer it too.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("mcp-proxy") {
+        std::process::exit(mcp_proxy(&args[2..]));
+    }
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into());
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+
+    tauri::Builder::default()
+        .setup(|app| {
+            let root = data_root(app)?;
+            let site_root = site_root(app);
+            let origin = tauri::async_runtime::block_on(start_server(root, site_root))?;
+            open_window(app, origin)?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("Juggernaught desktop failed to start");
+}
+
+/// Where the workspace lives: `JUGG_DEV_ROOT` when set (to open an existing
+/// development workspace), otherwise the app's own data folder.
+fn data_root(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(dir) = std::env::var_os("JUGG_DEV_ROOT") {
+        return Ok(PathBuf::from(dir));
+    }
+    let dir = app.path().app_data_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The built admin client (`cargo leptos build`): bundled in the app's
+/// resources, or the workspace's `target/site` when run from a checkout.
+fn site_root(app: &tauri::App) -> PathBuf {
+    if let Some(dir) = std::env::var_os("LEPTOS_SITE_ROOT") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(res) = app.path().resource_dir() {
+        let bundled = res.join("site");
+        if bundled.join("pkg").exists() {
+            return bundled;
+        }
+    }
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/site"))
+}
+
+/// Start the server in this process; returns the admin origin the window loads.
+async fn start_server(root: PathBuf, site_root: PathBuf) -> Result<(url::Url, String), Box<dyn std::error::Error>> {
+    // Children (agent CLIs → `mcp-proxy`) resolve the same data folder.
+    std::env::set_var("JUGG_DEV_ROOT", &root);
+    std::env::set_var("LEPTOS_OUTPUT_NAME", "juggernaught");
+    std::env::set_var("LEPTOS_SITE_ROOT", &site_root);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    // Desktop runs with development semantics on loopback: plain HTTP, no ACME,
+    // passkeys for rp_id `localhost` at this launch's port.
+    let cfg = jugg_core::Config::desktop(addr.to_string());
+    let mut leptos_options = leptos::config::get_configuration(None)?.leptos_options;
+    leptos_options.site_addr = addr;
+
+    let mut state = juggernaught::server::AppState::init(cfg, leptos_options).await?;
+    let (gate, claim) = juggernaught::native::NativeHost::new();
+    state.native = Some(gate);
+
+    juggernaught::routes::spawn_background(&state)?;
+    let app = juggernaught::routes::router(state);
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
+            tracing::error!(error = %e, "server stopped");
+        }
+    });
+    tracing::info!("Juggernaught desktop serving on http://localhost:{}", addr.port());
+    let origin = url::Url::parse(&format!("http://localhost:{}/", addr.port()))?;
+    Ok((origin, claim))
+}
+
+fn open_window(app: &tauri::App, (origin, claim): (url::Url, String)) -> tauri::Result<()> {
+    let mut first = origin.join("native/claim").expect("claim url");
+    first.query_pairs_mut().append_pair("t", &claim);
+    let nav_origin = origin.clone();
+    let win_origin = origin.clone();
+    let dl_origin = origin.clone();
+    let handle = app.handle().clone();
+    let downloads = app.path().download_dir().ok();
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(first))
+        .title("Juggernaught")
+        .inner_size(1360.0, 880.0)
+        .min_inner_size(900.0, 600.0)
+        .on_navigation(move |url| stay_or_open(&nav_origin, url))
+        .on_new_window(move |url, _features| {
+            // `target=_blank`: no unmanaged popups (they'd skip these handlers).
+            // The app's own pages open in this window; anything else in the browser.
+            if same_origin(&win_origin, &url) {
+                if let Some(w) = handle.get_webview_window("main") {
+                    let _ = w.navigate(url);
+                }
+            } else {
+                open_in_browser(&url);
+            }
+            NewWindowResponse::Deny
+        })
+        // Nothing may use the camera or microphone yet (WKWebView ignores the
+        // server's Permissions-Policy). Haru will allow the mic here, for the
+        // native admin origin only.
+        .on_permission_request(|_, _| PermissionResponse::Deny)
+        .on_download(move |_webview, event| match event {
+            DownloadEvent::Requested { url, destination } => {
+                // Only the app's own files; never a download a page redirects elsewhere.
+                if !same_origin(&dl_origin, &url) {
+                    tracing::warn!(%url, "blocked download from another origin");
+                    return false;
+                }
+                let Some(dir) = &downloads else { return false };
+                let name = destination.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "download".into());
+                *destination = unique(dir.join(name));
+                tracing::info!(%url, to = %destination.display(), "download");
+                true
+            }
+            DownloadEvent::Finished { path, success, .. } => {
+                tracing::info!(?path, success, "download finished");
+                true
+            }
+            _ => true,
+        })
+        .build()?;
+    Ok(())
+}
+
+fn same_origin(origin: &url::Url, url: &url::Url) -> bool {
+    url.scheme() == origin.scheme() && url.host_str() == origin.host_str() && url.port_or_known_default() == origin.port_or_known_default()
+}
+
+/// Navigation inside the app stays; web links open in the default browser.
+fn stay_or_open(origin: &url::Url, url: &url::Url) -> bool {
+    if same_origin(origin, url) || url.scheme() == "about" {
+        return true;
+    }
+    open_in_browser(url);
+    false
+}
+
+fn open_in_browser(url: &url::Url) {
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        tracing::warn!(scheme = url.scheme(), "blocked navigation");
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(target_os = "windows")]
+    let cmd = "explorer";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let cmd = "xdg-open";
+    if let Err(e) = std::process::Command::new(cmd).arg(url.as_str()).spawn() {
+        tracing::warn!(error = %e, "couldn't open the browser");
+    }
+}
+
+/// `name.ext` → `name (2).ext` … so a download never overwrites a file.
+fn unique(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2..1000).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap_or(path)
+}
+
+fn mcp_proxy(args: &[String]) -> i32 {
+    let socket = match args {
+        [flag, path] if flag == "--socket" => PathBuf::from(path),
+        _ => {
+            eprintln!("usage: juggernaught-desktop mcp-proxy --socket <path>");
+            return 2;
+        }
+    };
+    let token = std::env::var("JUGG_MCP_TOKEN").unwrap_or_default();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    match rt.block_on(jugg_tools::mcp::relay(&socket, &token, tokio::io::stdin(), tokio::io::stdout())) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("mcp-proxy: {e}");
+            1
+        }
+    }
+}

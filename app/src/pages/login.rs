@@ -21,6 +21,16 @@ pub fn LoginPage() -> impl IntoView {
     // Development without a mail server: the link, shown right here.
     let dev_link = RwSignal::new(None::<String>);
     let note = RwSignal::new(None::<String>);
+    // The desktop app's window can't offer passkeys (WKWebView needs an Apple
+    // entitlement for them), so it hides them and signs in with a code or link.
+    let native = RwSignal::new(false);
+    Effect::new(move |_| {
+        leptos::task::spawn_local(async move {
+            if let Ok(true) = crate::api::native_host().await {
+                native.set(true);
+            }
+        });
+    });
     let query = use_query_map();
     Effect::new(move |_| {
         let e = query.with(|q| q.get("e"));
@@ -112,10 +122,12 @@ pub fn LoginPage() -> impl IntoView {
                     {move || match mode.get() {
                         Mode::Choose => view! {
                             <div class="methods stacked">
-                                <button class="method primary-method" type="button" on:click=passkey disabled=move || working.get()>
-                                    <strong>{move || if working.get() { "Waiting for your device…" } else { "Sign in with a passkey" }}</strong>
-                                    <span>"Face ID, Touch ID, Windows Hello or a security key"</span>
-                                </button>
+                                <Show when=move || !native.get()>
+                                    <button class="method primary-method" type="button" on:click=passkey disabled=move || working.get()>
+                                        <strong>{move || if working.get() { "Waiting for your device…" } else { "Sign in with a passkey" }}</strong>
+                                        <span>"Face ID, Touch ID, Windows Hello or a security key"</span>
+                                    </button>
+                                </Show>
                                 <button class="method" type="button" on:click=move |_| { msg.set(None); mode.set(Mode::Code) }>
                                     <strong>"Use an authenticator code"</strong><span>"6 digits from your app"</span>
                                 </button>
@@ -152,7 +164,7 @@ pub fn LoginPage() -> impl IntoView {
                             </Show>
                         }.into_any(),
                     }}
-                    {move || note.get().filter(|_| mode.get() == Mode::Link).map(|n| view! {
+                    {move || note.get().filter(|_| mode.get() == Mode::Link && !native.get()).map(|n| view! {
                         <p class="hint" role="status">{n}</p>
                         <button class="linkish" type="button" on:click=move |_| try_passkey(true)>"Use a passkey from my phone or another device"</button>
                     })}

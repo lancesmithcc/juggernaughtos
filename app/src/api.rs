@@ -522,6 +522,16 @@ async fn golive_site(st: &crate::server::AppState, site: Option<String>) -> Resu
     st.site.resolve_site(site.as_deref()).await.map_err(ServerFnError::new)
 }
 
+/// Whether this page is running in the desktop app's own window (the trusted
+/// native host). Browsers on the same machine always get `false`.
+#[server]
+pub async fn native_host() -> Result<bool, ServerFnError> {
+    // No sign-in needed: it only describes the caller's own window (the sign-in
+    // pages use it to hide passkeys, which the desktop webview can't offer).
+    let st = ctx::state()?;
+    Ok(crate::native::is_native(&st, &ctx::headers().await))
+}
+
 #[server]
 pub async fn go_live(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
     let st = ctx::state()?;
@@ -642,6 +652,10 @@ pub async fn start_turn(conversation_id: Option<String>, text: String, tweak: Op
 #[server]
 pub async fn complete_setup(input: WizardInput) -> Result<SetupResult, ServerFnError> {
     let st = ctx::state()?;
+    // Desktop: the tokenless development setup is for the app's own window only.
+    if st.cfg.desktop && !crate::native::is_native(&st, &ctx::headers().await) {
+        return Err(ServerFnError::new("Finish setup in the Juggernaught app."));
+    }
     let (user, codes) = crate::server::complete_setup(&st, input).await.map_err(ServerFnError::new)?;
     let cookie = crate::server::new_session(&st, &user, "magic_link", &ctx::headers().await).await.map_err(ServerFnError::new)?;
     ctx::set_cookie(&cookie);
@@ -659,7 +673,9 @@ pub async fn request_magic_link(email: String) -> Result<Option<String>, ServerF
     }
     // Each request counts against the IP so the form can't be used to spam inboxes.
     st.sign_in_failed(&ip, None, "magic_link_requested");
-    let local = ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
+    // Desktop: only the app's own window counts as "this machine"; a browser or
+    // another local page reaching the port does not.
+    let local = ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback()) && (!st.cfg.desktop || crate::native::is_native(&st, &ctx::headers().await));
     // Development, on this machine only: say plainly when the address isn't the owner's.
     if st.cfg.dev && local && jugg_auth::find_user_by_email(&st.pool, &st.ring, &email).await.ok().flatten().is_none() {
         return Err(ServerFnError::new("No account on this box uses that email. Change it with: juggernaught owner set-email you@example.com (development-only message)"));

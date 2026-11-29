@@ -53,6 +53,8 @@ pub struct AppState {
     pub site: Arc<crate::site::SiteEnv>,
     /// Live per-turn tokens for the agent bridge socket → that turn's tool context.
     pub mcp_tokens: Arc<Mutex<HashMap<String, (ToolContext, i64)>>>,
+    /// Set only by the desktop shell: recognises its own window (see `crate::native`).
+    pub native: Option<Arc<crate::native::NativeHost>>,
 }
 
 impl FromRef<AppState> for LeptosOptions {
@@ -182,11 +184,21 @@ impl AppState {
             steward: jugg_steward::client::StewardClient::spawn(cfg_socket),
             site,
             mcp_tokens: Arc::new(Mutex::new(HashMap::new())),
+            native: None,
         })
     }
 
     pub fn mcp_socket(&self) -> std::path::PathBuf {
-        self.cfg.data_dir.join("run").join("mcp.sock")
+        let p = self.cfg.data_dir.join("run").join("mcp.sock");
+        // Unix socket paths are capped (104 bytes on macOS); a deep data folder
+        // (a long user name under Application Support) falls back to the temp dir.
+        if p.as_os_str().len() < 100 {
+            return p;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.cfg.data_dir.hash(&mut h);
+        std::env::temp_dir().join(format!("jugg-{:016x}.sock", h.finish()))
     }
 
     /// Bubblewrap profile for agent CLIs on Linux servers; none in development.
@@ -393,6 +405,11 @@ pub fn client_ip(addr: &SocketAddr) -> String {
 pub async fn security_layer(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, mut req: Request, next: Next) -> Response {
     let ip = client_ip(&addr);
     let path = req.uri().path().to_string();
+    // Desktop: answer only to this loopback name and port, so a web page that
+    // rebinds its own domain to 127.0.0.1 can't talk to the app.
+    if st.cfg.desktop && !desktop_host_ok(&st.cfg.listen_http, req.headers()) {
+        return (StatusCode::MISDIRECTED_REQUEST, "Wrong host").into_response();
+    }
 
     if let Some(ev) = jugg_steward::honeytokens::classify(&path, &ip) {
         let actions = st.correlator.lock().map(|mut c| c.ingest(&ev)).unwrap_or_default();
@@ -403,6 +420,9 @@ pub async fn security_layer(State(st): State<AppState>, ConnectInfo(addr): Conne
 
     let nonce = base64_lite::encode(&jugg_crypto::random_bytes::<18>());
     req.extensions_mut().insert(CspNonce(nonce.clone()));
+    // Only the desktop window's own admin pages may later ask for the microphone
+    // (Haru); previews, files and every browser keep it switched off.
+    let native_admin = crate::native::is_native(&st, req.headers()) && !["/_preview", "/_site", "/files/", "/pkg/", "/api/"].iter().any(|p| path.starts_with(p));
     let mut res = next.run(req).await;
 
     if res.status() == StatusCode::NOT_FOUND {
@@ -442,8 +462,24 @@ pub async fn security_layer(State(st): State<AppState>, ConnectInfo(addr): Conne
         }
     }
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if native_admin {
+        h.insert(header::HeaderName::from_static("permissions-policy"), HeaderValue::from_static(NATIVE_PERMISSIONS));
+    }
     res
 }
+
+/// `Host` must be `localhost`, `127.0.0.1` or `*.localhost` (site previews) at
+/// exactly the port the desktop app listens on.
+pub fn desktop_host_ok(listen: &str, headers: &HeaderMap) -> bool {
+    let Some(port) = listen.rsplit_once(':').map(|(_, p)| p) else { return false };
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else { return false };
+    let Some((name, p)) = host.rsplit_once(':') else { return false };
+    let name = name.to_ascii_lowercase();
+    p == port && (name == "localhost" || name == "127.0.0.1" || (name.ends_with(".localhost") && name.len() < 80))
+}
+
+/// The desktop window's policy: the microphone for this origin only, nothing else.
+pub const NATIVE_PERMISSIONS: &str = "camera=(), microphone=(self), geolocation=(), interest-cohort=()";
 
 /// Every admin page needs a session. Server functions and the chat stream
 /// check the session themselves (they answer 401 instead of redirecting).
@@ -453,7 +489,7 @@ pub async fn auth_gate(State(st): State<AppState>, req: Request, next: Next) -> 
     if path == "/setup" && owner {
         return Redirect::to("/").into_response();
     }
-    let public = matches!(path, "/login" | "/setup" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
+    let public = matches!(path, "/login" | "/setup" | "/native/claim" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
         || ["/auth/", "/pkg/", "/fonts/", "/brand-fonts/", "/api/", "/files/"].iter().any(|p| path.starts_with(p));
     if public || session_user(&st, req.headers()).await.is_some() {
         return next.run(req).await;

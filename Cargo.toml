@@ -15,6 +15,25 @@ members = [
     "crates/jugg-backup",
     "crates/jugg-print",
     "crates/vectorverter-core",
+    "desktop",
+]
+# `cargo build`/`cargo test` at the root skip the desktop shell (it needs a GUI
+# toolkit that Linux servers don't have). Build it with `-p juggernaught-desktop`.
+default-members = [
+    "app",
+    "crates/jugg-core",
+    "crates/jugg-crypto",
+    "crates/jugg-db",
+    "crates/jugg-auth",
+    "crates/jugg-brand",
+    "crates/jugg-ai",
+    "crates/jugg-tools",
+    "crates/jugg-web",
+    "crates/jugg-steward",
+    "crates/jugg-updater",
+    "crates/jugg-backup",
+    "crates/jugg-print",
+    "crates/vectorverter-core",
 ]
 
 [workspace.package]
@@ -135,3 +154,7 @@ bin-default-features = false
 lib-features = ["hydrate"]
 lib-default-features = false
 lib-profile-release = "wasm-release"
+# Dev builds would otherwise add `--cfg erase_components`, which changes the
+# hydration markers: the server (or desktop app) and client must be built alike,
+# and plain `cargo build` never sets it.
+disable-erase-components = true

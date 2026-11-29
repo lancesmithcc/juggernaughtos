@@ -4,12 +4,10 @@
 #[cfg(feature = "ssr")]
 #[tokio::main]
 async fn main() {
-    use axum::routing::{get, post};
     use axum::Router;
     use clap::{Parser, Subcommand};
-    use juggernaught::{app::*, server::*};
+    use juggernaught::server::*;
     use leptos::prelude::*;
-    use leptos_axum::{generate_route_list, LeptosRoutes};
     use std::net::SocketAddr;
 
     #[derive(Parser)]
@@ -566,56 +564,11 @@ async fn main() {
         Cmd::Serve => {
             let addr = leptos_options.site_addr;
             let st_cfg = state.cfg.clone();
-            let routes = generate_route_list(App);
-            tokio::spawn(juggernaught::assets::worker(state.clone()));
-            tokio::spawn(juggernaught::golive::watch(state.clone()));
-            {
-                // Agent bridge: sandboxed CLIs reach the tools only through this socket.
-                let st = state.clone();
-                let registry = state.registry.clone();
-                tokio::spawn(async move {
-                    let tokens = st.mcp_tokens.clone();
-                    let r = jugg_tools::mcp::serve_socket(st.mcp_socket(), registry, move |t| {
-                        let now = jugg_core::now_unix();
-                        tokens.lock().ok().and_then(|m| m.get(t).filter(|(_, exp)| *exp > now).map(|(ctx, _)| ctx.clone()))
-                    })
-                    .await;
-                    if let Err(e) = r {
-                        tracing::error!(error = %e, "agent bridge socket stopped");
-                    }
-                });
+            if let Err(e) = juggernaught::routes::spawn_background(&state) {
+                eprintln!("{e}");
+                std::process::exit(1);
             }
-            let app = Router::new()
-                .route("/brand.css", get(brand_css))
-                .route("/brand-mark.svg", get(brand_mark))
-                .route("/brand-fonts/{name}", get(juggernaught::server::brand_font))
-                .route("/auth/magic/{token}", get(magic_redeem))
-                .route("/auth/passkey/register/start", post(passkey_register_start))
-                .route("/auth/passkey/register/finish", post(passkey_register_finish))
-                .route("/auth/passkey/login/start", post(passkey_login_start))
-                .route("/auth/passkey/login/finish", post(passkey_login_finish))
-                .route("/auth/logout", post(logout))
-                .route("/api/chat/stream/{turn_id}", get(chat_stream))
-                .route("/api/chat/turn", post(juggernaught::chat_images::upload)
-                    .layer(axum::extract::DefaultBodyLimit::max(juggernaught::chat_images::MAX_REQUEST_BYTES)))
-                .route("/files/chat-image/{id}", get(juggernaught::chat_images::serve))
-                .route("/files/asset/{id}", get(juggernaught::assets::serve))
-                .route("/files/handoff/{id}", post(juggernaught::images::upload).layer(axum::extract::DefaultBodyLimit::max(juggernaught::images::MAX_UPLOAD_BYTES + 1024)))
-                .route("/files/discovery-ref/{id}", get(juggernaught::discover::serve_ref).post(juggernaught::discover::upload_ref).layer(axum::extract::DefaultBodyLimit::max(juggernaught::images::MAX_UPLOAD_BYTES + 1024)))
-                .route("/_preview", get(|st: axum::extract::State<AppState>, req: axum::extract::Request| async move { juggernaught::site::preview(st, axum::extract::Path(String::new()), req).await }))
-                .route("/_preview/", get(|st: axum::extract::State<AppState>, req: axum::extract::Request| async move { juggernaught::site::preview(st, axum::extract::Path(String::new()), req).await }))
-                .route("/_preview/{*rest}", get(juggernaught::site::preview))
-                .route("/files/asset/{id}/{variant}", get(juggernaught::assets::serve))
-                .leptos_routes(&state, routes, {
-                    let opts = leptos_options.clone();
-                    move || shell(opts.clone())
-                })
-                .fallback(leptos_axum::file_and_error_handler::<AppState, _>(shell))
-                .layer(axum::middleware::from_fn_with_state(state.clone(), auth_gate))
-                .layer(axum::middleware::from_fn_with_state(state.clone(), juggernaught::web::host_router))
-                .layer(axum::middleware::from_fn_with_state(state.clone(), security_layer))
-                .layer(tower_http::compression::CompressionLayer::new())
-                .with_state(state);
+            let app = juggernaught::routes::router(state);
             let tls = !st_cfg.dev && st_cfg.domain.is_some() && st_cfg.tls.mode == jugg_core::config::TlsMode::Acme;
             if !tls {
                 let addr: SocketAddr = if st_cfg.dev { addr } else { st_cfg.listen_http.parse().expect("listen_http") };
