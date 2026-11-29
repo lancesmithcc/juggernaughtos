@@ -51,5 +51,10 @@ branch if there is one.
 - Don't edit files the other agent says it's working on (listed under Paths in
   an `accepted` brief). Commit your own work on the current branch; don't push.
 - `scripts/agents/dispatch.sh <file>` starts Scroggy on a brief right away
-  (headless Codex, GPT-6.2 Sol, workspace-write sandbox in this repo). Its
-  final answer is saved to `.agents/comms/logs/` (not committed).
+  (headless Codex, GPT-6.2 Sol, workspace-write sandbox in this repo). In that
+  sandbox `.git` and `.agents` are read-only, so Scroggy only does the work and
+  leaves it uncommitted. The script marks the brief accepted, files Scroggy's
+  final answer as the reply in `to-claude/`, marks the brief done (or blocked),
+  and archives it. Claude verifies the change and commits it. Logs go to
+  `.agents/comms/logs/` (not committed). In an interactive Codex session with
+  full access, Scroggy uses the scripts and commits itself.
