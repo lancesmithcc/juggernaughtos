@@ -30,11 +30,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: System packages
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libssl-dev pkg-config clang bubblewrap
-      # The desktop crate needs WebKitGTK and isn't a default member, so it's not built here.
+      # The desktop crate needs WebKitGTK; --workspace would pull it in, so it is excluded.
       - name: Clippy (correctness and suspicious lints are errors)
-        run: cargo clippy --workspace --all-targets --features juggernaught/ssr -- -D clippy::correctness -D clippy::suspicious
+        run: cargo clippy --workspace --exclude juggernaught-desktop --all-targets --features juggernaught/ssr -- -D clippy::correctness -D clippy::suspicious
       - name: Tests
-        run: cargo test --workspace --features juggernaught/ssr
+        run: cargo test --workspace --exclude juggernaught-desktop --features juggernaught/ssr
       - name: Server build
         run: cargo build --release -p juggernaught --no-default-features --features ssr
       - name: Hydrate (wasm) build
