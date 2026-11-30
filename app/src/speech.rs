@@ -61,6 +61,14 @@ impl Speech {
         }
     }
 
+    /// Transcribe one utterance (16 kHz mono WAV), waiting for the engine if it's busy.
+    pub async fn transcribe_wav(&self, wav: &[u8]) -> Result<String, String> {
+        let engine = self.engine.as_ref().map_err(Clone::clone)?.clone();
+        check_wav(wav).map_err(str::to_string)?;
+        let _turn = self.gate.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+        engine.transcribe(wav).await
+    }
+
     /// `None` when voice can be used, otherwise why not (shown to the owner).
     pub fn unavailable_reason(&self) -> Option<String> {
         self.engine.as_ref().err().cloned()

@@ -27,6 +27,8 @@ pub mod hosting;
 #[cfg(feature = "ssr")]
 pub mod media;
 #[cfg(feature = "ssr")]
+pub mod haru;
+#[cfg(feature = "ssr")]
 pub mod icon_sets;
 #[cfg(feature = "ssr")]
 pub mod image_sets;

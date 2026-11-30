@@ -63,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/passkey/login/finish", post(passkey_login_finish))
         .route("/auth/logout", post(logout))
         .route("/native/claim", get(crate::native::claim))
+        .route("/native/haru", get(crate::haru::ws))
         .route("/native/voice/transcribe", post(crate::speech::transcribe).layer(axum::extract::DefaultBodyLimit::max(crate::speech::MAX_BYTES)))
         .route("/api/chat/stream/{turn_id}", get(chat_stream))
         .route("/api/chat/turn", post(crate::chat_images::upload).layer(axum::extract::DefaultBodyLimit::max(crate::chat_images::MAX_REQUEST_BYTES)))

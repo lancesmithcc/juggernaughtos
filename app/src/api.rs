@@ -585,6 +585,20 @@ pub async fn reveal_working_folder() -> Result<(), ServerFnError> {
     crate::folder::reveal(&st.site).await.map_err(ServerFnError::new)
 }
 
+/// Haru live voice in the app window: (shown, usable, why not).
+#[server]
+pub async fn haru_status() -> Result<(bool, bool, String), ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    if !crate::native::is_native(&st, &ctx::headers().await) {
+        return Ok((false, false, String::new()));
+    }
+    Ok(match crate::haru::status(&st.cfg) {
+        Ok(()) => (true, true, String::new()),
+        Err(why) => (true, false, why),
+    })
+}
+
 /// Voice input in the chat: shown only in the desktop window (`native`), and
 /// usable there when a local speech-to-text engine was found (`reason` says why not).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

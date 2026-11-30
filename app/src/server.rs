@@ -548,7 +548,15 @@ pub async fn security_layer(State(st): State<AppState>, ConnectInfo(addr): Conne
     // `style-src-attr 'unsafe-inline'` allows only style="" attributes (the UI
     // passes CSS custom properties like --c / --i); <style> elements and
     // stylesheets stay 'self'. The public-site CSP (jugg_web::Csp::PUBLIC) has neither.
-    let connect = if st.cfg.dev { "'self' ws://127.0.0.1:3701 ws://localhost:3701" } else { "'self'" };
+    // The desktop window talks to Haru over a same-origin WebSocket; WebKit wants it named.
+    let port = st.cfg.listen_http.rsplit(':').next().unwrap_or("3700");
+    let connect = if st.cfg.desktop {
+        format!("'self' ws://localhost:{port} ws://127.0.0.1:{port}")
+    } else if st.cfg.dev {
+        "'self' ws://127.0.0.1:3701 ws://localhost:3701".to_string()
+    } else {
+        "'self'".to_string()
+    };
     let csp = format!(
         "default-src 'none'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; \
          font-src 'self'; connect-src {connect}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -586,7 +594,7 @@ pub async fn auth_gate(State(st): State<AppState>, req: Request, next: Next) -> 
     let signed_in = session_user(&st, req.headers()).await.is_some();
     let sign_page = matches!(path, "/login" | "/setup");
     let public = sign_page
-        || matches!(path, "/native/claim" | "/native/voice/transcribe" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
+        || matches!(path, "/native/claim" | "/native/voice/transcribe" | "/native/haru" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
         || ["/auth/", "/pkg/", "/fonts/", "/brand-fonts/", "/api/", "/files/"].iter().any(|p| path.starts_with(p));
     // The desktop app's own window never signs in: it's the owner, on their own Mac
     // (the native cookie can't be had by a browser or a page). Page loads there

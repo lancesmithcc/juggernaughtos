@@ -1749,3 +1749,19 @@ html.hydrated #boot { opacity: 0; visibility: hidden; transition-delay: 900ms; p
 .set-thumbs img, .set-slot { width: 76px; height: 76px; border-radius: var(--r); object-fit: cover; background: var(--surface-sunk); }
 .set-item.s-making .set-slot:first-of-type { animation: breathe 1.4s var(--ease) infinite; }
 .assets-export { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* Haru live voice */
+.haru-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border: 1.5px solid var(--line-strong); border-radius: 999px; background: var(--raised); color: var(--ink); font: 700 13px/1 var(--font); cursor: pointer; }
+.haru-btn.on { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.haru-btn:disabled { opacity: .5; cursor: not-allowed; }
+.haru-panel { display: grid; gap: 10px; margin: 0 0 10px; padding: 12px 14px; border: 2px solid var(--ink); border-radius: var(--r-lg); background: var(--raised); }
+.haru-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.haru-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ink-faint); }
+.haru-dot.live { background: var(--ok); animation: breathe 1.6s var(--ease) infinite; }
+.haru-captions { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 180px; overflow: auto; font-size: 14px; line-height: 1.4; }
+.haru-captions li { display: flex; gap: 8px; }
+.haru-captions .who { flex: none; width: 42px; font-weight: 700; color: var(--ink-soft); }
+.haru-captions li.you .who { color: var(--ink); }
+.haru-ask { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.haru-ask .hint { margin: 0; flex: 1 1 240px; }
+@media (prefers-reduced-motion: reduce) { .haru-dot.live { animation: none; } }

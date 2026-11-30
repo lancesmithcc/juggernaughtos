@@ -143,11 +143,23 @@ pub fn ChatPage() -> impl IntoView {
     // The words last dictated into the draft: a turn sent with them still in it
     // is read back aloud.
     let dictated = StoredValue::new(String::new());
+    // Haru live voice (app window only): (shown, usable, why not).
+    let haru_info = RwSignal::new((false, false, String::new()));
+    let haru = RwSignal::new(HaruState::Off);
+    // What was said, newest last: (the owner?, words).
+    let captions = RwSignal::new(Vec::<(bool, String)>::new());
+    // The owner's words since the last hand-off: what goes to the AI.
+    let asked = RwSignal::new(String::new());
+    // The next reply is read aloud (Haru is muted while it is).
+    let haru_read = StoredValue::new(false);
     Effect::new(move |_| {
         #[cfg(feature = "hydrate")]
         leptos::task::spawn_local(async move {
             if let Ok(s) = crate::api::get_speech_input().await {
                 let _ = speech.try_set(s);
+            }
+            if let Ok(h) = crate::api::haru_status().await {
+                let _ = haru_info.try_set(h);
             }
         });
     });
@@ -156,6 +168,7 @@ pub fn ChatPage() -> impl IntoView {
         {
             crate::client::voice::cancel();
             crate::client::voice::stop_speaking();
+            crate::client::haru::stop();
         }
     });
     let mic_finish = move || {
@@ -267,7 +280,7 @@ pub fn ChatPage() -> impl IntoView {
             attachment_error.set(None);
         }
         // A dictated draft sent as it stands: read the reply aloud when it's done.
-        let read_back = manual && dictated.with_value(|w| !w.is_empty() && text.contains(w.as_str()));
+        let read_back = (manual && dictated.with_value(|w| !w.is_empty() && text.contains(w.as_str()))) || std::mem::take(&mut *haru_read.write_value());
 
         let tweaking = tweak.get_untracked();
         leptos::task::spawn_local(async move {
@@ -330,6 +343,92 @@ pub fn ChatPage() -> impl IntoView {
                 }
             }
         });
+    };
+
+    // Haru: hand the owner's words to the connected AI as an ordinary turn.
+    let hand_off = move || {
+        let words = asked.get_untracked();
+        if words.trim().is_empty() || busy.get_untracked() {
+            return;
+        }
+        asked.set(String::new());
+        haru_read.set_value(true);
+        submit(spoken_request(&words), false);
+    };
+    let haru_toggle = move |_| {
+        #[cfg(feature = "hydrate")]
+        {
+            if haru.get_untracked() != HaruState::Off {
+                crate::client::haru::stop();
+                haru.set(HaruState::Off);
+                return;
+            }
+            captions.set(vec![]);
+            asked.set(String::new());
+            haru.set(HaruState::Starting("Opening the mic…".into()));
+            leptos::task::spawn_local(async move {
+                let started = crate::client::haru::start(move |ev| {
+                    let text = ev["text"].as_str().unwrap_or_default().trim().to_string();
+                    match ev["type"].as_str().unwrap_or_default() {
+                        "status" => haru.set(HaruState::Starting(ev["message"].as_str().unwrap_or("Starting Haru…").to_string())),
+                        "hello" => haru.set(HaruState::Live),
+                        "haru" if !text.is_empty() => captions.update(|c| {
+                            // Haru's words arrive a few at a time: grow its current line.
+                            match c.last_mut() {
+                                Some((false, line)) => {
+                                    line.push(' ');
+                                    line.push_str(&text);
+                                }
+                                _ => c.push((false, text)),
+                            }
+                            let n = c.len();
+                            if n > 8 {
+                                c.drain(..n - 8);
+                            }
+                        }),
+                        "heard" if !text.is_empty() => {
+                            captions.update(|c| {
+                                c.push((true, text.clone()));
+                                let n = c.len();
+                                if n > 8 {
+                                    c.drain(..n - 8);
+                                }
+                            });
+                            if is_go_ahead(&text) {
+                                asked.update(|a| {
+                                    if !a.is_empty() {
+                                        a.push(' ');
+                                    }
+                                    a.push_str(&text);
+                                });
+                                hand_off();
+                            } else {
+                                asked.update(|a| {
+                                    if !a.is_empty() {
+                                        a.push(' ');
+                                    }
+                                    a.push_str(&text);
+                                });
+                            }
+                        }
+                        "error" => {
+                            crate::client::haru::stop();
+                            haru.set(HaruState::Off);
+                            mic_note.set(Some(ev["message"].as_str().unwrap_or("Haru stopped.").to_string()));
+                        }
+                        "closed" => haru.set(HaruState::Off),
+                        _ => {}
+                    }
+                })
+                .await;
+                if let Err(e) = started {
+                    haru.set(HaruState::Off);
+                    if e != "Cancelled" {
+                        mic_note.set(Some(e));
+                    }
+                }
+            });
+        }
     };
 
     // The owner added an image from ChatGPT: let the agent carry on with it.
@@ -404,6 +503,35 @@ pub fn ChatPage() -> impl IntoView {
                         }
                     })}
                 </Suspense>
+                {move || (haru.get() != HaruState::Off).then(|| view! {
+                    <section class="haru-panel" aria-label="Voice conversation with Haru">
+                        <header class="haru-head">
+                            <span class="haru-dot" class:live=move || haru.get() == HaruState::Live aria-hidden="true"></span>
+                            <strong>"Haru"</strong>
+                            <span class="hint">{move || match haru.get() {
+                                HaruState::Starting(m) => m,
+                                _ => "Conversation only: Haru talks things through. Say “go ahead” and your AI does the work.".to_string(),
+                            }}</span>
+                        </header>
+                        <ol class="haru-captions" aria-live="polite">
+                            {move || captions.get().into_iter().map(|(you, words)| view! {
+                                <li class:you=you><span class="who">{if you { "You" } else { "Haru" }}</span>{words}</li>
+                            }).collect_view()}
+                        </ol>
+                        <div class="haru-ask">
+                            <p class="hint">{move || if asked.with(|a| a.trim().is_empty()) {
+                                "What you say is transcribed on this Mac. Your words, not Haru's, go to your AI.".to_string()
+                            } else {
+                                format!("Ready to send: “{}”", asked.get())
+                            }}</p>
+                            <div class="row-actions">
+                                <button type="button" class="btn ghost small" disabled=move || asked.with(|a| a.is_empty()) on:click=move |_| asked.set(String::new())>"Clear"</button>
+                                <button type="button" class="btn primary small" disabled=move || asked.with(|a| a.trim().is_empty()) || busy.get() on:click=move |_| hand_off()>
+                                    <crate::icons::Icon name="send" size=14/>"Ask Juggernaught"</button>
+                            </div>
+                        </div>
+                    </section>
+                })}
                 <form class="composer" class:dragging=move || dragging.get()
                     on:submit=move |ev| { ev.prevent_default(); submit(draft.get_untracked(), true); }
                     on:dragover=move |ev| { ev.prevent_default(); if !sending.get_untracked() { dragging.set(true); } }
@@ -531,6 +659,16 @@ pub fn ChatPage() -> impl IntoView {
                                 </button>
                             </Show>
                         </Show>
+                        <Show when=move || haru_info.with(|h| h.0)>
+                            <button type="button" class="haru-btn" class:on=move || haru.get() != HaruState::Off
+                                aria-pressed=move || (haru.get() != HaruState::Off).to_string()
+                                disabled=move || !haru_info.with(|h| h.1) || mic.get() != Mic::Idle
+                                title=move || haru_info.with(|h| if h.1 { "Talk with Haru: a voice conversation; say “go ahead” and your AI does the work".to_string() } else { h.2.clone() })
+                                on:click=haru_toggle>
+                                <crate::icons::Icon name="phone" size=16/>
+                                {move || if haru.get() == HaruState::Off { "Talk with Haru" } else { "End" }}
+                            </button>
+                        </Show>
                         <span class="composer-status" role="status">{move || {
                             if sending.get() && queued.with(|i| !i.is_empty()) {
                                 return "Uploading images…";
@@ -568,6 +706,30 @@ pub fn ChatPage() -> impl IntoView {
 }
 
 /// Where voice input is: the mic is open only while `Listening`.
+/// Haru live voice in the composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+enum HaruState {
+    Off,
+    /// Opening the mic / loading the model; the words say which.
+    Starting(String),
+    Live,
+}
+
+/// The owner told Haru to hand over: "go ahead", "do it", "send it/that",
+/// "make it happen", or addressing Juggernaught, Claude or Codex by name.
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+fn is_go_ahead(heard: &str) -> bool {
+    let h = heard.to_lowercase();
+    ["go ahead", "do it", "send it", "send that", "make it happen", "get started", "juggernaut", "claude", "codex"].iter().any(|c| h.contains(c))
+}
+
+/// What reaches the AI: the owner's own words from the voice conversation.
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+fn spoken_request(words: &str) -> String {
+    format!("Spoken request (I said this aloud in a voice conversation; transcribed on this Mac, so allow for a misheard word): \"{}\"", words.trim())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
 enum Mic {
@@ -615,7 +777,10 @@ fn read_aloud(reply: &Msg, mic: RwSignal<Mic>) {
         let words = spoken_reply(&reply.text.get_untracked(), waiting > 0);
         mic.set(Mic::Speaking);
         leptos::task::spawn_local(async move {
+            // Haru (if talking) stays quiet while the result is read.
+            crate::client::haru::mute(true);
             crate::client::voice::speak(&words).await;
+            crate::client::haru::mute(false);
             if mic.try_get_untracked() == Some(Mic::Speaking) {
                 let _ = mic.try_set(Mic::Idle);
             }
@@ -977,6 +1142,23 @@ fn Parade(draft: RwSignal<String>) -> impl IntoView {
                 </button>
             }).collect_view()}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod haru_tests {
+    use super::*;
+
+    #[test]
+    fn go_ahead_cues_and_the_request_sent() {
+        for said in ["OK, go ahead", "do it", "send that to Claude", "Juggernaut, make it happen"] {
+            assert!(is_go_ahead(said), "{said}");
+        }
+        for said in ["make it bright green", "who is it for", "I'll think about it"] {
+            assert!(!is_go_ahead(said), "{said}");
+        }
+        let r = spoken_request("  a flyer for Saturday go ahead ");
+        assert!(r.contains("\"a flyer for Saturday go ahead\"") && r.contains("transcribed on this Mac"));
     }
 }
 

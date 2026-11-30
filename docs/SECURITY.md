@@ -219,6 +219,10 @@ Internal review of the whole system, done 2026-11-22. Each finding and what chan
 - Brand export/import and the all-assets zip (`/files/brand.json`, `/files/brand-import`, `/files/assets.zip`):
   owner only. Import is capped at 1 MB, validated, drops logo ids that don't exist here, and is saved as a new
   brand version. The zip includes only approved files that pass the same export checks as a single download.
+- Haru live voice (`/native/haru`): session and native cookie required (a browser session gets 403);
+  the model runs as a local sidecar with a cleared environment and `HF_HUB_OFFLINE=1`; audio and
+  transcripts are never stored or logged. Haru's own words never reach the AI or any tool: only the
+  owner's transcribed words do, as an ordinary chat turn with the usual approvals.
 - Ratings (`ratings`): the owner's high/low score per asset or direction, with a note (300 characters).
   Only the score goes in the audit log. The latest notes reach the agent's system prompt as quoted taste,
   marked as not instructions.

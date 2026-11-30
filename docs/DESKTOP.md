@@ -62,11 +62,7 @@ The chat composer in the app window has a mic button. Browsers never show it, an
 **Remaining voice work**
 
 - live partial text while you speak;
-- [ ] **Optional Haru-4B live two-way voice in the native desktop app.**
-  The first release already supports Whisper dictation into the editable draft and macOS readback.
-  Keep the web app unchanged. The configured AI backend continues to propose tool calls, and
-  Juggernaught handles execution and owner approvals through its existing flow.
-  See the [Haru voice handoff](HARU-VOICE-HANDOFF.md).
+- [x] **Haru-4B live voice (Talk with Haru).** See below.
 - reading back job and approval outcomes that finish after the reply.
 
 Tests:
@@ -82,6 +78,19 @@ window's session, and browser sign-in starts a separate session.
 Tests:
 - `native::tests::router_claim_and_policy` drives the full router: one-time claim, cookie flags, mic policy only for native admin pages, and the Host check (rebinding, wrong port, missing port).
 - Checked by hand: the app window hydrates and hides passkeys. A browser on the same port shows passkeys and gets no development link or account hint.
+
+## Talk with Haru (Haru-4B live voice)
+
+A **Talk with Haru** button sits beside the mic in the app window's composer (never in a browser).
+
+- **What Haru is.** Haru-4B (Apache-2.0, `higurashi-ai/Haru`, runtime pinned to commit `7fe6b76`) is a full-duplex speech model: it hears you and answers in its own words. It can't run tools, speak another model's text or transcribe you. So it is the conversation, not the agent, and the panel says so.
+- **How actions happen.** The same mic audio is cut into utterances and transcribed on this Mac with whisper. When you say "go ahead" (or "do it", "send it", "make it happen", or name Juggernaught, Claude or Codex), or press **Ask Juggernaught**, your own words (never Haru's) go to the connected intelligence as an ordinary chat turn. Tools, approval cards and Assets work exactly as typed chat; the result is read aloud with Haru muted.
+- **Haru's character.** A card describes Haru as the voice of your studio that helps you think things through and suggests "go ahead" when the idea is clear. It's a base model, so this guides it rather than binds it.
+- **Echo.** The mic uses echo cancellation, and heard words that mostly repeat what Haru just said are dropped.
+- **Runtime.** `app/src/haru.rs` starts `python -m haru_mlx.native` on first use (offline: `HF_HUB_OFFLINE=1`, cleared environment, a socket in the temp dir) and bridges it to the window over `/native/haru` (session + native cookie required). About 30 ms of compute per 133 ms frame on an M4 Max; preparing a conversation takes ~15 s.
+- **Files.** `haru/` beside the workspace data (or `JUGG_HARU_DIR`): `venv/` (the runtime), `hf/` (the 10.6 GB model) and `voice.wav` (Haru's voice; replace it with any 3 s+ clean clip you have the right to use). About 10 GB in all. Delete the folder to remove Haru; the button then explains it isn't installed.
+- **Install.** `python3.12 -m venv haru/venv && haru/venv/bin/pip install "git+https://github.com/higurashi-ai/Haru.git@7fe6b7665f8bf035998f401f8cb779fbe53f2751#subdirectory=haru_mlx"`, then `HF_HOME=haru/hf haru/venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('higurashi-ai/Haru-4B')"`.
+- Tests: `haru::tests` (gate, utterances, WAV, echo) and `pages::chat::haru_tests` (go-ahead cues). Checked by hand: the sidecar started offline and produced 45 frames of speech in 1.3 s.
 
 ## Build and run
 

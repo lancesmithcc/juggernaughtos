@@ -32,6 +32,15 @@ mod js {
         #[wasm_bindgen(js_name = stopSpeaking)]
         pub fn stop_speaking();
     }
+    #[wasm_bindgen(module = "/js/haru.js")]
+    extern "C" {
+        #[wasm_bindgen(js_name = haruStart)]
+        pub fn haru_start(on_event: &js_sys::Function) -> js_sys::Promise;
+        #[wasm_bindgen(js_name = haruStop)]
+        pub fn haru_stop();
+        #[wasm_bindgen(js_name = haruMute)]
+        pub fn haru_mute(on: bool);
+    }
     #[wasm_bindgen(module = "/js/handoff.js")]
     extern "C" {
         #[wasm_bindgen(js_name = imageFromEvent)]
@@ -209,6 +218,46 @@ pub fn open_stream(turn_id: &str, on_event: impl Fn(StreamEvent) + 'static) {
     #[cfg(not(feature = "hydrate"))]
     {
         let _ = (turn_id, on_event);
+    }
+}
+
+/// Haru live voice (desktop window only; see js/haru.js and `crate::haru`).
+#[cfg(feature = "hydrate")]
+pub mod haru {
+    use super::js;
+    use wasm_bindgen::prelude::*;
+
+    thread_local! {
+        static EVENTS: std::cell::RefCell<Option<Closure<dyn FnMut(JsValue)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Open the mic and talk with Haru. `on_event` gets each message as JSON.
+    /// `Err` is a sentence for the owner.
+    pub async fn start(mut on_event: impl FnMut(serde_json::Value) + 'static) -> Result<(), String> {
+        let cb = Closure::<dyn FnMut(JsValue)>::new(move |v: JsValue| {
+            let text = js_sys::JSON::stringify(&v).ok().and_then(|s| s.as_string()).unwrap_or_default();
+            if let Ok(v) = serde_json::from_str(&text) {
+                on_event(v);
+            }
+        });
+        let promise = js::haru_start(cb.as_ref().unchecked_ref());
+        EVENTS.with(|t| *t.borrow_mut() = Some(cb));
+        wasm_bindgen_futures::JsFuture::from(promise).await.map(|_| ()).map_err(|e| match e.as_string().as_deref() {
+            Some("NotAllowedError") | Some("SecurityError") => "Microphone access is off. Turn it on for Juggernaught in System Settings › Privacy & Security › Microphone.".into(),
+            Some("NotFoundError") | Some("OverconstrainedError") => "No microphone found. Plug one in and try again.".into(),
+            Some("Cancelled") => "Cancelled".into(),
+            _ => "Couldn't open the microphone.".into(),
+        })
+    }
+
+    pub fn stop() {
+        js::haru_stop();
+        EVENTS.with(|t| t.borrow_mut().take());
+    }
+
+    /// Silence Haru (while a result is read aloud) without ending the conversation.
+    pub fn mute(on: bool) {
+        js::haru_mute(on);
     }
 }
 
