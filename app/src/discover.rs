@@ -42,7 +42,13 @@ async fn ask(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64, we
     }
     let dir = st.cfg.data_dir.join("jobs").join(job);
     std::fs::create_dir_all(&dir).ok()?;
-    let sandbox = crate::server::cli_sandbox(&st.cfg, &dir);
+    let sandbox = match crate::server::cli_sandbox(&st.cfg, &dir) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(job, error = %e, "AI call refused");
+            return None;
+        }
+    };
     let req = jugg_ai::Completion { system, prompt, cwd: &dir, sandbox: sandbox.as_ref(), web };
     let started = std::time::Instant::now();
     let out = match tokio::time::timeout(std::time::Duration::from_secs(secs), provider.complete(req)).await {

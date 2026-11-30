@@ -19,6 +19,7 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use jugg_crypto::{HybridPublicKey, HybridSecretKey, HybridWrapped, Keyring, Signer, StreamOpener, StreamSealer};
+use jugg_db::sqlx::{self, SqlitePool};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -37,6 +38,8 @@ pub enum BackupError {
     Db(String),
     #[error("backup is invalid: {0}")]
     Invalid(String),
+    #[error("offsite copy: {0}")]
+    Offsite(String),
 }
 
 pub type Result<T> = std::result::Result<T, BackupError>;
@@ -68,6 +71,131 @@ pub struct Report {
     pub entries: usize,
     pub bytes: u64,
     pub recovery_escrow: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OffsiteAttempt {
+    pub attempted_at: i64,
+    pub bundle_id: String,
+    pub bundle_created_at: i64,
+    pub bundle_age_secs: i64,
+    /// None until rclone returns and its result is recorded.
+    pub ok: Option<bool>,
+    pub error: Option<String>,
+}
+
+impl OffsiteAttempt {
+    pub fn current_bundle_age_secs(&self) -> i64 {
+        age_secs(jugg_core::now_unix(), self.bundle_created_at)
+    }
+}
+
+fn age_secs(now: i64, created_at: i64) -> i64 {
+    now.saturating_sub(created_at).max(0)
+}
+
+/// Read the latest offsite attempt. A database predating the migration
+/// has no recorded attempts.
+pub async fn latest_offsite_attempt(pool: &SqlitePool) -> Result<Option<OffsiteAttempt>> {
+    let migrated: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+         WHERE type = 'table' AND name = 'backup_offsite_attempts')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| BackupError::Db(e.to_string()))?;
+    if !migrated {
+        return Ok(None);
+    }
+    let row = sqlx::query_as(
+        "SELECT attempted_at, bundle_id, bundle_created_at, bundle_age_secs, ok, error
+         FROM backup_offsite_attempts ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| BackupError::Db(e.to_string()))?;
+    Ok(row.map(|(attempted_at, bundle_id, bundle_created_at, bundle_age_secs, ok, error)| {
+        OffsiteAttempt { attempted_at, bundle_id, bundle_created_at, bundle_age_secs, ok, error }
+    }))
+}
+
+/// Hold this file open through snapshot, offsite copy and local retention.
+/// The OS releases the lock if the backup process exits early.
+#[cfg(unix)]
+pub fn lock_backup(data_dir: &Path) -> Result<File> {
+    use rustix::fs::{flock, FlockOperation};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(data_dir.join(".backup.lock"))?;
+    flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(std::io::Error::from)?;
+    Ok(lock)
+}
+
+/// Complete a newly created backup while holding the workspace backup lock.
+/// With offsite enabled, local retention requires a successful recorded copy.
+pub async fn finish_backup(
+    pool: &SqlitePool,
+    report: &Report,
+    config: &jugg_core::config::BackupConfig,
+) -> Result<Vec<PathBuf>> {
+    if let Some(remote) = &config.rclone_remote {
+        let attempted_at = jugg_core::now_unix();
+        let attempt_id = sqlx::query(
+            "INSERT INTO backup_offsite_attempts
+             (attempted_at, bundle_id, bundle_created_at, bundle_age_secs)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(attempted_at)
+        .bind(&report.id)
+        .bind(report.created_at)
+        .bind(age_secs(attempted_at, report.created_at))
+        .execute(pool)
+        .await
+        .map_err(|e| BackupError::Db(e.to_string()))?
+        .last_insert_rowid();
+        let error = match std::process::Command::new("rclone")
+            .args(["copy", "--immutable", "--"])
+            .arg(&report.file)
+            .arg(remote)
+            .status()
+        {
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(format!("rclone exited with {status}")),
+            Err(err) => Some(format!("could not run rclone: {err}")),
+        };
+        sqlx::query(
+            "UPDATE backup_offsite_attempts SET ok = ?, error = ? WHERE id = ?",
+        )
+        .bind(error.is_none())
+        .bind(&error)
+        .bind(attempt_id)
+        .execute(pool)
+        .await
+        .map_err(|e| BackupError::Db(e.to_string()))?;
+        if let Some(error) = error {
+            return Err(BackupError::Offsite(error));
+        }
+    }
+    // The just-created bundle is newest even when IDs share a timestamp.
+    let retain = (config.keep > 0).then_some(report.file.as_path());
+    prune_older(&config.dir, config.keep, retain)
+}
+
+/// Open a snapshot or existing database without creating or migrating it.
+pub async fn open_read_only_db(path: &Path) -> Result<SqlitePool> {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(|e| BackupError::Db(e.to_string()))
 }
 
 /// What goes into a backup: (path inside archive, file on disk).
@@ -374,10 +502,55 @@ pub fn escrowed_keks(header: &Header, sk: &HybridSecretKey) -> Result<Vec<(u8, [
         .collect()
 }
 
-/// Keep the newest `keep` backups in `dir`.
-pub fn prune(dir: &Path, keep: usize) -> Result<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "jbk")).collect();
+/// Restore the published release pointers omitted by `collect`, which skips
+/// symlinks. Only link to releases present in the authenticated extraction.
+#[cfg(unix)]
+pub async fn restore_site_links(stage: &Path) -> Result<()> {
+    let pool = open_read_only_db(&stage.join("db/juggernaught.db")).await?;
+    let multisite: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('site_deploys') WHERE name = 'site_id')",
+    )
+    .fetch_one(&pool)
+    .await
+    .map_err(|e| BackupError::Db(e.to_string()))?;
+    let live: Vec<(String, String)> = sqlx::query_as(if multisite {
+        "SELECT site_id, id FROM site_deploys WHERE status = 'live' ORDER BY live_at DESC, id DESC"
+    } else {
+        "SELECT 'main', id FROM site_deploys WHERE status = 'live' ORDER BY live_at DESC, id DESC"
+    })
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| BackupError::Db(e.to_string()))?;
+    pool.close().await;
+
+    for (site, release) in live {
+        for name in [&site, &release] {
+            if Path::new(name).file_name() != Some(name.as_ref()) {
+                return Err(BackupError::Invalid("invalid site or release ID".into()));
+            }
+        }
+        let root = if site == "main" {
+            stage.join("site")
+        } else {
+            stage.join("sites").join(&site)
+        };
+        let target = Path::new("releases").join(&release);
+        let current = root.join("current");
+        if root.join(&target).is_dir() {
+            if !current.exists() {
+                std::os::unix::fs::symlink(target, current)?;
+            }
+        } else {
+            tracing::warn!(site, release, "published release missing from backup");
+        }
+    }
+    Ok(())
+}
+
+fn prune_older(dir: &Path, keep: usize, retain: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "jbk") && Some(p.as_path()) != retain).collect();
     files.sort();
+    let keep = keep - usize::from(retain.is_some());
     let remove = files.len().saturating_sub(keep);
     let gone: Vec<PathBuf> = files.into_iter().take(remove).collect();
     for p in &gone {
@@ -419,6 +592,22 @@ impl RecoveryKeyFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_lock_releases_when_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock_backup(dir.path()).unwrap();
+        assert!(lock_backup(dir.path()).is_err());
+        drop(lock);
+        assert!(lock_backup(dir.path()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn offsite_status_before_migration_is_empty() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        assert!(latest_offsite_attempt(&pool).await.unwrap().is_none());
+    }
 
     #[test]
     fn create_verify_restore_and_tamper() {

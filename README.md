@@ -1,20 +1,38 @@
 # Juggernaught OS
 
-An all-in-one, AI-run business system you install on a VPS or a spare computer.
-It builds and hosts your website, makes your brand assets (logos, social posts,
-videos, email signatures, business cards, posters, PDFs, icons, textures), keeps
-everything on-brand, and secures, patches and backs itself up.
+Juggernaught OS is an AI workspace for your brand, content and website. Run it
+as a native macOS app or install it on a Linux server. It makes brand assets,
+including logos, social posts, videos, print files and images. On Linux, the
+Steward monitors, patches and backs up the server.
 
 Rust everywhere: Leptos (SSR + hydrate) admin, Axum server, SQLite (WAL),
 aws-lc-rs post-quantum crypto. Intelligence comes from your own Claude Code or
 Codex subscription, or an OpenRouter key.
 
+- [Desktop app](docs/DESKTOP.md) for setup, packaging and voice input
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system shape, crates, data, AI, roadmap
 - [docs/SECURITY.md](docs/SECURITY.md): PQ crypto, passwordless auth, the Steward
 - [docs/WEB_STANDARDS.md](docs/WEB_STANDARDS.md): how sites are built, rules, overrides
 - [tools.lock.toml](tools.lock.toml): pinned creative suite
 
+## Run the macOS desktop app
+
+With `cargo-leptos` installed, build the web assets and run the native shell
+from the checkout.
+
+```bash
+cargo leptos build
+cargo run -p juggernaught-desktop
+```
+
+The app window opens signed in as the local owner. A new workspace goes directly
+to brand discovery. A browser on the same Mac still requires its own sign-in.
+Open **Settings → Security, backups and the activity log** to reach the Security
+page. For workspace paths and packaging, see the [desktop guide](docs/DESKTOP.md#build-and-run).
+
 ## Run it (development)
+
+To develop the browser workspace, run the web server from the checkout.
 
 ```bash
 cargo install cargo-leptos --locked
@@ -25,11 +43,16 @@ cargo leptos serve
 ```
 
 Open http://localhost:3700 (use `localhost`, not `127.0.0.1`: passkeys need a domain).
-The first visit opens the setup wizard. Dev data lives in `./.jugg-dev` (delete it to
-start over). Without SMTP, magic links are printed in the server log.
+The first browser visit to a new workspace opens the setup wizard. Dev data
+lives in `./.jugg-dev` by default. Set `JUGG_DEV_ROOT` to a separate directory
+to try a fresh workspace. Without SMTP, browser development prints magic links
+in the server log.
+
+Run the default application and library tests from the checkout. The desktop
+crate builds separately because it requires a GUI toolkit.
 
 ```bash
-cargo test --workspace
+cargo test
 ```
 
 ```bash
@@ -57,13 +80,11 @@ juggernaught owner set-email you@example.com
 
 ## Go live
 
-**Go live** in the sidebar puts the workspace and website online at your own domain, step by step.
-It does the technical parts itself and stops only for what's yours to do: making a free Cloudflare
-account, buying the domain (on Cloudflare's own page; Juggernaught never pays for anything), creating
-one API token from a pre-filled link, and changing nameservers at your registrar. It checks in the
-background, carries on by itself, and emails you when something moves (if mail is set up). You can
-also just ask in chat ("put my site online"). Choosing a VPS (set up over SSH) or this computer as a
-home server (Cloudflare Tunnel) comes in the next update.
+Open **Go live** to publish your public website and connect its domain. From the
+desktop app, publish to a separate host, such as a VPS or an existing host that
+accepts SSH uploads. A Linux server running Juggernaught can also serve the
+website itself. Go live shows the Cloudflare or registrar steps that need the
+owner's action. You can also ask in chat to put the site online.
 
 ## Install on a server
 
@@ -80,7 +101,8 @@ sudo bash install.sh --domain example.com --email you@example.com
 
 Behind a tunnel (Cloudflare Tunnel, Tailscale Funnel, a reverse proxy) use `--tls proxy`, and the app
 listens on `127.0.0.1:8080`. `--ssh-allow 100.64.0.0/10` limits SSH to your tailnet. The installer
-prints a one-time setup link and the command for the owner's offline recovery key.
+prints a one-time setup link and the command to create the offline backup
+recovery key used for restoring to another machine.
 
 Build a release tarball yourself (needs Docker):
 
@@ -94,8 +116,10 @@ scripts/smoke-linux.sh
 
 ## Security operations
 
-Seal the encryption and signing keys into systemd credentials (TPM2-bound when the machine has
-one) after creating the owner's recovery key:
+On Linux, create the offline backup recovery key before sealing the server's
+encryption and signing keys into systemd credentials. Sealing uses TPM2 when
+available. Store the private recovery key off the server. Sign-in recovery
+codes serve a separate purpose. See [Security and backups](docs/SECURITY.md#6-backups).
 
 ```bash
 sudo juggernaught keys seal
@@ -130,11 +154,11 @@ sudo juggernaught tools status
 sudo juggernaught tools install --all
 ```
 
-Built in (always available, no API keys): logo concepts and the full logo set, brand guidelines
-PDF, social posts at every platform size, business cards (print-ready PDF), email signatures,
-logo vectorizing, brand guide, CSS brand check. Photo-style images, textures and icons are made with
-GPT Image in your own ChatGPT plan. Sign Codex in with your ChatGPT account once and ask in chat:
-the image is made in the background and shows up in the chat and Assets by itself.
+Built-in tools cover brand guides, social layouts, print-ready business cards,
+email signatures, logo vectorizing and CSS brand checks. Brand discovery draws
+logos with GPT Image and needs a usable image-generation route. Photo-style
+images, textures and icons can use the configured image route. With Codex image
+generation connected, an image made in the background appears in chat and Assets.
 
 ```bash
 juggernaught connect codex-images

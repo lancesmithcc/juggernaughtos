@@ -544,7 +544,8 @@ pub fn AssetsPanel() -> impl IntoView {
     view! {
         <section class="panel">
             <crate::pages::panels::SectionPlate no="2" title="Assets" lede="Everything we've made. Each piece is checked against your brand first; approve it to make it final."/>
-            <p class="assets-export"><a class="btn ghost small" download="" rel="external" href="/files/assets.zip" title="Every approved file, a folder per kind, with brand.json"><crate::icons::Icon name="download" size=14/>"Download everything (.zip)"</a></p>
+            <p class="assets-export"><a class="btn primary small" href="/image-sets"><crate::icons::Icon name="image" size=14/>"Plan an image set"</a>
+                <a class="btn ghost small" download="" rel="external" href="/files/assets.zip" title="Every approved file, a folder per kind, with brand.json"><crate::icons::Icon name="download" size=14/>"Download everything (.zip)"</a></p>
             <Suspense fallback=|| ()>
                 {move || Suspend::new(async move {
                     let running = jobs.await.unwrap_or_default();

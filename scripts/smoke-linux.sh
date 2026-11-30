@@ -10,7 +10,7 @@ docker run --rm --cap-add NET_ADMIN -v "$PWD/dist":/dist:ro -v "$PWD/install.sh"
   ok()   { printf "\033[32mPASS\033[0m %s\n" "$*"; }
   fail() { printf "\033[31mFAIL\033[0m %s\n" "$*"; exit 1; }
   apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates iproute2 util-linux systemd >/dev/null
-  JUGG_SKIP_TOOLS=1 bash /install.sh --tls proxy --tarball /dist/'"$(basename "$TARBALL")"' --no-systemd --no-ssh-hardening --yes
+  JUGG_SKIP_TOOLS=1 bash /install.sh --dev-unsigned --tls proxy --tarball /dist/'"$(basename "$TARBALL")"' --no-systemd --no-ssh-hardening --yes
   C=/etc/juggernaught/juggernaught.toml
   sed -i "s/^listen_http = .*/listen_http = \"0.0.0.0:8080\"/" $C
   id jugg >/dev/null && id jugg-steward >/dev/null && ok "service users created" || fail "service users created"

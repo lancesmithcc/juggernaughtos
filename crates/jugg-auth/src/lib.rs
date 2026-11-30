@@ -48,6 +48,12 @@ pub fn normalise_email(email: &str) -> String {
 
 /// Create a user (first-run wizard creates the owner).
 pub async fn create_user(pool: &sqlx::SqlitePool, ring: &jugg_crypto::Keyring, email: &str, role: jugg_core::Role) -> Result<String> {
+    let mut conn = pool.acquire().await?;
+    insert_user(&mut conn, ring, email, role).await
+}
+
+/// [`create_user`] on a connection the caller controls (inside a transaction).
+pub async fn insert_user(conn: &mut sqlx::SqliteConnection, ring: &jugg_crypto::Keyring, email: &str, role: jugg_core::Role) -> Result<String> {
     let id = jugg_core::new_id();
     let email = normalise_email(email);
     let bidx = jugg_crypto::blind_index(ring, email.as_bytes())?;
@@ -63,7 +69,7 @@ pub async fn create_user(pool: &sqlx::SqlitePool, ring: &jugg_crypto::Keyring, e
         .bind(bidx)
         .bind(role)
         .bind(jugg_core::now_unix())
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     Ok(id)
 }

@@ -1114,6 +1114,14 @@ pub async fn list_jobs() -> Result<Vec<JobView>, ServerFnError> {
 
 // ---------------------------------------------------------------- website + approvals
 
+/// Stop a running chat reply. What it wrote and made so far is kept.
+#[server]
+pub async fn cancel_turn(turn: String) -> Result<(), ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::server::cancel_turn(&st, &user, &turn).await.map_err(ServerFnError::new)
+}
+
 #[server]
 pub async fn decide_approval(id: String, approve: bool) -> Result<ApprovalView, ServerFnError> {
     let st = ctx::state()?;
@@ -1735,6 +1743,125 @@ pub async fn set_discovery_mark_mode(id: String, mode: String) -> Result<Discove
     let st = ctx::state()?;
     let user = ctx::user(&st).await?;
     crate::discover::set_mode(&st, &user, &id, &mode).await.map_err(ServerFnError::new)
+}
+
+/// A Brand Image Set's brief: where the images go, what they show, the look.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ImageSetBrief {
+    #[serde(default)]
+    pub uses: Vec<String>,
+    #[serde(default)]
+    pub subjects: String,
+    #[serde(default)]
+    pub graphics: String,
+    /// The visual direction (suggested from the brand, editable).
+    #[serde(default)]
+    pub direction: String,
+}
+
+/// One entry on a set's list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ImageSetItemView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub position: i64,
+    /// photo | illustration | graphic | texture
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub subject: String,
+    /// square | landscape | portrait
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub quantity: i64,
+    /// planned | queued | making | done | failed
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub note: String,
+    /// Asset ids made for this entry.
+    #[serde(default)]
+    pub assets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ImageSetView {
+    pub id: String,
+    pub title: String,
+    /// draft | running | paused | done
+    pub status: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub resume_at: Option<i64>,
+    pub brief: ImageSetBrief,
+    pub items: Vec<ImageSetItemView>,
+}
+
+/// The visual direction the brand sets for imagery (to start a set's brief).
+#[server]
+pub async fn image_set_direction() -> Result<String, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    let brand = st.brand.read().await.clone();
+    Ok(crate::image_sets::direction(&brand))
+}
+
+/// (id, title, status) of recent sets.
+#[server]
+pub async fn list_image_sets() -> Result<Vec<(String, String, String)>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    Ok(crate::image_sets::list(&st, &user).await)
+}
+
+#[server]
+pub async fn create_image_set(brief: ImageSetBrief) -> Result<ImageSetView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::image_sets::create(&st, &user, brief).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn get_image_set(id: String) -> Result<ImageSetView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::user(&st).await?;
+    crate::image_sets::get(&st, &user, &id).await.map_err(ServerFnError::new)
+}
+
+/// Replace the list before approval (items as JSON, so empty fields survive the form encoding).
+#[server]
+pub async fn save_image_set_items(id: String, items_json: String) -> Result<ImageSetView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    let items: Vec<ImageSetItemView> = serde_json::from_str(&items_json).map_err(|e| ServerFnError::new(e.to_string()))?;
+    crate::image_sets::save_items(&st, &user, &id, items).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn approve_image_set(id: String) -> Result<ImageSetView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::image_sets::approve(&st, &user, &id).await.map_err(ServerFnError::new)
+}
+
+/// Make (or retry, or add a variation of) one entry on its own.
+#[server]
+pub async fn generate_image_set_item(item: String) -> Result<ImageSetView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::image_sets::generate_item(&st, &user, &item).await.map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn pause_image_set(id: String, pause: bool) -> Result<ImageSetView, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::image_sets::set_paused(&st, &user, &id, pause).await.map_err(ServerFnError::new)
 }
 
 /// One icon in a set: its name, what it shows, and its picture (a data URL of a standalone SVG in the brand colours).

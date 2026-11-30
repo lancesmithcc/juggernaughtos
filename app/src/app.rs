@@ -159,6 +159,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("security") view=SecurityPanel/>
                     <Route path=path!("settings") view=SettingsPanel/>
                     <Route path=path!("go-live") view=crate::pages::golive::GoLivePage/>
+                    <Route path=path!("image-sets") view=crate::pages::image_sets::ImageSetsPage/>
                 </ParentRoute>
             </Routes>
         </Router>

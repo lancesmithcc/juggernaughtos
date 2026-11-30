@@ -98,6 +98,17 @@ async fn cooldown(env: &SiteEnv, backend: &str) -> Result<Option<(i64, String)>,
     sqlx::query_as("SELECT until_at, reason FROM image_cooldowns WHERE backend = ?").bind(backend).fetch_optional(&env.pool).await.map_err(|e| format!("image pacing unavailable: {e}"))
 }
 
+/// An engine's cooldown still in force: (until, why). `engine` is what
+/// [`auto_engine`] returns (codex | openai | openrouter).
+pub async fn cooldown_for(env: &SiteEnv, engine: &str) -> Option<(i64, String)> {
+    let backend = match engine {
+        "openai" => API,
+        "openrouter" => OPENROUTER,
+        _ => CODEX,
+    };
+    cooldown(env, backend).await.ok().flatten().filter(|(until, _)| *until > jugg_core::now_unix())
+}
+
 /// Wait for a slot, or explain when the next one opens.
 async fn slot(env: &SiteEnv, backend: &str, limits: &Limits) -> Result<(), String> {
     loop {
@@ -123,11 +134,20 @@ fn shape_hint(shape: &str) -> &'static str {
     }
 }
 
-/// Make one image through the OpenAI Images API with the owner's saved key.
-pub async fn generate_api(env: &SiteEnv, prompt: &str, shape: &str) -> Result<Vec<u8>, String> {
+/// Make one image through the OpenAI Images API with the owner's saved key. With
+/// reference images (a discovery's design references, the current logo for a tweak)
+/// it goes through the edits endpoint, so the model sees them as Codex does.
+pub async fn generate_api(env: &SiteEnv, prompt: &str, shape: &str, refs: &[std::path::PathBuf]) -> Result<Vec<u8>, String> {
     let (key, model) = crate::studio::image_key(env).await.ok_or("no OpenAI API key is saved (Settings → Image generation)")?;
-    paced(env, API, &API_LIMITS, run_api(&key, &model, prompt, shape)).await
+    let images: Vec<Vec<u8>> = refs.iter().take(MAX_API_REFS).filter_map(|p| std::fs::read(p).ok()).collect();
+    paced(env, API, &API_LIMITS, run_api(&key, &model, prompt, shape, images)).await
 }
+
+/// Most reference images sent with one API request.
+const MAX_API_REFS: usize = 6;
+
+/// What the model is told about attached references (style, never copying).
+pub const REFS_NOTE: &str = "The attached images are the owner's design references. Draw in their style (colour, line, lettering, mood); never copy their artwork, text or characters.";
 
 /// Wait for a slot, record the attempt, run it, record the outcome.
 async fn paced(env: &SiteEnv, backend: &str, limits: &Limits, make: impl std::future::Future<Output = Result<Vec<u8>, String>>) -> Result<Vec<u8>, String> {
@@ -159,17 +179,29 @@ fn to_png(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out.into_inner())
 }
 
-async fn run_api(key: &str, model: &str, prompt: &str, shape: &str) -> Result<Vec<u8>, String> {
+async fn run_api(key: &str, model: &str, prompt: &str, shape: &str, refs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
     let size = match shape {
         "landscape" => "1536x1024",
         "portrait" => "1024x1536",
         _ => "1024x1024",
     };
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(180)).build().map_err(|e| e.to_string())?;
-    let resp: Value = http
-        .post("https://api.openai.com/v1/images/generations")
+    let request = if refs.is_empty() {
+        http.post("https://api.openai.com/v1/images/generations").json(&json!({ "model": model, "prompt": prompt, "size": size, "n": 1 }))
+    } else {
+        let mut form = reqwest::multipart::Form::new()
+            .text("model", model.to_string())
+            .text("prompt", format!("{REFS_NOTE}\n\n{prompt}"))
+            .text("size", size)
+            .text("n", "1");
+        for (i, bytes) in refs.into_iter().enumerate() {
+            let part = reqwest::multipart::Part::bytes(bytes).file_name(format!("reference-{}.png", i + 1)).mime_str("image/png").map_err(|e| e.to_string())?;
+            form = form.part("image[]", part);
+        }
+        http.post("https://api.openai.com/v1/images/edits").multipart(form)
+    };
+    let resp: Value = request
         .bearer_auth(key)
-        .json(&json!({ "model": model, "prompt": prompt, "size": size, "n": 1 }))
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -199,13 +231,13 @@ fn codex_home(cfg: &jugg_core::Config) -> std::path::PathBuf {
 
 /// `codex …` as the agent user: inside the sandbox on Linux servers, with the
 /// agent's own HOME elsewhere in production, and as-is in development.
-fn codex_command(cfg: &jugg_core::Config, cwd: &std::path::Path) -> tokio::process::Command {
-    let sandbox = crate::server::cli_sandbox(cfg, cwd);
+fn codex_command(cfg: &jugg_core::Config, cwd: &std::path::Path) -> Result<tokio::process::Command, String> {
+    let sandbox = crate::server::cli_sandbox(cfg, cwd)?;
     let mut c = jugg_ai::cli::cli_command("codex", sandbox.as_ref(), cwd);
     if sandbox.is_none() && !cfg.dev {
         c.env("HOME", crate::server::agent_home(cfg));
     }
-    c
+    Ok(c)
 }
 
 /// Should `codex login` use a device code (shown here, entered on chatgpt.com from
@@ -241,7 +273,8 @@ pub async fn codex_ready(cfg: &jugg_core::Config) -> bool {
     }
     let dir = cfg.data_dir.join("jobs");
     let _ = std::fs::create_dir_all(&dir);
-    let mut c = codex_command(cfg, &dir);
+    // Without the isolation Codex needs, it isn't "ready": nothing starts unconfined.
+    let Ok(mut c) = codex_command(cfg, &dir) else { return false };
     c.args(["login", "status"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
     let ok = match tokio::time::timeout(std::time::Duration::from_secs(20), c.output()).await {
         Ok(Ok(o)) => o.status.success() && {
@@ -296,7 +329,7 @@ async fn generate_codex(st: &AppState, prompt: &str, conversation: &str, handoff
     // Brand discovery logos see the owner's design references.
     let refs = crate::discover::ref_files_for(st, conversation).await;
     let run = async {
-        let mut c = codex_command(&st.cfg, &job);
+        let mut c = codex_command(&st.cfg, &job)?;
         c.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--enable", "image_generation"]);
         for r in &refs {
             c.arg(format!("--image={}", r.display()));
@@ -439,6 +472,10 @@ pub async fn start_codex(st: &AppState, id: &str) -> Result<(), String> {
 /// Which engine makes images without the owner lifting a finger, if any: the one
 /// chosen in Settings when it's ready, else Codex when signed in.
 pub async fn auto_engine(st: &AppState) -> Option<&'static str> {
+    // Tests never reach a real engine (this Mac's Codex login would spend the owner's plan).
+    if cfg!(test) {
+        return None;
+    }
     let chosen = crate::media::settings(&st.site).await.image_engine;
     match chosen.as_str() {
         "openrouter" if crate::media::openrouter_key(&st.site).await.is_some() => Some("openrouter"),
@@ -473,7 +510,7 @@ async fn start_api(st: &AppState, id: &str, engine: &'static str) -> Result<(), 
     tokio::spawn(async move {
         let made = match engine {
             "openrouter" => paced(&st.site, OPENROUTER, &API_LIMITS, crate::media::openrouter_image(&st.site, &prompt, &shape)).await,
-            _ => generate_api(&st.site, &prompt, &shape).await,
+            _ => generate_api(&st.site, &prompt, &shape, &crate::discover::ref_files_for(&st, &conversation).await).await,
         };
         let source = match engine {
             "openrouter" => crate::provenance::Source::generated("OpenRouter", Some(crate::media::settings(&st.site).await.openrouter_image_model).filter(|m| !m.is_empty())),
@@ -785,7 +822,8 @@ pub async fn make_with_api(st: &AppState, user: &str, id: &str) -> Result<crate:
     if status != "waiting" {
         return Err("An image was already added for this request.".into());
     }
-    let png = generate_api(&st.site, &prompt, &shape).await?;
+    let conversation: String = sqlx::query_scalar("SELECT conversation_id FROM image_handoffs WHERE id = ?").bind(id).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.unwrap_or_default();
+    let png = generate_api(&st.site, &prompt, &shape, &crate::discover::ref_files_for(st, &conversation).await).await?;
     let model = crate::studio::image_key(&st.site).await.map(|(_, m)| m);
     attach(st, user, id, &png, crate::provenance::Source::generated("OpenAI API", model)).await
 }

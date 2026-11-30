@@ -799,6 +799,9 @@ impl jugg_tools::ApprovalSink for DbApprovals {
     }
 }
 
+/// How long a pending approval stays open.
+pub const APPROVAL_TTL_SECS: i64 = 24 * 3600;
+
 pub async fn approvals_since(st: &AppState, conversation: &str, since: i64) -> Vec<crate::api::ApprovalView> {
     let rows: Vec<(String, String, String, String)> =
         sqlx::query_as("SELECT id, summary, status, payload_json FROM approvals WHERE status = 'pending' AND requested_at >= ? ORDER BY requested_at").bind(since).fetch_all(&st.pool).await.unwrap_or_default();
@@ -810,10 +813,15 @@ pub async fn approvals_since(st: &AppState, conversation: &str, since: i64) -> V
 
 /// The owner clicked Approve / Decline on a pending action.
 pub async fn decide_approval(st: &AppState, user: &str, id: &str, approve: bool) -> Result<crate::api::ApprovalView, String> {
-    let row: Option<(String, String)> = sqlx::query_as("SELECT summary, payload_json FROM approvals WHERE id = ? AND status = 'pending'").bind(id).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?;
-    let (summary, payload) = row.ok_or("This request was already decided or has expired.")?;
+    let row: Option<(String, String, i64)> = sqlx::query_as("SELECT summary, payload_json, requested_at FROM approvals WHERE id = ? AND status = 'pending'").bind(id).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?;
+    let (summary, payload, requested) = row.ok_or("This request was already decided or has expired.")?;
     let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
     let now = jugg_core::now_unix();
+    // An approval is for this exact request, now-ish: an old one is closed, not run.
+    if now - requested > APPROVAL_TTL_SECS {
+        let _ = sqlx::query("UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'").bind(now).bind(id).execute(&st.pool).await;
+        return Err("This request is more than a day old, so it has expired. Ask again in chat if you still want it.".into());
+    }
     if !approve {
         sqlx::query("UPDATE approvals SET status = 'rejected', decided_at = ?, decided_by = ? WHERE id = ?").bind(now).bind(user).bind(id).execute(&st.pool).await.map_err(|e| e.to_string())?;
         return Ok(crate::api::ApprovalView { id: id.into(), summary, status: "rejected".into(), result: Some("Declined. Nothing was changed.".into()) });

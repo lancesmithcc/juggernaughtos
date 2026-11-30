@@ -4,6 +4,7 @@ pub mod chat;
 pub mod copy;
 pub mod discover;
 pub mod golive;
+pub mod image_sets;
 pub mod login;
 pub mod panels;
 pub mod portable;

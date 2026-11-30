@@ -113,6 +113,8 @@ pub fn ChatPage() -> impl IntoView {
     });
     let conversation = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    // The turn running now, so the owner can stop it.
+    let current_turn = RwSignal::new(None::<String>);
     let next_id = StoredValue::new(0usize);
     let added = RwSignal::new(None::<String>);
     provide_context(HandoffAdded(added));
@@ -295,6 +297,7 @@ pub fn ChatPage() -> impl IntoView {
                     let reply = Msg::new(id + 1, false, String::new());
                     messages.update(|m| m.extend([message, reply.clone()]));
                     conversation.set(Some(ticket.conversation_id));
+                    current_turn.set(Some(ticket.turn_id.clone()));
                     crate::client::open_stream(&ticket.turn_id, move |ev| match ev {
                         StreamEvent::TextDelta { text } => reply.text.update(|t| t.push_str(&text)),
                         StreamEvent::ToolStarted { name } => reply.live.set(Some(format!("Using {}…", name.replace('_', " ")))),
@@ -310,6 +313,7 @@ pub fn ChatPage() -> impl IntoView {
                             reply.streaming.set(false);
                             reply.live.set(None);
                             busy.set(false);
+                            current_turn.set(None);
                             if read_back {
                                 read_aloud(&reply, mic);
                             }
@@ -542,8 +546,17 @@ pub fn ChatPage() -> impl IntoView {
                         <Show when=move || mic.get() == Mic::Listening>
                             <span class="mic-clock" aria-hidden="true">{move || clock(mic_secs.get())}</span>
                         </Show>
-                        <button type="submit" class="send" aria-label="Send"
-                            disabled=move || busy.get() || (draft.with(|d| d.trim().is_empty()) && queued.with(|i| i.is_empty()))><crate::icons::Icon name="send" size=20/></button>
+                        {move || match current_turn.get().filter(|_| busy.get()) {
+                            Some(turn) => view! {
+                                <button type="button" class="send stop" aria-label="Stop the reply" title="Stop: what's written and made so far is kept"
+                                    on:click=move |_| { let t = turn.clone(); leptos::task::spawn_local(async move { let _ = crate::api::cancel_turn(t).await; }); }>
+                                    <crate::icons::Icon name="stop" size=18/></button>
+                            }.into_any(),
+                            None => view! {
+                                <button type="submit" class="send" aria-label="Send"
+                                    disabled=move || busy.get() || (draft.with(|d| d.trim().is_empty()) && queued.with(|i| i.is_empty()))><crate::icons::Icon name="send" size=20/></button>
+                            }.into_any(),
+                        }}
                     </div>
                 </form>
                 {move || attachment_error.get().map(|error| view! { <p class="composer-error" role="alert">{error}</p> })}

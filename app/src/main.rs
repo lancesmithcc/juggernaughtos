@@ -134,6 +134,8 @@ async fn main() {
     enum BackupCmd {
         /// Back up the database, assets, site and config now.
         Create,
+        /// Show the latest offsite copy status and bundle age.
+        Status,
         /// Decrypt the newest backup with this box's key and check every file + the database.
         Test {
             file: Option<std::path::PathBuf>,
@@ -318,6 +320,40 @@ async fn main() {
             }
             return;
         }
+        Some(Cmd::Backup { cmd: BackupCmd::Status }) => {
+            let result = async {
+                let path = cfg.db_path();
+                if !path.try_exists()? {
+                    return Ok(None);
+                }
+                let pool = jugg_backup::open_read_only_db(&path).await?;
+                jugg_backup::latest_offsite_attempt(&pool).await
+            }.await;
+            match result {
+                Ok(attempt) => {
+                    let status = if cfg.backup.rclone_remote.is_none() {
+                        "not configured"
+                    } else {
+                        match attempt.as_ref().map(|record| record.ok) {
+                            Some(Some(true)) => "ok",
+                            Some(Some(false)) => "failed",
+                            Some(None) => "unconfirmed",
+                            None => "never attempted",
+                        }
+                    };
+                    println!("{}", serde_json::json!({
+                        "offsite": status,
+                        "current_bundle_age_secs": attempt.as_ref().map(jugg_backup::OffsiteAttempt::current_bundle_age_secs),
+                        "last_attempt": attempt,
+                    }));
+                }
+                Err(e) => {
+                    eprintln!("backup status: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         Some(Cmd::Backup { cmd: BackupCmd::InitRecovery { out } }) => {
             let (file, public) = jugg_backup::new_recovery_key().expect("keygen");
             let json = serde_json::to_string_pretty(&file).expect("json");
@@ -352,18 +388,28 @@ async fn main() {
                 eprintln!("This machine already has data at {}. Restore only onto a fresh install.", cfg.data_dir.display());
                 std::process::exit(1);
             }
-            let stage = cfg.data_dir.join(".restore");
-            let (header, index) = jugg_backup::open(file, jugg_backup::Unlock::Recovery(&sk), &[], Some(&stage)).unwrap_or_else(|e| panic!("restore: {e}"));
-            let keks = jugg_backup::escrowed_keks(&header, &sk).unwrap_or_else(|e| panic!("keys: {e}"));
-            jugg_crypto::Keyring::restore_from_escrow(&cfg.keys_dir, &keks).unwrap_or_else(|e| panic!("keys: {e}"));
-            std::fs::rename(stage.join("db/juggernaught.db"), cfg.db_path()).expect("database");
-            for (from, to) in [("assets", cfg.assets_dir()), ("site", cfg.data_dir.join("site"))] {
-                if stage.join(from).exists() {
-                    let _ = std::fs::remove_dir_all(&to);
-                    std::fs::rename(stage.join(from), &to).expect("restore files");
+            let stage = cfg.data_dir.join(format!(".restore-{}", jugg_core::new_id()));
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&stage).expect("create restore stage");
+            let result = async {
+                let (header, index) = jugg_backup::open(file, jugg_backup::Unlock::Recovery(&sk), &[], Some(&stage))?;
+                let keks = jugg_backup::escrowed_keks(&header, &sk)?;
+                jugg_backup::restore_site_links(&stage).await?;
+                jugg_crypto::Keyring::restore_from_escrow(&cfg.keys_dir, &keks)?;
+                std::fs::rename(stage.join("db/juggernaught.db"), cfg.db_path())?;
+                for (from, to) in [("assets", cfg.assets_dir()), ("site", cfg.data_dir.join("site")), ("sites", cfg.data_dir.join("sites"))] {
+                    let restored = stage.join(from);
+                    if restored.exists() {
+                        if to.exists() {
+                            std::fs::remove_dir_all(&to)?;
+                        }
+                        std::fs::rename(restored, to)?;
+                    }
                 }
-            }
+                Ok::<_, jugg_backup::BackupError>((header, index))
+            }.await;
             let _ = std::fs::remove_dir_all(&stage);
+            let (header, index) = result.unwrap_or_else(|e| panic!("restore: {e}"));
             println!("Restored backup {} ({} files). Start the service and sign in as before.", header.id, index.len());
             return;
         }
@@ -390,10 +436,19 @@ async fn main() {
         Cmd::SetupUrl | Cmd::Keys { .. } | Cmd::Firewall { .. } | Cmd::Steward { .. } | Cmd::Tools { .. } | Cmd::McpProxy { .. } => unreachable!(),
         Cmd::Backup { cmd } => match cmd {
             BackupCmd::Create => {
+                let _lock = jugg_backup::lock_backup(&state.cfg.data_dir).unwrap_or_else(|e| {
+                    eprintln!("could not lock workspace for backup: {e}");
+                    std::process::exit(1);
+                });
                 let tmp = state.cfg.data_dir.join(".backup-db.sqlite");
                 jugg_backup::snapshot_db(&state.pool, &tmp).await.unwrap_or_else(|e| panic!("snapshot: {e}"));
                 let recovery: Option<jugg_crypto::HybridPublicKey> = std::fs::read(&state.cfg.backup.recovery_public_key).ok().and_then(|b| serde_json::from_slice(&b).ok());
-                let mut roots: Vec<(&str, std::path::PathBuf)> = vec![("db/juggernaught.db", tmp.clone()), ("assets", state.cfg.assets_dir()), ("site", state.cfg.data_dir.join("site"))];
+                let mut roots = vec![
+                    ("db/juggernaught.db", tmp.clone()),
+                    ("assets", state.cfg.assets_dir()),
+                    ("site", state.cfg.data_dir.join("site")),
+                    ("sites", state.cfg.data_dir.join("sites")),
+                ];
                 if let Some(c) = &cli.config {
                     roots.push(("config/juggernaught.toml", c.clone()));
                 }
@@ -401,15 +456,20 @@ async fn main() {
                 let report = jugg_backup::create(&state.cfg.backup.dir, &files, &state.ring, &state.signer, recovery.as_ref());
                 let _ = std::fs::remove_file(&tmp);
                 let report = report.unwrap_or_else(|e| panic!("backup: {e}"));
-                let pruned = jugg_backup::prune(&state.cfg.backup.dir, state.cfg.backup.keep).unwrap_or_default();
-                if let Some(remote) = &state.cfg.backup.rclone_remote {
-                    let ok = std::process::Command::new("rclone").args(["copy", "--immutable"]).arg(&report.file).arg(remote).status().map(|s| s.success()).unwrap_or(false);
-                    println!("off-box copy to {remote}: {}", if ok { "ok" } else { "FAILED" });
-                }
                 let _ = jugg_db::audit::append(&state.pool, Some(&state.signer), "steward", "backup.created", &serde_json::json!({ "id": report.id, "files": report.entries, "bytes": report.bytes })).await;
                 println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
                 if !report.recovery_escrow {
                     eprintln!("warning: no recovery key installed; this backup can only be restored on THIS machine. Run `juggernaught backup init-recovery`.");
+                }
+                let pruned = match jugg_backup::finish_backup(&state.pool, &report, &state.cfg.backup).await {
+                    Ok(pruned) => pruned,
+                    Err(e) => {
+                        eprintln!("backup: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                if state.cfg.backup.rclone_remote.is_some() {
+                    println!("offsite copy: ok");
                 }
                 if !pruned.is_empty() {
                     println!("pruned {} old backup(s)", pruned.len());
@@ -447,7 +507,7 @@ async fn main() {
                     }
                 }
             }
-            BackupCmd::InitRecovery { .. } | BackupCmd::Restore { .. } => unreachable!(),
+            BackupCmd::Status | BackupCmd::InitRecovery { .. } | BackupCmd::Restore { .. } => unreachable!(),
         },
         Cmd::Mcp { conversation } => {
             let brand = state.brand.read().await.clone();
@@ -546,6 +606,12 @@ async fn main() {
             println!("keyring      ok  KEK #{} ({})", state.ring.active_id(), if jugg_crypto::is_sealed(&state.cfg.keys_dir) { "sealed, from systemd credentials" } else { "plaintext key files; seal with `juggernaught keys seal`" });
             println!("signing key  ok  ML-DSA-65, fingerprint {}", jugg_db::audit::fingerprint(&state.signer.public_key()));
             println!("tls groups   {}", tls_provider_groups().join(", "));
+            match (jugg_tools::sandbox::isolation(), jugg_tools::sandbox::bwrap_available()) {
+                (jugg_tools::sandbox::Isolation::Strict, true) => println!("isolation    strict  bubblewrap for tools and agent CLIs"),
+                (jugg_tools::sandbox::Isolation::Strict, false) => println!("isolation    MISSING  bubblewrap is required: tools and agent CLIs won't start (apt install bubblewrap)"),
+                (jugg_tools::sandbox::Isolation::Local, true) => println!("isolation    local  bubblewrap for tools (development or desktop)"),
+                (jugg_tools::sandbox::Isolation::Local, false) => println!("isolation    local  plain processes with a cleared environment (development or desktop)"),
+            }
             println!("admin        {}", admin_origin(&state.cfg));
             println!("mail         {}", if state.mailer.is_some() { "SMTP configured" } else { "not configured (magic links only logged in dev)" });
             println!("provider     {} ({})", provider.label(), provider.health().await.unwrap_or_else(|e| e.to_string()));
@@ -568,7 +634,7 @@ async fn main() {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
-            let app = juggernaught::routes::router(state);
+            let app = juggernaught::routes::router(state.clone());
             let tls = !st_cfg.dev && st_cfg.domain.is_some() && st_cfg.tls.mode == jugg_core::config::TlsMode::Acme;
             if !tls {
                 let addr: SocketAddr = if st_cfg.dev { addr } else { st_cfg.listen_http.parse().expect("listen_http") };
@@ -598,7 +664,7 @@ async fn main() {
             });
             let http_addr: SocketAddr = st_cfg.listen_http.parse().expect("listen_http");
             tokio::spawn(async move {
-                let redirect = Router::new().fallback(juggernaught::web::redirect_to_https);
+                let redirect = Router::new().fallback(juggernaught::web::redirect_to_https).with_state(state);
                 let l = tokio::net::TcpListener::bind(http_addr).await.expect("bind :80");
                 let _ = axum::serve(l, redirect).await;
             });

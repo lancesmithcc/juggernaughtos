@@ -44,7 +44,8 @@ pub struct AppState {
     pub webauthn: Arc<jugg_auth::passkey::WebauthnCtx>,
     pub pending_reg: Arc<Pending<(String, PasskeyRegistration)>>,
     pub pending_auth: Arc<Pending<PasskeyAuthentication>>,
-    pub turns: Arc<Pending<Turn>>,
+    /// Chat turns: a cap on how many run at once, and a way to stop one.
+    pub turns: Arc<TurnRunner>,
     pub owner_exists: Arc<AtomicBool>,
     /// One-time token required to run the setup wizard on a production box.
     pub setup_token: Arc<Mutex<Option<String>>>,
@@ -67,6 +68,80 @@ impl FromRef<AppState> for LeptosOptions {
 
 #[derive(Clone)]
 pub struct CspNonce(pub String);
+
+/// Most chat turns that run at the same time (each drives an AI CLI and tools);
+/// more wait their turn.
+pub const MAX_RUNNING_TURNS: usize = 3;
+/// A queued turn whose stream never opened is dropped after this long.
+const QUEUED_TURN_SECS: i64 = 600;
+
+/// Running chat turns: the concurrency cap, and abort handles so a turn can be stopped.
+pub struct TurnRunner {
+    slots: Arc<tokio::sync::Semaphore>,
+    running: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+}
+
+impl TurnRunner {
+    pub fn new(max: usize) -> Self {
+        Self { slots: Arc::new(tokio::sync::Semaphore::new(max)), running: Mutex::new(HashMap::new()) }
+    }
+}
+
+/// Claim a queued turn for running (once: a second stream or tab gets `None`).
+pub async fn claim_turn(st: &AppState, turn_id: &str, user_id: &str) -> Result<Option<Turn>, String> {
+    let now = jugg_core::now_unix();
+    let claimed = sqlx::query("UPDATE chat_turns SET status = 'running', updated_at = ? WHERE id = ? AND user_id = ? AND status = 'queued' AND created_at >= ?")
+        .bind(now)
+        .bind(turn_id)
+        .bind(user_id)
+        .bind(now - QUEUED_TURN_SECS)
+        .execute(&st.pool)
+        .await
+        .map_err(err)?
+        .rows_affected();
+    if claimed != 1 {
+        return Ok(None);
+    }
+    let (conv, message_id, tweak): (String, String, Option<String>) =
+        sqlx::query_as("SELECT conversation_id, message_id, tweak FROM chat_turns WHERE id = ?").bind(turn_id).fetch_one(&st.pool).await.map_err(err)?;
+    let enc: Vec<u8> = sqlx::query_scalar("SELECT content_enc FROM messages WHERE id = ?").bind(&message_id).fetch_one(&st.pool).await.map_err(err)?;
+    let text = jugg_crypto::open(&st.ring, &enc, format!("messages:content:{message_id}").as_bytes()).map_err(err)?;
+    Ok(Some(Turn { user_id: user_id.into(), conversation_id: conv, message_id, text: String::from_utf8_lossy(&text).into(), tweak, id: turn_id.into() }))
+}
+
+async fn finish_turn(st: &AppState, turn_id: &str, status: &str, error: Option<&str>) {
+    let _ = sqlx::query("UPDATE chat_turns SET status = ?, error = ?, updated_at = ? WHERE id = ? AND status = 'running'")
+        .bind(status)
+        .bind(error)
+        .bind(jugg_core::now_unix())
+        .bind(turn_id)
+        .execute(&st.pool)
+        .await;
+}
+
+/// Stop a running turn (the owner's own). The reply so far is kept.
+pub async fn cancel_turn(st: &AppState, user_id: &str, turn_id: &str) -> Result<(), String> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM chat_turns WHERE id = ? AND status IN ('queued', 'running')").bind(turn_id).fetch_optional(&st.pool).await.map_err(err)?;
+    if owner.as_deref() != Some(user_id) {
+        return Err("That reply has already finished.".into());
+    }
+    if let Some(h) = st.turns.running.lock().map_err(err)?.remove(turn_id) {
+        h.abort();
+    }
+    sqlx::query("UPDATE chat_turns SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('queued', 'running')").bind(jugg_core::now_unix()).bind(turn_id).execute(&st.pool).await.map_err(err)?;
+    Ok(())
+}
+
+/// After a restart: turns that were running can't resume mid-reply. Mark them
+/// interrupted and leave a note in their conversation; drop stale queued turns.
+pub async fn recover_turns(st: &AppState) {
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, conversation_id FROM chat_turns WHERE status = 'running'").fetch_all(&st.pool).await.unwrap_or_default();
+    for (id, conv) in rows {
+        let _ = store_message(st, &st.pool, &conv, "assistant", "_This reply was cut off when Juggernaught restarted. Ask again and I'll pick it up from here._", None, "juggernaught").await;
+        let _ = sqlx::query("UPDATE chat_turns SET status = 'interrupted', updated_at = ? WHERE id = ?").bind(jugg_core::now_unix()).bind(&id).execute(&st.pool).await;
+    }
+    let _ = sqlx::query("UPDATE chat_turns SET status = 'interrupted', updated_at = ? WHERE status = 'queued'").bind(jugg_core::now_unix()).execute(&st.pool).await;
+}
 
 /// Short-lived server-side state keyed by an unguessable id (passkey
 /// ceremonies, chat turns). Entries expire and are single-use.
@@ -96,6 +171,7 @@ impl<T> Pending<T> {
 }
 
 pub struct Turn {
+    pub id: String,
     pub user_id: String,
     pub conversation_id: String,
     pub message_id: String,
@@ -122,6 +198,9 @@ impl AppState {
         let brand_lock = Arc::new(RwLock::new(brand));
         let (ring, signer) = (Arc::new(ring), Arc::new(signer));
         let site = Arc::new(crate::site::SiteEnv { pool: pool.clone(), cfg: cfg_arc.clone(), brand: brand_lock.clone(), signer: signer.clone(), ring: ring.clone() });
+        // Isolation is a deliberate choice: production requires bubblewrap (tools and
+        // agent CLIs refuse to run without it); development and the desktop app run locally.
+        jugg_tools::sandbox::set_isolation(if cfg.dev { jugg_tools::sandbox::Isolation::Local } else { jugg_tools::sandbox::Isolation::Strict });
         let mut registry = Registry::standard(&lock, &cfg.tools_dir);
         registry.register(crate::site::SitePages(site.clone()));
         registry.register(crate::site::SiteSavePage(site.clone()));
@@ -132,6 +211,7 @@ impl AppState {
         // hand-built vector concepts.
         registry.register(crate::studio::PrintDocument(site.clone()));
         registry.register(crate::studio::SavePerson(site.clone()));
+        registry.register(crate::studio::PlanImageSet(site.clone()));
         registry.register(crate::studio::LogoFiles(site.clone()));
         registry.register(crate::golive::GoLiveStatus(site.clone()));
         registry.register(crate::golive::GoLiveDomain(site.clone()));
@@ -168,7 +248,7 @@ impl AppState {
         tracing::info!(provider = %provider.label(), tools = registry.specs().len(), rp_id, "juggernaught state ready");
         let correlator = Correlator::new(cfg.steward.clone(), vec!["127.0.0.1".into(), "::1".into()]);
         let cfg_socket = cfg.steward_socket.clone();
-        Ok(Self {
+        let st = Self {
             leptos_options,
             cfg: cfg_arc,
             pool,
@@ -182,7 +262,7 @@ impl AppState {
             webauthn: Arc::new(webauthn),
             pending_reg: Arc::new(Pending::new(300)),
             pending_auth: Arc::new(Pending::new(300)),
-            turns: Arc::new(Pending::new(120)),
+            turns: Arc::new(TurnRunner::new(MAX_RUNNING_TURNS)),
             owner_exists: Arc::new(AtomicBool::new(owners > 0)),
             setup_token: Arc::new(Mutex::new(setup_token)),
             mailer,
@@ -191,7 +271,10 @@ impl AppState {
             mcp_tokens: Arc::new(Mutex::new(HashMap::new())),
             native: None,
             speech: crate::speech::Speech::unavailable("Voice works only in the Juggernaught app."),
-        })
+        };
+        recover_turns(&st).await;
+        crate::image_sets::resume_all(&st).await;
+        Ok(st)
     }
 
     pub fn mcp_socket(&self) -> std::path::PathBuf {
@@ -208,7 +291,7 @@ impl AppState {
     }
 
     /// Bubblewrap profile for agent CLIs on Linux servers; none in development.
-    fn cli_sandbox(&self, job_dir: &std::path::Path) -> Option<jugg_ai::cli::CliSandbox> {
+    fn cli_sandbox(&self, job_dir: &std::path::Path) -> Result<Option<jugg_ai::cli::CliSandbox>, String> {
         cli_sandbox(&self.cfg, job_dir)
     }
 
@@ -243,16 +326,24 @@ impl AppState {
 }
 
 /// Bubblewrap profile for agent CLIs on Linux servers; none in development.
-pub(crate) fn cli_sandbox(cfg: &Config, job_dir: &std::path::Path) -> Option<jugg_ai::cli::CliSandbox> {
-    if cfg.dev || !cfg!(target_os = "linux") || !std::path::Path::new("/usr/bin/bwrap").exists() {
-        return None;
+/// `Ok(None)` under the local isolation profile (development, the desktop app);
+/// under the strict profile (production) bubblewrap is required and its absence is
+/// an error: the agent CLI doesn't start unconfined.
+pub(crate) fn cli_sandbox(cfg: &Config, job_dir: &std::path::Path) -> Result<Option<jugg_ai::cli::CliSandbox>, String> {
+    use jugg_tools::sandbox::{isolation, Isolation};
+    let bwrap = cfg!(target_os = "linux") && std::path::Path::new("/usr/bin/bwrap").exists();
+    match (isolation(), bwrap) {
+        (Isolation::Local, _) if cfg.dev => return Ok(None),
+        (Isolation::Local, false) => return Ok(None),
+        (Isolation::Strict, false) => return Err("Agent isolation is unavailable: bubblewrap (/usr/bin/bwrap) is required on this server. Install it (apt install bubblewrap) and restart.".into()),
+        _ => {}
     }
     let exe_root = std::env::current_exe().ok().and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.to_path_buf()));
-    Some(jugg_ai::cli::CliSandbox {
+    Ok(Some(jugg_ai::cli::CliSandbox {
         home: agent_home(cfg),
         read_only: exe_root.into_iter().chain(["/opt/juggernaught".into(), "/usr/local".into()]).collect(),
         read_write: vec![job_dir.to_path_buf(), cfg.data_dir.join("run")],
-    })
+    }))
 }
 
 /// Agent CLIs (Claude Code, Codex) keep their login here, away from the app's data.
@@ -897,20 +988,46 @@ pub async fn start_turn(
     };
     let message_id = store_message(st, &mut *db, &conv, "user", &text, None, "owner").await?;
     let images = crate::chat_images::store(st, &mut db, &message_id, uploads).await?;
+    // The turn itself is persisted with the message: a dropped connection or a
+    // restart leaves a record, never a silent gap.
+    let turn_id = jugg_core::new_id();
+    sqlx::query("INSERT INTO chat_turns (id, conversation_id, user_id, message_id, tweak, status, created_at, updated_at) VALUES (?,?,?,?,?,'queued',?,?)")
+        .bind(&turn_id)
+        .bind(&conv)
+        .bind(user_id)
+        .bind(&message_id)
+        .bind(&tweak)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *db)
+        .await
+        .map_err(err)?;
     db.commit().await.map_err(err)?;
-    let turn_id = st.turns.put(Turn { user_id: user_id.into(), conversation_id: conv.clone(), message_id, text, tweak });
+    let _ = text;
     Ok(crate::api::TurnTicket { conversation_id: conv, turn_id, images })
 }
 
 /// GET /api/chat/stream/{turn_id} — Server-Sent Events of the agent's work.
 pub async fn chat_stream(State(st): State<AppState>, Path(turn_id): Path<String>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&st, &headers).await else { return StatusCode::UNAUTHORIZED.into_response() };
-    let Some(turn) = st.turns.take(&turn_id) else { return StatusCode::NOT_FOUND.into_response() };
-    if turn.user_id != user {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+    // Claimed once: an unknown, someone else's, already-run or stale turn doesn't run.
+    let turn = match claim_turn(&st, &turn_id, &user).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "turn claim failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let (tx, rx) = tokio::sync::mpsc::channel::<AgentEvent>(256);
-    tokio::spawn(run_turn(st.clone(), turn, tx));
+    let (st2, id) = (st.clone(), turn.id.clone());
+    let _ = id;
+    tokio::spawn(async move {
+        // At most MAX_RUNNING_TURNS at once; the rest wait here.
+        let slots = st2.turns.slots.clone();
+        let Ok(_slot) = slots.acquire_owned().await else { return };
+        run_turn(st2, turn, tx).await
+    });
     let stream = futures::stream::unfold(rx, |mut rx| async move {
         let ev = rx.recv().await?;
         let sse = SseEvent::default().json_data(&ev).unwrap_or_else(|_| SseEvent::default().data("{}"));
@@ -922,12 +1039,13 @@ pub async fn chat_stream(State(st): State<AppState>, Path(turn_id): Path<String>
 }
 
 async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<AgentEvent>) {
-    let Turn { conversation_id: conv, message_id, text, tweak, .. } = turn;
+    let Turn { id: turn_id, conversation_id: conv, message_id, text, tweak, .. } = turn;
     let started = jugg_core::now_unix();
     let history = load_history(&st, &conv, &message_id).await;
     let images = match crate::chat_images::recent(&st, &conv, &message_id).await {
         Ok(images) => images,
         Err(_) => {
+            finish_turn(&st, &turn_id, "failed", Some("chat images")).await;
             let _ = out.send(AgentEvent::Error { message: "Couldn't open the chat images.".into() }).await;
             let _ = out.send(AgentEvent::Done).await;
             return;
@@ -954,10 +1072,20 @@ async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<Agent
         m.insert(bridge_token.clone(), (ctx.clone(), now + 3600));
     }
     if let Err(e) = std::fs::create_dir_all(&ctx.job_dir) {
+        finish_turn(&st, &turn_id, "failed", Some("workspace")).await;
         let _ = out.send(AgentEvent::Error { message: format!("Couldn't prepare the workspace: {e}") }).await;
         let _ = out.send(AgentEvent::Done).await;
         return;
     }
+    let sandbox = match st.cli_sandbox(&ctx.job_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            finish_turn(&st, &turn_id, "failed", Some("isolation")).await;
+            let _ = out.send(AgentEvent::Error { message: e }).await;
+            let _ = out.send(AgentEvent::Done).await;
+            return;
+        }
+    };
     let taste = crate::ratings::taste(&st).await;
     let req = AgentRequest {
         system: match &tweak {
@@ -969,12 +1097,17 @@ async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<Agent
         images,
         mcp_command: (exe, vec!["mcp-proxy".into(), "--socket".into(), st.mcp_socket().display().to_string()]),
         mcp_env: vec![("JUGG_MCP_TOKEN".into(), bridge_token.clone())],
-        sandbox: st.cli_sandbox(&ctx.job_dir),
+        sandbox,
         registry: st.registry.clone(),
         ctx,
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     let run = tokio::spawn(async move { provider.run(req, tx).await });
+    // Stopping the turn stops the provider; everything below still runs, so the
+    // reply so far and anything made are saved.
+    if let Ok(mut m) = st.turns.running.lock() {
+        m.insert(turn_id.clone(), run.abort_handle());
+    }
 
     let mut reply = String::new();
     let mut tools = Vec::new();
@@ -1039,6 +1172,10 @@ async fn run_turn(st: AppState, turn: Turn, out: tokio::sync::mpsc::Sender<Agent
     }
     let _ = store_message(&st, &st.pool, &conv, "assistant", &reply, Some(serde_json::Value::Array(tools).to_string()), &label).await;
     let _ = sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?").bind(jugg_core::now_unix()).bind(&conv).execute(&st.pool).await;
+    if let Ok(mut m) = st.turns.running.lock() {
+        m.remove(&turn_id);
+    }
+    finish_turn(&st, &turn_id, "done", None).await;
     let _ = out.send(AgentEvent::Done).await;
 }
 
@@ -1165,21 +1302,33 @@ pub async fn complete_setup(st: &AppState, input: crate::api::WizardInput) -> Re
         return Err(problems.join("; "));
     }
 
+    // Everything persistent happens in one transaction, guarded by the single-row
+    // `workspace_init` table: a failure anywhere leaves nothing behind (setup can be
+    // retried), and a second or concurrent setup changes nothing.
+    let codes = jugg_auth::recovery::fresh_codes().map_err(err)?;
+    let methods: Vec<&String> = input.methods.iter().filter(|m| ["passkey", "totp", "magic_link"].contains(&m.as_str())).collect();
+    let business = json!({ "what_you_do": input.what_you_do, "audience": input.audience, "signin_methods": methods });
     let mut tx = st.pool.begin().await.map_err(err)?;
+    let user = jugg_auth::insert_user(&mut tx, &st.ring, &input.owner_email, jugg_core::Role::Owner).await.map_err(err)?;
+    let claimed = sqlx::query("INSERT OR IGNORE INTO workspace_init (id, owner_id, created_at) VALUES (1, ?, ?)").bind(&user).bind(jugg_core::now_unix()).execute(&mut *tx).await.map_err(err)?;
+    if claimed.rows_affected() == 0 {
+        // Another setup finished first: drop ours.
+        let _ = tx.rollback().await;
+        st.owner_exists.store(true, Ordering::SeqCst);
+        return Err("This workspace is already set up.".into());
+    }
     sqlx::query("UPDATE brands SET is_active = 0").execute(&mut *tx).await.map_err(err)?;
-    sqlx::query("INSERT INTO brands (id, version, standards_json, is_active, created_at) VALUES ('brand', 1, ?, 1, ?)")
+    sqlx::query("INSERT INTO brands (id, version, standards_json, is_active, created_at) VALUES ('brand', (SELECT COALESCE(MAX(version), 0) + 1 FROM brands), ?, 1, ?)")
         .bind(serde_json::to_string(&brand).map_err(err)?)
         .bind(jugg_core::now_unix())
         .execute(&mut *tx)
         .await
         .map_err(err)?;
-    let methods: Vec<&String> = input.methods.iter().filter(|m| ["passkey", "totp", "magic_link"].contains(&m.as_str())).collect();
-    let business = json!({ "what_you_do": input.what_you_do, "audience": input.audience, "signin_methods": methods });
     sqlx::query("INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('business', ?, ?)").bind(business.to_string()).bind(jugg_core::now_unix()).execute(&mut *tx).await.map_err(err)?;
+    jugg_auth::recovery::store_codes(&mut tx, &user, &codes).await.map_err(err)?;
     tx.commit().await.map_err(err)?;
+    let codes: Vec<String> = codes.into_iter().map(|(c, _)| c).collect();
 
-    let user = jugg_auth::create_user(&st.pool, &st.ring, &input.owner_email, jugg_core::Role::Owner).await.map_err(err)?;
-    let codes = jugg_auth::recovery::regenerate(&st.pool, &user).await.map_err(err)?;
     jugg_db::audit::append(&st.pool, Some(&st.signer), "setup", "workspace.created", &json!({ "business": name, "methods": methods })).await.map_err(err)?;
     st.owner_exists.store(true, Ordering::SeqCst);
     if let Ok(mut t) = st.setup_token.lock() {
@@ -1321,6 +1470,170 @@ mod base64_lite {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    async fn fresh_state(dir: &std::path::Path) -> AppState {
+        let mut cfg = jugg_core::Config::dev();
+        cfg.data_dir = dir.join("data");
+        cfg.keys_dir = dir.join("keys");
+        cfg.tools_dir = dir.join("tools");
+        cfg.steward_socket = dir.join("steward.sock");
+        let opts = leptos::config::LeptosOptions::builder().output_name("juggernaught").build();
+        AppState::init(cfg, opts).await.expect("state")
+    }
+
+    fn wizard(email: &str) -> crate::api::WizardInput {
+        crate::api::WizardInput { business: "Dilly Dave's".into(), owner_email: email.into(), ..Default::default() }
+    }
+
+    /// Setup is one transaction: a failure part-way leaves nothing (and can be
+    /// retried), and two setups racing make exactly one owner.
+    #[tokio::test]
+    async fn setup_is_atomic_and_happens_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = fresh_state(dir.path()).await;
+        // Break the last step (recovery codes): nothing from this setup may remain.
+        sqlx::query("ALTER TABLE auth_recovery_codes RENAME TO auth_recovery_codes_hidden").execute(&st.pool).await.unwrap();
+        assert!(complete_setup(&st, wizard("a@dilly.ca")).await.is_err());
+        let count = |sql: &'static str| { let pool = st.pool.clone(); async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap() } };
+        assert_eq!(count("SELECT count(*) FROM users").await, 0, "no owner left behind");
+        assert_eq!(count("SELECT count(*) FROM brands").await, 0, "no brand left behind");
+        assert_eq!(count("SELECT count(*) FROM workspace_init").await, 0);
+        assert!(!st.owner_exists.load(Ordering::SeqCst));
+        // Retry once it can succeed.
+        sqlx::query("ALTER TABLE auth_recovery_codes_hidden RENAME TO auth_recovery_codes").execute(&st.pool).await.unwrap();
+        let (owner, codes) = complete_setup(&st, wizard("a@dilly.ca")).await.unwrap();
+        assert_eq!(codes.len(), count("SELECT count(*) FROM auth_recovery_codes").await as usize);
+        // A second setup, even one that slipped past the in-memory flag, changes nothing.
+        st.owner_exists.store(false, Ordering::SeqCst);
+        assert!(complete_setup(&st, wizard("b@dilly.ca")).await.is_err());
+        assert_eq!(count("SELECT count(*) FROM users").await, 1);
+        let only: String = sqlx::query_scalar("SELECT owner_id FROM workspace_init").fetch_one(&st.pool).await.unwrap();
+        assert_eq!(only, owner);
+    }
+
+    /// A chat turn runs once, can be stopped, and a restart leaves a record and a note.
+    #[tokio::test]
+    async fn turns_are_persisted_claimed_once_and_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = fresh_state(dir.path()).await;
+        let (owner, _) = complete_setup(&st, wizard("a@dilly.ca")).await.unwrap();
+        let t = start_turn(&st, &owner, None, "Make me a flyer".into(), vec![], None).await.unwrap();
+        let status = |id: String| { let pool = st.pool.clone(); async move { sqlx::query_scalar::<_, String>("SELECT status FROM chat_turns WHERE id = ?").bind(id).fetch_one(&pool).await.unwrap() } };
+        assert_eq!(status(t.turn_id.clone()).await, "queued");
+        // Someone else can't claim it; the owner claims it exactly once.
+        assert!(claim_turn(&st, &t.turn_id, "someone-else").await.unwrap().is_none());
+        let turn = claim_turn(&st, &t.turn_id, &owner).await.unwrap().expect("claimed");
+        assert_eq!(turn.text, "Make me a flyer");
+        assert!(claim_turn(&st, &t.turn_id, &owner).await.unwrap().is_none(), "a second stream doesn't run it again");
+        // Stopping: only the owner's own, and only while it's open.
+        assert!(cancel_turn(&st, "someone-else", &t.turn_id).await.is_err());
+        cancel_turn(&st, &owner, &t.turn_id).await.unwrap();
+        assert_eq!(status(t.turn_id.clone()).await, "cancelled");
+        assert!(cancel_turn(&st, &owner, &t.turn_id).await.is_err());
+        // A turn that was running when the server stopped is marked and explained.
+        let t2 = start_turn(&st, &owner, Some(t.conversation_id.clone()), "And a poster".into(), vec![], None).await.unwrap();
+        claim_turn(&st, &t2.turn_id, &owner).await.unwrap().unwrap();
+        let t3 = start_turn(&st, &owner, Some(t.conversation_id.clone()), "Queued, never streamed".into(), vec![], None).await.unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE role = 'assistant'").fetch_one(&st.pool).await.unwrap();
+        recover_turns(&st).await;
+        assert_eq!(status(t2.turn_id.clone()).await, "interrupted");
+        assert_eq!(status(t3.turn_id.clone()).await, "interrupted");
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE role = 'assistant'").fetch_one(&st.pool).await.unwrap();
+        assert_eq!(after, before + 1, "one note for the reply that was cut off");
+    }
+
+    /// Approvals run the stored request once, only while fresh, only for the owner's decision.
+    #[tokio::test]
+    async fn approvals_run_once_and_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = fresh_state(dir.path()).await;
+        let (owner, _) = complete_setup(&st, wizard("a@dilly.ca")).await.unwrap();
+        let add = |id: &'static str, age: i64| {
+            let pool = st.pool.clone();
+            async move {
+                sqlx::query("INSERT INTO approvals (id, action, risk, summary, payload_json, status, requested_at) VALUES (?, 'brand_guide', 'publish', 'Show the guide', ?, 'pending', ?)")
+                    .bind(id)
+                    .bind(serde_json::json!({ "tool": "brand_guide", "args": {}, "conversation": "c1" }).to_string())
+                    .bind(jugg_core::now_unix() - age)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        add("fresh", 60).await;
+        add("old", crate::site::APPROVAL_TTL_SECS + 60).await;
+        let ok = crate::site::decide_approval(&st, &owner, "fresh", true).await.unwrap();
+        assert_eq!(ok.status, "approved");
+        assert!(crate::site::decide_approval(&st, &owner, "fresh", true).await.is_err(), "used once");
+        assert!(crate::site::decide_approval(&st, &owner, "old", true).await.is_err(), "expired");
+        let s: String = sqlx::query_scalar("SELECT status FROM approvals WHERE id = 'old'").fetch_one(&st.pool).await.unwrap();
+        assert_eq!(s, "expired");
+        assert!(crate::site::decide_approval(&st, &owner, "missing", true).await.is_err());
+    }
+
+    /// Brief → list (edited) → approved → queue. With no engine the queue pauses and
+    /// says why; after a restart a finished image is kept and an unfinished one queued again.
+    #[tokio::test]
+    async fn image_sets_plan_queue_pause_and_resume() {
+        use crate::api::{ImageSetBrief, ImageSetItemView};
+        let dir = tempfile::tempdir().unwrap();
+        let st = fresh_state(dir.path()).await;
+        let (owner, _) = complete_setup(&st, wizard("a@dilly.ca")).await.unwrap();
+        assert!(crate::image_sets::create(&st, &owner, ImageSetBrief::default()).await.is_err(), "needs uses and subjects");
+        let brief = ImageSetBrief { uses: vec!["Website".into()], subjects: "the crock\nthe market stall".into(), ..Default::default() };
+        let set = crate::image_sets::create(&st, &owner, brief).await.unwrap();
+        assert_eq!(set.status, "draft");
+        assert_eq!(set.items.len(), 2, "drafted from the brief (no AI connected in tests)");
+        assert!(!set.brief.direction.is_empty(), "the look comes from the brand");
+        // Edit: drop one, add one with two variations.
+        let mut items = set.items.clone();
+        items.remove(1);
+        items.push(ImageSetItemView { kind: "illustration".into(), subject: "a dill sprig pattern".into(), format: "square".into(), quantity: 2, ..Default::default() });
+        let set = crate::image_sets::save_items(&st, &owner, &set.id, items).await.unwrap();
+        assert_eq!(set.items.iter().map(|i| i.quantity).sum::<i64>(), 3);
+        assert!(crate::image_sets::save_items(&st, "someone-else", &set.id, vec![]).await.is_err());
+        let set = crate::image_sets::approve(&st, &owner, &set.id).await.unwrap();
+        assert!(crate::image_sets::approve(&st, &owner, &set.id).await.is_err(), "approved once");
+        // No engine here: the queue pauses with the reason instead of failing images.
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if crate::image_sets::get(&st, &owner, &set.id).await.unwrap().status == "paused" {
+                break;
+            }
+        }
+        let now = crate::image_sets::get(&st, &owner, &set.id).await.unwrap();
+        assert_eq!(now.status, "paused");
+        assert!(now.note.contains("Connect image generation"));
+        assert!(now.items.iter().all(|i| i.status == "queued"), "nothing failed or was spent");
+        // Simulate a restart mid-image: one finished hand-off, one still making.
+        let item = &now.items[1].id;
+        for (h, status, asset) in [("h-done", "done", Some("asset-1")), ("h-making", "making", None)] {
+            sqlx::query("INSERT INTO image_handoffs (id, conversation_id, prompt, kind, shape, title, created_at, status, asset_id) VALUES (?, ?, 'p', 'image', 'square', 't', 0, ?, ?)")
+                .bind(h).bind(format!("imageset-{}", set.id)).bind(status).bind(asset).execute(&st.pool).await.unwrap();
+        }
+        sqlx::query("UPDATE image_set_items SET status = 'making', made_json = ? WHERE id = ?")
+            .bind(r#"[{"handoff":"h-done","asset":null},{"handoff":"h-making","asset":null}]"#).bind(item).execute(&st.pool).await.unwrap();
+        crate::image_sets::resume_all(&st).await;
+        let after = crate::image_sets::get(&st, &owner, &set.id).await.unwrap();
+        let it = after.items.iter().find(|i| &i.id == item).unwrap();
+        assert_eq!(it.assets, vec!["asset-1".to_string()], "the finished image is kept");
+        assert_eq!(it.status, "queued", "the unfinished one is made again, not the finished one");
+        let h: String = sqlx::query_scalar("SELECT status FROM image_handoffs WHERE id = 'h-making'").fetch_one(&st.pool).await.unwrap();
+        assert_eq!(h, "waiting");
+    }
+
+    #[tokio::test]
+    async fn concurrent_setups_make_one_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = fresh_state(dir.path()).await;
+        let runs = (0..4).map(|i| { let st = st.clone(); tokio::spawn(async move { complete_setup(&st, wizard(&format!("o{i}@dilly.ca"))).await }) });
+        let results = futures::future::join_all(runs).await;
+        assert_eq!(results.iter().filter(|r| matches!(r, Ok(Ok(_)))).count(), 1, "exactly one setup wins");
+        let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE role = 'owner'").fetch_one(&st.pool).await.unwrap();
+        assert_eq!(owners, 1);
+    }
+
     #[test]
     fn tls_prefers_post_quantum_hybrid() {
         let groups = super::tls_provider_groups();

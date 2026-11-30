@@ -29,6 +29,8 @@ pub mod media;
 #[cfg(feature = "ssr")]
 pub mod icon_sets;
 #[cfg(feature = "ssr")]
+pub mod image_sets;
+#[cfg(feature = "ssr")]
 pub mod images;
 #[cfg(feature = "ssr")]
 pub mod keys;

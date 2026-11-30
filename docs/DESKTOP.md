@@ -12,7 +12,7 @@ somewhere else, such as Cloudflare Pages, a static host or a VPS.
 2. **Choose the workspace folder.**
    - `JUGG_DEV_ROOT`, when set. Use this to open an existing development workspace such as `.jugg-dev`.
    - Otherwise the app's own data folder, `~/Library/Application Support/com.genexmarketing.juggernaught`.
-3. **Mark the window as native.** The window's first page is `/native/claim?t=<one-time token>`. Redeeming the token sets an HttpOnly, SameSite=Strict `jugg_native` cookie in the webview's own cookie store, then redirects to `/`. See `app/src/native.rs`.
+3. **Mark the window as native.** The window's first page is `/native/claim?t=<one-time token>`. Redeeming the token sets an HttpOnly, SameSite=Strict `jugg_native` cookie in the webview and starts an owner session. A fresh workspace opens brand discovery. Later launches open the workspace. See `app/src/native.rs`.
 4. **No IPC commands.** Tauri still injects its IPC bridge, but the app grants no capabilities (none for remote URLs) and `withGlobalTauri` is off, so the page can't call into the shell.
 5. **Links and windows.**
    - Same-origin navigation stays in the window.
@@ -41,9 +41,9 @@ What "native" unlocks today:
   - A window page load without a session gets one renewed in place. `/login` and `/setup` send the window to the workspace. Only GET page loads are redirected, never assets or server functions, and never to `//host`.
   - A browser on the same port still needs a real session (`native::tests::router_claim_and_policy`).
   - Anyone signed in to this Mac account can open the app, as with any Mac app. To sign in from a browser too, set a real owner email (`juggernaught owner set-email`) and add a sign-in method in Settings.
-- **Sign-in shortcuts.** The desktop runs `Config::desktop()`: development semantics plus restrictions.
-  - Tokenless first-run setup and the on-screen sign-in link (with no mail server) work **only in the app's window**. A browser or another local page on the same port gets the normal behaviour: no link shown, and no hint about whether an email has an account.
-- **No passkeys in the window.** WKWebView needs an Apple entitlement for them (`api::native_host()`). The login and setup pages hide passkeys there, and setup defaults to authenticator + email. In Settings, "Add a passkey" becomes a note pointing to Safari or Chrome. The "add a passkey" prompt after sign-in isn't shown in the window.
+- **Browser sign-in methods.** Manage them in Settings. To add a passkey, open
+  the workspace in Safari or Chrome. The desktop window uses its native owner
+  session.
 - **Working folder.** The first discovery screen and Settings offer the Mac folder picker; approved files and `brand.json` are copied into the chosen folder (a folder per kind, one sub-folder per logo with its formats).
 - **Microphone policy.** Admin pages send `Permissions-Policy: microphone=(self)`. `/_preview`, `/_site`, `/files/`, `/pkg/`, `/api/` and every browser keep `microphone=()`.
 - **Voice input** (below).
@@ -76,7 +76,8 @@ Tests:
 
 Also in desktop mode: requests must name `localhost`, `127.0.0.1` or `*.localhost` at the app's port, otherwise 421. That blocks DNS-rebinding pages.
 
-The gate is **not** sign-in: every admin page still needs a session.
+Every admin page requires a session. The native claim starts the desktop
+window's session, and browser sign-in starts a separate session.
 
 Tests:
 - `native::tests::router_claim_and_policy` drives the full router: one-time claim, cookie flags, mic policy only for native admin pages, and the Host check (rebinding, wrong port, missing port).
@@ -113,8 +114,8 @@ A signed `.app`/`.dmg` needs `cargo install tauri-cli --version '^2' --locked`, 
 
 ## Known gaps
 
-- **Passkeys.** Not offered in the window. A native Touch ID sign-in (LocalAuthentication, then an owner session) would bring them back.
-- **Emailed magic links** open in the default browser, so they sign that browser in, not the app. With no mail server, the link shows in the app and works there.
+- **Passkeys and emailed magic links** are available through browser sign-in.
+  Emailed links open in the default browser and sign in that browser session.
 - **Preview content shares the admin origin.** `/_preview` has a script-free CSP today. If previews ever run scripts, move them to their own origin, away from the admin and native cookies.
 - **Not done yet:** signing, notarization and auto-update.
 - **Mic permission comes from the main frame's URL.** wry passes the handler only the window, not the requesting frame. Previews are same-origin iframes with a script-free CSP, so they can't call `getUserMedia` today. If previews ever run scripts, the move to their own origin (above) covers this too.

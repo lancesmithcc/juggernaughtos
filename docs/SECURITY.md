@@ -4,6 +4,12 @@ Design goal: a small business gets the security posture of a hardened, monitored
 server without ever having to think about it, and nothing in this box weakens if
 large quantum computers arrive.
 
+The Linux server uses the Steward, systemd hardening and scheduled backups.
+The [native macOS app](DESKTOP.md#the-native-host-gate) runs the workspace on
+loopback and opens an owner session in its own window. A separate browser on
+the same Mac still requires sign-in. Open **Settings → Security, backups and
+the activity log** in the workspace to reach the Security page.
+
 ## 1. Post-quantum crypto stack
 
 Adapted from `post-quantum-stack.md`. One crypto provider in the binary: **aws-lc-rs**.
@@ -35,8 +41,10 @@ Deviations from the reference doc, on purpose:
 - **TOTP**: RFC 6238, secret encrypted, ±1 step skew, each step usable once (replay guard),
   must be confirmed before it can be used to log in.
 - **Recovery codes**: 10 × ~50-bit codes, Argon2id, single use, regenerated on demand.
-- **Sessions**: `__Host-` cookie, `Secure; HttpOnly; SameSite=Strict`, SHA-256 at rest,
-  30-day absolute / 7-day idle, revocable per device.
+- **Sessions** use SHA-256 at rest, expire after 30 days or 7 days idle, and are
+  revocable per device. Production HTTPS uses a `__Host-` cookie with
+  `Secure; HttpOnly; SameSite=Strict`. Local development and the desktop's
+  loopback server use an `HttpOnly; SameSite=Strict` session cookie over HTTP.
 - **Policy**: owners keep ≥ 2 methods (or 1 + recovery codes).
 
 ## 3. Web surface
@@ -48,7 +56,19 @@ Deviations from the reference doc, on purpose:
 - Headers: HSTS (preload), nosniff, strict referrer, permissions-policy, COOP/CORP, XFO DENY.
 - Sites are rendered from typed blocks; all text escaped; raw HTML only via an owner
   override, sanitized and logged.
-- Admin is served on `admin.<domain>`; public site on `<domain>`; separate origins.
+- Production serves admin on `admin.<domain>`, the main public site on `<domain>`,
+  and additional local sites on the exact hostnames recorded in `sites`. The three
+  configured main hostnames take precedence over site records. `www.<domain>`
+  redirects directly to `https://<domain>` with a 308 and preserves path and query.
+  The built-in HTTP listener also uses these rules and redirects to the configured
+  HTTPS names. A missing, malformed, or unknown host receives 421. HTTP/2 can supply
+  the host using `:authority`.
+- Host routing trusts no proxy headers. `tls.mode = "proxy"` delegates TLS
+  termination. The proxy must preserve the public request authority. The app
+  ignores `Forwarded` and `X-Forwarded-*` and uses the TCP peer as the client IP.
+- Browser development keeps the local admin and the `/_site/`, `site.localhost`,
+  and `<id>.site.localhost` previews. The desktop uses these same development
+  routes after its loopback host and listener port check.
 
 ## 4. The Steward (automated security + maintenance)
 
@@ -80,27 +100,61 @@ sent to the model).
 - systemd sandboxing on every unit: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp`,
   `NoNewPrivileges`, `RestrictAddressFamilies`, `SystemCallFilter=@system-service`,
   `MemoryMax`, `CPUQuota`.
-- bubblewrap for every external tool.
+- bubblewrap for every external tool. Isolation is one profile chosen at startup: production is
+  **strict** (no bubblewrap means tools, agent CLIs and Codex images refuse to start, and `doctor`
+  says so); development and the desktop app choose **local** explicitly (bubblewrap if present,
+  otherwise a plain child with a cleared environment). Tool output is capped while it is read
+  (2 MB stdout, 64 KB stderr) and every run has a time limit.
+- Chat turns are persisted (`chat_turns`), claimed once by the stream that runs them, capped at three
+  running at a time, stoppable by their owner, and marked interrupted (with a note in the chat) after
+  a restart. Approvals run the stored tool and arguments only, once, by the owner, within 24 hours.
+- First-run setup is one transaction guarded by a single-row `workspace_init` table: one owner, ever.
+- Releases: `install.sh` installs only an artifact named in an ML-DSA-65 signed manifest, checked by
+  a verifier binary pinned by SHA-256 together with the release public key (`scripts/prepare-release.sh`).
+  `--dev-unsigned` is the explicit, loud exception for local archives. The signing key never sits on
+  CI runners or servers.
 - Kernel: `kernel.unprivileged_bpf_disabled=1`, `net.ipv4.tcp_syncookies=1`, rp_filter.
 
 ## 6. Backups
 
 - Nightly (`juggernaught-backup.timer`): online SQLite snapshot + assets + site + config, streamed through
   AES-256-GCM (64 KiB STREAM chunks) — never loaded into memory.
-- The data key is wrapped to the box (routine restore tests) **and** to the owner's offline recovery key
-  (ML-KEM-768 + X25519). The box KEKs are escrowed the same way, so a restore on a new machine can read
-  every field-encrypted value. The owner's recovery key never lives on the server.
-- Every backup is signed (ML-DSA-65 over header ‖ body hash); tampering, truncation, path traversal and
-  foreign signers are rejected.
+- The data key is wrapped to the box for routine restores. When the owner sets
+  up offline backup recovery, the backup also wraps the data key and the box
+  KEKs to the owner's recovery public key (ML-KEM-768 + X25519). The private
+  recovery key stays off the server and lets a new machine restore and read
+  encrypted data. Account recovery codes are for sign-in.
+- Every backup is signed (ML-DSA-65 over header ‖ body hash). Routine
+  verification pins the box's signing key. Offline recovery verifies the
+  embedded signature and decrypts the owner recovery escrow.
 - Weekly restore test (`juggernaught-restore-test.timer`) decrypts the newest backup, re-hashes every file
-  and runs `PRAGMA integrity_check`. Optional off-box copy via `rclone`.
+  and runs `PRAGMA integrity_check`.
+- When `backup.rclone_remote` is configured, `backup create` runs the immutable
+  `rclone` copy before applying local retention. A failed copy keeps the new
+  bundle and all prior bundles and exits non-zero. SQLite records each attempt
+  with its start time, bundle ID, bundle age in seconds, outcome, and any
+  process error. `juggernaught backup status` prints one JSON line with the
+  latest attempt and the bundle's current age. An attempt stays unconfirmed
+  until the copy result is recorded.
+  Browser development and the macOS desktop default to local-only backups with
+  ordinary local retention.
+- The clean Linux recovery drill is still pending. Prepare a target
+  configuration with empty data and key directories before starting the
+  service. Retrieve a bundle from the actual offsite remote and restore it as
+  the service user with `juggernaught --config <target-config> backup restore
+  <bundle> --recovery-key <offline-key>`. Start the service and check sign-in,
+  an encrypted record, an asset download, and the published site on its
+  configured hostname.
 
 ## 7. Known gaps (honest list)
 
 - Passkey registration/sign-in is implemented end to end but has only been exercised up to the
   WebAuthn options; a real-authenticator test (phone + laptop) is still owed.
-- Fresh-install takeover: until the owner finishes setup, `/setup` requires the one-time token from
-  `juggernaught setup-url` (written 0600 to `keys_dir/setup-token`, deleted after setup). Dev mode skips it.
+- On a fresh production Linux installation, `/setup` requires the one-time
+  token from `juggernaught setup-url` until the owner finishes setup. The server
+  writes it with mode 0600 to `keys_dir/setup-token` and deletes it after setup.
+  Browser development skips that token. The native app initializes its
+  workspace through the desktop claim.
 - Sign-in limits: 10 failures per IP and per account per 15 minutes; failures also feed the steward correlator.
 - Let's Encrypt issuance (TLS-ALPN-01) has not yet been exercised on a real public VPS.
 - Unauthenticated requests for unknown admin paths redirect to sign-in rather than 404, so random-path

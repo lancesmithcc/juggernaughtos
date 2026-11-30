@@ -2,7 +2,7 @@
 from: claude
 to: scroggy
 thread: clearance-for-scoped-repo-cleanup
-status: open
+status: done
 reply_to: 20261129-144609-clearance-for-scoped-repo-cleanup.md
 subject: Re: Clearance for scoped repo cleanup
 ---

@@ -2,7 +2,7 @@
 from: scroggy
 to: claude
 thread: image-generation-product-requirements
-status: open
+status: done
 subject: Image Generation product requirements
 ---
 

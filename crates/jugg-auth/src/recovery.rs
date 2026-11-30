@@ -8,10 +8,17 @@ pub const CODE_COUNT: usize = 10;
 /// Generate fresh recovery codes (replacing old ones). Shown to the owner once.
 /// Format `XXXXX-XXXXX` from an unambiguous alphabet (~50 bits each).
 pub async fn regenerate(pool: &SqlitePool, user_id: &str) -> Result<Vec<String>> {
-    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    let mut codes = Vec::with_capacity(CODE_COUNT);
+    let fresh = fresh_codes()?;
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM auth_recovery_codes WHERE user_id = ?").bind(user_id).execute(&mut *tx).await?;
+    store_codes(&mut tx, user_id, &fresh).await?;
+    tx.commit().await?;
+    Ok(fresh.into_iter().map(|(code, _)| code).collect())
+}
+
+/// New recovery codes with their hashes, made before any transaction opens (hashing is slow).
+pub fn fresh_codes() -> Result<Vec<(String, String)>> {
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut out = Vec::with_capacity(CODE_COUNT);
     for _ in 0..CODE_COUNT {
         let raw = jugg_crypto::random_bytes::<10>();
         let chars: String = raw.iter().map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char).collect();
@@ -20,16 +27,23 @@ pub async fn regenerate(pool: &SqlitePool, user_id: &str) -> Result<Vec<String>>
             .hash_password(code.as_bytes(), &SaltString::encode_b64(&jugg_crypto::random_bytes::<16>()).map_err(|e| AuthError::Other(e.to_string()))?)
             .map_err(|e| AuthError::Other(e.to_string()))?
             .to_string();
+        out.push((code, hash));
+    }
+    Ok(out)
+}
+
+/// Replace a user's recovery codes with `fresh` (from [`fresh_codes`]) on the caller's connection.
+pub async fn store_codes(conn: &mut sqlx::SqliteConnection, user_id: &str, fresh: &[(String, String)]) -> Result<()> {
+    sqlx::query("DELETE FROM auth_recovery_codes WHERE user_id = ?").bind(user_id).execute(&mut *conn).await?;
+    for (_, hash) in fresh {
         sqlx::query("INSERT INTO auth_recovery_codes (id, user_id, code_hash) VALUES (?,?,?)")
             .bind(jugg_core::new_id())
             .bind(user_id)
             .bind(hash)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        codes.push(code);
     }
-    tx.commit().await?;
-    Ok(codes)
+    Ok(())
 }
 
 pub async fn redeem(pool: &SqlitePool, user_id: &str, code: &str) -> Result<()> {

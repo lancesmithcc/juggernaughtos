@@ -1,0 +1,69 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "phase-*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: Lint, test and build (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: System packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libssl-dev pkg-config clang bubblewrap
+      # The desktop crate needs WebKitGTK and isn't a default member, so it's not built here.
+      - name: Clippy (correctness and suspicious lints are errors)
+        run: cargo clippy --workspace --all-targets --features juggernaught/ssr -- -D clippy::correctness -D clippy::suspicious
+      - name: Tests
+        run: cargo test --workspace --features juggernaught/ssr
+      - name: Server build
+        run: cargo build --release -p juggernaught --no-default-features --features ssr
+      - name: Hydrate (wasm) build
+        run: cargo check -p juggernaught --lib --no-default-features --features hydrate --target wasm32-unknown-unknown
+      - name: Dependency audit
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit
+      - name: Installer syntax
+        run: bash -n install.sh scripts/*.sh
+
+  release-smoke:
+    name: Package, sign, install, roll back
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: System packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libssl-dev pkg-config clang
+      - name: cargo-leptos
+        run: cargo install --locked cargo-leptos
+      - name: Release build and package
+        run: |
+          cargo leptos build --release
+          scripts/package.sh "$PWD" dist
+      - name: Signed install, health, rollback, refusals
+        run: scripts/release-smoke.sh dist/juggernaught-linux-$(uname -m).tar.gz

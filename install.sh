@@ -10,12 +10,14 @@
 #   --email E           Let's Encrypt contact
 #   --tls acme|proxy    acme (default): built-in HTTPS on :443. proxy: plain HTTP on
 #                       127.0.0.1:8080 for a tunnel/reverse proxy (e.g. Cloudflare Tunnel).
-#   --tarball PATH      install this release tarball instead of downloading
+#   --tarball PATH      use a local archive and its adjacent signed release files
 #   --version vX.Y.Z    release to download (default: latest)
+#   --dev-unsigned      explicitly trust a local --tarball for development only
+#   --prefix PATH       install release files only into this absolute directory
 #   --ssh-allow CIDR    only allow SSH from this range (repeatable; e.g. 100.64.0.0/10 for Tailscale)
 #   --no-firewall       don't touch nftables
 #   --no-ssh-hardening  don't touch sshd
-#   --no-systemd        install files only (containers / CI)
+#   --no-systemd        skip systemd units and service management
 #   --staging           Let's Encrypt staging certificates (testing)
 #   --yes               don't prompt
 set -euo pipefail
@@ -25,8 +27,14 @@ PREFIX=/opt/juggernaught
 ETC=/etc/juggernaught
 DATA=/var/lib/juggernaught
 
+# scripts/prepare-release.sh fills these pins in the distributed installer.
+RELEASE_PUBLIC_KEY='@RELEASE_PUBLIC_KEY@'
+RELEASE_VERIFIER_X86_64='@RELEASE_VERIFIER_X86_64@'
+RELEASE_VERIFIER_AARCH64='@RELEASE_VERIFIER_AARCH64@'
+
 DOMAIN="" EMAIL="" TLS="acme" TARBALL="" VERSION="latest" YES=0 STAGING=false
 FIREWALL=1 SSH_HARDEN=1 SYSTEMD=1
+DEV_UNSIGNED=0 FILES_ONLY=0
 SSH_ALLOW=()
 
 say()  { printf '\033[1m==>\033[0m %s\n' "$*"; }
@@ -40,19 +48,138 @@ while [[ $# -gt 0 ]]; do
     --tls) TLS="${2:?}"; shift 2 ;;
     --tarball) TARBALL="${2:?}"; shift 2 ;;
     --version) VERSION="${2:?}"; shift 2 ;;
+    --dev-unsigned) DEV_UNSIGNED=1; shift ;;
+    --prefix) PREFIX="${2:?}"; FILES_ONLY=1; shift 2 ;;
     --ssh-allow) SSH_ALLOW+=("${2:?}"); shift 2 ;;
     --no-firewall) FIREWALL=0; shift ;;
     --no-ssh-hardening) SSH_HARDEN=0; shift ;;
     --no-systemd) SYSTEMD=0; shift ;;
     --staging) STAGING=true; shift ;;
     --yes|-y) YES=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo/{ /^set -euo/!s/^# \{0,1\}//p; }' "$0"; exit 0 ;;
     *) die "unknown option: $1" ;;
   esac
 done
 
-# ------------------------------------------------------------------ preflight
-[[ $EUID -eq 0 ]] || die "run as root (sudo bash install.sh …)"
+release_version() { [[ "$1" =~ ^v?[0-9][0-9A-Za-z._-]*$ ]]; }
+sha256() {
+  if command -v sha256sum >/dev/null; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | awk '{print $1}'
+}
+move_exact() {
+  if [[ $(uname -s) == Darwin ]]; then mv -fh "$1" "$2"; else mv -fT "$1" "$2"; fi
+}
+
+[[ "$VERSION" == latest ]] || release_version "$VERSION" || die "invalid release version: $VERSION"
+[[ $DEV_UNSIGNED -eq 0 || -n "$TARBALL" ]] || die "--dev-unsigned requires a local --tarball"
+if [[ $FILES_ONLY -eq 1 ]]; then
+  [[ "$PREFIX" = /* && "$PREFIX" != / ]] || die "--prefix requires an absolute directory other than /"
+else
+  [[ $EUID -eq 0 ]] || die "run as root (sudo bash install.sh …)"
+fi
+
+# ------------------------------------------------------------------ verify release before installation
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64) VERIFIER_SHA=$RELEASE_VERIFIER_X86_64 ;;
+  aarch64|arm64) ARCH=aarch64; VERIFIER_SHA=$RELEASE_VERIFIER_AARCH64 ;;
+  *) die "unsupported CPU architecture: $ARCH" ;;
+esac
+NAME="juggernaught-linux-${ARCH}"
+ASSET="$NAME.tar.gz"
+VERIFIER="jugg-release-verify-linux-${ARCH}"
+WORK=$(mktemp -d)
+LOCK='' STAGE=''
+cleanup() {
+  [[ -z "$STAGE" ]] || rm -rf -- "$STAGE"
+  [[ -z "$LOCK" ]] || rm -rf -- "$LOCK"
+  rm -rf -- "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [[ $DEV_UNSIGNED -eq 1 ]]; then
+  warn 'UNSIGNED DEVELOPMENT INSTALL: trusting the local archive without a release signature.'
+else
+  # An ML-DSA-65 public key is 1952 bytes: 2604 base64 characters ending in one '='.
+  [[ ${#RELEASE_PUBLIC_KEY} -eq 2604 && "$RELEASE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]+=$ && "$VERIFIER_SHA" =~ ^[0-9a-f]{64}$ ]] \
+    || die "this installer has no release trust pins for $ARCH; use the installer from a signed release"
+fi
+
+# Work only with private copies so the bytes checked are also the bytes extracted/executed.
+if [[ -n "$TARBALL" ]]; then
+  [[ -f "$TARBALL" ]] || die "tarball not found: $TARBALL"
+  cp -- "$TARBALL" "$WORK/$ASSET"
+  if [[ $DEV_UNSIGNED -eq 0 ]]; then
+    SIDE_DIR=$(dirname -- "$TARBALL")
+    for file in manifest.json manifest.sig "$VERIFIER"; do
+      [[ -f "$SIDE_DIR/$file" ]] || die "missing signed release file: $SIDE_DIR/$file"
+      cp -- "$SIDE_DIR/$file" "$WORK/$file"
+    done
+  elif [[ -f "$TARBALL.sha256" ]]; then
+    EXPECTED_SHA=$(awk 'NR == 1 {print $1; exit}' "$TARBALL.sha256")
+    [[ $(sha256 "$WORK/$ASSET") == "$EXPECTED_SHA" ]] || die "checksum mismatch for $TARBALL"
+  fi
+else
+  if [[ "$VERSION" == latest ]]; then URL="https://github.com/$REPO/releases/latest/download"; else URL="https://github.com/$REPO/releases/download/$VERSION"; fi
+  say "Downloading $ASSET ($VERSION)"
+  for file in manifest.json manifest.sig "$VERIFIER" "$ASSET"; do
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$WORK/$file" "$URL/$file"
+  done
+fi
+
+if [[ $DEV_UNSIGNED -eq 0 ]]; then
+  [[ $(sha256 "$WORK/$VERIFIER") == "$VERIFIER_SHA" ]] || die 'release verifier checksum mismatch'
+  chmod 0500 "$WORK/$VERIFIER"
+  printf '%s\n' "$RELEASE_PUBLIC_KEY" > "$WORK/release.pub"
+  SIGNED_VERSION=$("$WORK/$VERIFIER" "$WORK/release.pub" "$WORK/manifest.json" "$WORK/manifest.sig" \
+    "$WORK/$ASSET" "$NAME" "$VERSION") || die 'signed release rejected'
+  release_version "$SIGNED_VERSION" || die 'invalid version in signed manifest'
+fi
+
+mkdir "$WORK/extracted"
+tar -xzf "$WORK/$ASSET" -C "$WORK/extracted" "$NAME"
+SRC="$WORK/extracted/$NAME"
+[[ -f "$SRC/VERSION" && -x "$SRC/bin/juggernaught" && -f "$SRC/tools.lock.toml" ]] \
+  || die 'tarball does not look like a Juggernaught release'
+REL=$(cat "$SRC/VERSION")
+release_version "$REL" || die 'invalid archive VERSION'
+if [[ $DEV_UNSIGNED -eq 0 ]]; then
+  [[ "$REL" == "$SIGNED_VERSION" ]] || die 'archive VERSION does not match the signed manifest'
+  say "Signature and artifact verified ($REL)"
+elif [[ "$VERSION" != latest ]]; then
+  [[ "$REL" == "$VERSION" ]] || die 'archive VERSION does not match the requested version'
+fi
+
+install_release() {
+  local dest="$PREFIX/releases/$REL" digest
+  digest=$(sha256 "$WORK/$ASSET")
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    [[ -d "$dest" && ! -L "$dest" && -f "$dest/.archive-sha256" && $(cat "$dest/.archive-sha256") == "$digest" ]] \
+      || die "release $REL already exists with different or unverified contents; use a new release version"
+  else
+    STAGE=$(mktemp -d "$PREFIX/releases/.stage.XXXXXXXX")
+    cp -a "$SRC/." "$STAGE/"
+    printf '%s\n' "$digest" > "$STAGE/.archive-sha256"
+    if [[ $FILES_ONLY -eq 0 ]]; then chown -R root:root "$STAGE"; chmod -R go-w "$STAGE"; fi
+    chmod 0755 "$STAGE"
+    move_exact "$STAGE" "$dest"
+    STAGE=''
+  fi
+  # Keep the prepared link on the same filesystem as current for an atomic rename.
+  ln -s "$dest" "$LOCK/current"
+  move_exact "$LOCK/current" "$PREFIX/current"
+  say "Installed release $REL"
+}
+
+mkdir -p "$PREFIX/releases"
+mkdir "$PREFIX/.install-lock" || die "an installation already holds $PREFIX/.install-lock"
+LOCK="$PREFIX/.install-lock"
+if [[ $FILES_ONLY -eq 1 ]]; then
+  install_release
+  exit 0
+fi
+
+# ------------------------------------------------------------------ host preflight
 [[ "$TLS" == "acme" || "$TLS" == "proxy" ]] || die "--tls must be acme or proxy"
 if [[ "$TLS" == "acme" ]]; then
   [[ -n "$DOMAIN" ]] || die "--domain is required with --tls acme (or use --tls proxy)"
@@ -65,8 +192,6 @@ case "$ID:${VERSION_ID%%.*}" in
   ubuntu:2[4-9]|debian:1[2-9]) ;;
   *) [[ $YES -eq 1 ]] || die "unsupported OS ($PRETTY_NAME). Ubuntu 24.04+ or Debian 12+ required (--yes to try anyway)" ;;
 esac
-ARCH=$(uname -m); case "$ARCH" in x86_64|aarch64) ;; *) die "unsupported CPU architecture: $ARCH" ;; esac
-
 MEM_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
 (( MEM_MB >= 3500 )) || warn "only ${MEM_MB} MB RAM: 4 GB is the minimum; video rendering will struggle"
 FREE_GB=$(df -Pk / | awk 'NR==2 {print int($4/1048576)}')
@@ -101,33 +226,8 @@ install -d -m 0700 -o jugg -g jugg "$DATA/keys"
 install -d -m 0700 -o jugg-steward -g jugg-steward /var/lib/juggernaught-steward
 
 # ------------------------------------------------------------------ release
-WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
-if [[ -z "$TARBALL" ]]; then
-  ASSET="juggernaught-linux-${ARCH}.tar.gz"
-  if [[ "$VERSION" == "latest" ]]; then URL="https://github.com/$REPO/releases/latest/download"; else URL="https://github.com/$REPO/releases/download/$VERSION"; fi
-  say "Downloading $ASSET ($VERSION)"
-  curl -fsSL --proto '=https' --tlsv1.2 -o "$WORK/$ASSET" "$URL/$ASSET"
-  curl -fsSL --proto '=https' --tlsv1.2 -o "$WORK/$ASSET.sha256" "$URL/$ASSET.sha256"
-  TARBALL="$WORK/$ASSET"
-fi
-[[ -f "$TARBALL" ]] || die "tarball not found: $TARBALL"
-if [[ -f "$TARBALL.sha256" ]]; then
-  (cd "$(dirname "$TARBALL")" && sha256sum -c --status "$(basename "$TARBALL").sha256") || die "checksum mismatch for $TARBALL"
-  say "Checksum verified"
-else
-  warn "no $TARBALL.sha256 next to the tarball; skipping checksum (local builds only)"
-fi
-
-tar -xzf "$TARBALL" -C "$WORK"
-SRC=$(find "$WORK" -maxdepth 2 -name VERSION -printf '%h\n' | head -1)
-[[ -n "$SRC" && -x "$SRC/bin/juggernaught" ]] || die "tarball does not look like a Juggernaught release"
-REL=$(tr -d '[:space:]' < "$SRC/VERSION")
-DEST="$PREFIX/releases/$REL"
-rm -rf "$DEST"; mkdir -p "$DEST"; cp -a "$SRC/." "$DEST/"
-chown -R root:root "$DEST"; chmod -R go-w "$DEST"
-ln -sfn "$DEST" "$PREFIX/current.tmp" && mv -T "$PREFIX/current.tmp" "$PREFIX/current"
+install_release
 ln -sfn "$PREFIX/current/bin/juggernaught" /usr/local/bin/juggernaught
-say "Installed release $REL"
 
 # ------------------------------------------------------------------ config (never overwritten)
 CONF="$ETC/juggernaught.toml"

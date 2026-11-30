@@ -902,6 +902,21 @@ impl Tool for TweakLogo {
     }
 }
 
+/// A whole set of brand images: hands the owner the planner (brief → list they
+/// approve → made one at a time).
+pub struct PlanImageSet(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for PlanImageSet {
+    fn spec(&self) -> ToolSpec {
+        spec("plan_image_set", "The owner wants several brand images at once (\"photos for the new website\", \"a set of images for our social posts this month\"). Open the image set planner: they say where the images go and what they show, check and edit the list, approve it, and the images are made one at a time (paced, resumable). Reply with the link from the result as a markdown link. For one single image use generate_image instead.",
+            json!({"type":"object","properties":{}}), Risk::Read)
+    }
+    async fn run(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput { summary: "Ready: [Plan the image set](/image-sets). The owner fills in where they're used and what they show, checks the list and approves it.".into(), files: vec![], data: json!({ "url": "/image-sets" }) })
+    }
+}
+
 pub struct MakeIconSet(pub Arc<SiteEnv>);
 
 #[async_trait]

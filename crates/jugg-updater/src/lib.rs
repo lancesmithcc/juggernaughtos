@@ -80,6 +80,31 @@ pub fn verify_artifact(c: &Component, bytes: &[u8]) -> Result<(), UpdateError> {
     Ok(())
 }
 
+/// Select the unique artifact for an installer target from an authenticated manifest.
+pub fn release_component<'a>(
+    manifest: &'a Manifest,
+    target: &str,
+    requested_version: &str,
+) -> Result<&'a Component, UpdateError> {
+    if manifest.channel != "stable" {
+        return Err(UpdateError::Parse("expected a stable release manifest".into()));
+    }
+    let mut matches = manifest.components.iter().filter(|c| c.name == target);
+    let component = matches.next().ok_or_else(|| {
+        UpdateError::Parse(format!("no manifest artifact for {target}"))
+    })?;
+    if matches.next().is_some() {
+        return Err(UpdateError::Parse(format!("multiple manifest artifacts for {target}")));
+    }
+    if requested_version != "latest" && component.version != requested_version {
+        return Err(UpdateError::Parse(format!(
+            "manifest version {} does not match requested {requested_version}",
+            component.version
+        )));
+    }
+    Ok(component)
+}
+
 /// Compare dotted versions (leading `v` ignored; non-numeric parts compare as strings).
 pub fn is_newer(candidate: &str, installed: &str) -> bool {
     fn parts(v: &str) -> Vec<String> {
