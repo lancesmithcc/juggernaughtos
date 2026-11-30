@@ -212,6 +212,7 @@ impl AppState {
         registry.register(crate::studio::PrintDocument(site.clone()));
         registry.register(crate::studio::SavePerson(site.clone()));
         registry.register(crate::studio::PlanImageSet(site.clone()));
+        registry.register(crate::studio::ListAssets(site.clone()));
         registry.register(crate::studio::LogoFiles(site.clone()));
         registry.register(crate::golive::GoLiveStatus(site.clone()));
         registry.register(crate::golive::GoLiveDomain(site.clone()));
@@ -594,7 +595,7 @@ pub async fn auth_gate(State(st): State<AppState>, req: Request, next: Next) -> 
     let signed_in = session_user(&st, req.headers()).await.is_some();
     let sign_page = matches!(path, "/login" | "/setup");
     let public = sign_page
-        || matches!(path, "/native/claim" | "/native/voice/transcribe" | "/native/haru" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
+        || matches!(path, "/native/claim" | "/native/voice/transcribe" | "/native/haru" | "/native/speak" | "/favicon.svg" | "/juggernaught.svg" | "/brand.css" | "/brand-mark.svg")
         || ["/auth/", "/pkg/", "/fonts/", "/brand-fonts/", "/api/", "/files/"].iter().any(|p| path.starts_with(p));
     // The desktop app's own window never signs in: it's the owner, on their own Mac
     // (the native cookie can't be had by a browser or a page). Page loads there

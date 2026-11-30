@@ -114,6 +114,11 @@ export async function haruStart(onEvent) {
   };
 }
 
+// A short note Haru hears (spoken on this Mac), e.g. "I've sent that to Juggernaught".
+export function haruTell(text) {
+  if (live && live.ws && live.ws.readyState === 1) live.ws.send(JSON.stringify({ type: "tell", text }));
+}
+
 // Silences Haru's voice (while a result is read aloud) without ending the session.
 export function haruMute(on) {
   if (live) live.muted = !!on;

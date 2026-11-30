@@ -154,8 +154,50 @@ export function canSpeak() {
   return typeof window.speechSynthesis !== "undefined" && typeof window.SpeechSynthesisUtterance !== "undefined";
 }
 
-// Reads `text` aloud; resolves when it finishes or is stopped.
-export function speak(text) {
+// Reads `text` aloud; resolves when it finishes or is stopped. Uses this Mac's own
+// Kokoro voice (the same natural voice as Haru) through the app's server, and the
+// system voice only if that isn't available.
+let playing = null; // { ctx, src } of the Kokoro reading in progress
+let speakGen = 0;
+
+export async function speak(text) {
+  stopSpeaking();
+  const mine = ++speakGen;
+  try {
+    const r = await fetch("/native/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Jugg-Voice": "1" },
+      body: JSON.stringify({ text }),
+    });
+    if (!r.ok) throw new Error("no local voice");
+    const buf = await r.arrayBuffer();
+    if (mine !== speakGen) return false;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new Ctx();
+    const audio = await ctx.decodeAudioData(buf);
+    if (mine !== speakGen) {
+      ctx.close();
+      return false;
+    }
+    return await new Promise((resolve) => {
+      const src = ctx.createBufferSource();
+      src.buffer = audio;
+      src.connect(ctx.destination);
+      playing = { ctx, src, resolve };
+      src.onended = () => {
+        if (playing && playing.src === src) playing = null;
+        ctx.close().catch(() => {});
+        resolve(true);
+      };
+      src.start();
+    });
+  } catch {
+    if (mine !== speakGen) return false;
+    return systemSpeak(text);
+  }
+}
+
+function systemSpeak(text) {
   return new Promise((resolve) => {
     if (!canSpeak()) return resolve(false);
     window.speechSynthesis.cancel();
@@ -168,6 +210,14 @@ export function speak(text) {
 }
 
 export function stopSpeaking() {
+  speakGen++;
   utterance = null;
   if (canSpeak()) window.speechSynthesis.cancel();
+  const p = playing;
+  playing = null;
+  if (p) {
+    try { p.src.stop(); } catch {}
+    p.ctx.close().catch(() => {});
+    p.resolve(false);
+  }
 }

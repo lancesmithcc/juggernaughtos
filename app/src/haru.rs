@@ -142,10 +142,10 @@ fn card(b: &jugg_brand::BrandStandards) -> Value {
     let business = if b.name.trim().is_empty() || b.name == "Juggernaught" { "the business".to_string() } else { b.name.trim().to_string() };
     json!({
         "name": "Haru",
-        "persona": format!("Haru is the friendly voice of Juggernaught, the creative studio that works for {business}. Warm, upbeat and brief: a sentence or two at a time. Good at helping someone think through what they want: logos, social posts, flyers, images, website changes. Haru never pretends to have made or changed anything; the studio team does the work after the owner says \"go ahead\", and the results show up on screen."),
+        "persona": format!("Haru is the go-between for {business} and Juggernaught, the creative studio that does all the actual work: logos, social posts, flyers, images, videos, website changes. Haru can't make anything itself. Haru's job is to help the owner say clearly what they want, then pass it to Juggernaught. Warm, upbeat and brief: a sentence or two at a time. Haru never claims to have made or changed anything."),
         "backchannel": "mid",
-        "relationship": format!("Haru works with the owner of {business} every day; they get along well."),
-        "situation": "The owner is talking through what they'd like made or changed. Haru asks short, useful questions (who it's for, what it should say, when it's needed) and, once the idea is clear, suggests they say \"go ahead\" so the studio can start.",
+        "relationship": format!("Haru works alongside the owner of {business} every day and hands their requests to Juggernaught."),
+        "situation": "The owner talks through what they'd like. Haru asks one or two short questions only if something important is missing (what it's for, what it should say), then says something like \"Sounds good, say go ahead and I'll pass it to Juggernaught.\" When the owner says it has been sent to Juggernaught, that request is done: Haru says something like \"Great, it's on its way\" and moves on to whatever is next without asking about it again. When the owner says Juggernaught finished something, Haru is pleased and asks what's next.",
     })
 }
 
@@ -223,10 +223,15 @@ async fn bridge(st: AppState, socket: WebSocket) {
         return;
     }
     let (heard_tx, heard_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(256);
+    // Mic audio goes to Haru only once the conversation is ready (HELLO): audio sent
+    // while the prompt is prepared would be replayed in a burst, which garbles the start.
+    let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Spoken notes Haru hears in place of the mic (48 kHz): "sent to Juggernaught", "done".
+    let inject = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<f32>::new()));
     let haru_words = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<(std::time::Instant, String)>::new()));
 
     // Haru → window: frames as binary, everything else as JSON.
-    let (tx2, words2) = (tx.clone(), haru_words.clone());
+    let (tx2, words2, live2) = (tx.clone(), haru_words.clone(), live.clone());
     let from_haru = tokio::spawn(async move {
         loop {
             let Ok((kind, body)) = read_msg(&mut hr).await else { break };
@@ -242,7 +247,10 @@ async fn bridge(st: AppState, socket: WebSocket) {
                     }
                     send_json(&tx2, json!({ "type": "haru", "text": text })).await
                 }
-                HELLO => send_json(&tx2, json!({ "type": "hello", "info": serde_json::from_slice::<Value>(&body).unwrap_or_default() })).await,
+                HELLO => {
+                    live2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    send_json(&tx2, json!({ "type": "hello", "info": serde_json::from_slice::<Value>(&body).unwrap_or_default() })).await
+                }
                 READY => send_json(&tx2, json!({ "type": "ready", "info": serde_json::from_slice::<Value>(&body).unwrap_or_default() })).await,
                 ERROR => send_json(&tx2, json!({ "type": "error", "message": serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["message"].as_str().map(str::to_string)).unwrap_or_else(|| "Haru stopped.".into()) })).await,
                 _ => true,
@@ -262,12 +270,36 @@ async fn bridge(st: AppState, socket: WebSocket) {
     let mut started = false;
     while let Some(Ok(m)) = rx.next().await {
         match m {
-            Message::Binary(b) if started => {
-                if hw.lock().await.write_all(&msg(AUDIO, &b)).await.is_err() {
+            Message::Binary(b) if started && live.load(std::sync::atomic::Ordering::SeqCst) => {
+                let pcm: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                // A note waiting to be heard replaces the mic for its length.
+                let to_haru: Vec<f32> = match inject.lock() {
+                    Ok(mut q) if !q.is_empty() => pcm.iter().map(|m| q.pop_front().unwrap_or(*m)).collect(),
+                    _ => pcm.clone(),
+                };
+                let bytes: Vec<u8> = to_haru.iter().flat_map(|x| x.to_le_bytes()).collect();
+                if hw.lock().await.write_all(&msg(AUDIO, &bytes)).await.is_err() {
                     break;
                 }
-                let pcm: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                 let _ = heard_tx.try_send(pcm);
+            }
+            Message::Text(t) if started => {
+                // {"type":"tell","text":…}: a short note Haru hears (spoken locally with Kokoro).
+                let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                if v["type"] == "tell" {
+                    let text: String = v["text"].as_str().unwrap_or_default().chars().take(300).collect();
+                    let (inject, haru_dir) = (inject.clone(), dir(&st.cfg));
+                    tokio::spawn(async move {
+                        if let Ok(wav) = crate::local_voice::speak(Some(haru_dir), &text, Some("af_heart")).await {
+                            if let Some((s, rate)) = crate::local_voice::wav_samples(&wav) {
+                                let up = resample(&s, rate, 48_000);
+                                if let Ok(mut q) = inject.lock() {
+                                    q.extend(up);
+                                }
+                            }
+                        }
+                    });
+                }
             }
             Message::Text(t) if !started && serde_json::from_str::<Value>(&t).ok().is_some_and(|v| v["type"] == "start") => {
                 if hw.lock().await.write_all(&msg(START, &body)).await.is_err() {
@@ -283,6 +315,40 @@ async fn bridge(st: AppState, socket: WebSocket) {
     from_haru.abort();
     let _ = listener.await;
     let _ = tx.lock().await.close().await;
+}
+
+/// Linear resampling (speech only; good enough for a spoken note).
+fn resample(s: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if s.is_empty() || from == to {
+        return s.to_vec();
+    }
+    let n = (s.len() as u64 * to as u64 / from as u64) as usize;
+    (0..n)
+        .map(|i| {
+            let x = i as f64 * from as f64 / to as f64;
+            let k = x.floor() as usize;
+            let f = (x - k as f64) as f32;
+            let a = s[k.min(s.len() - 1)];
+            let b = s[(k + 1).min(s.len() - 1)];
+            a + (b - a) * f
+        })
+        .collect()
+}
+
+/// POST /native/speak: text → speech with Kokoro on this Mac (app window only).
+pub async fn speak(State(st): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if session_user(&st, &headers).await.is_none() {
+        return (StatusCode::UNAUTHORIZED, "Sign in first.").into_response();
+    }
+    if !crate::native::is_native(&st, &headers) || headers.get("x-jugg-voice").and_then(|v| v.to_str().ok()) != Some("1") {
+        return (StatusCode::FORBIDDEN, "Speech works only in the Juggernaught app.").into_response();
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let text = v["text"].as_str().unwrap_or_default();
+    match crate::local_voice::speak(Some(dir(&st.cfg)), text, Some("af_heart")).await {
+        Ok(wav) => ([(axum::http::header::CONTENT_TYPE, "audio/wav"), (axum::http::header::CACHE_CONTROL, "no-store")], wav).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+    }
 }
 
 /// Cut the mic stream into utterances and transcribe each one.

@@ -38,5 +38,6 @@ pub const PLAYBOOKS: &str = "## Playbooks: one per kind of asset\n\
 - Icons: `make_icon_set`, up to 12 concrete objects per set, one consistent style. More than 12: a second set.\n\
 - Photos and illustrations: one image with `generate_image` in the brand's imagery style; several at once (a set for the website, a month of social images) with `plan_image_set`, where the owner approves the list first. Video with `generate_video`; narration with `voiceover`.\n\
 - Brand guidelines PDF: `brand_book`.\n\
-- Website pages: `site_pages`, `site_save_page`, then `site_publish` (asks the owner).\n\
+- Website pages: `site_pages`, `site_save_page`, then `site_publish` (asks the owner). To use the owner's own photos or files, call `list_assets` and reference approved ones as `asset:<id>`.\n\
+- Existing files: `list_assets` shows everything in Assets; you always have access to them.\n\
 After making anything, say in one line what it is and that it's in Assets for review; the owner can rate it there.";

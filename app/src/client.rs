@@ -40,6 +40,8 @@ mod js {
         pub fn haru_stop();
         #[wasm_bindgen(js_name = haruMute)]
         pub fn haru_mute(on: bool);
+        #[wasm_bindgen(js_name = haruTell)]
+        pub fn haru_tell(text: &str);
     }
     #[wasm_bindgen(module = "/js/handoff.js")]
     extern "C" {
@@ -258,6 +260,11 @@ pub mod haru {
     /// Silence Haru (while a result is read aloud) without ending the conversation.
     pub fn mute(on: bool) {
         js::haru_mute(on);
+    }
+
+    /// A short spoken note Haru hears (it knows what was handed off or finished).
+    pub fn tell(text: &str) {
+        js::haru_tell(text);
     }
 }
 

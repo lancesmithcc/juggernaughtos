@@ -354,6 +354,9 @@ pub fn ChatPage() -> impl IntoView {
         asked.set(String::new());
         haru_read.set_value(true);
         submit(spoken_request(&words), false);
+        // Haru hears that it's handled, so it moves on instead of asking again.
+        #[cfg(feature = "hydrate")]
+        crate::client::haru::tell("Okay, I've sent that to Juggernaught and it's working on it now. That one's handled.");
     };
     let haru_toggle = move |_| {
         #[cfg(feature = "hydrate")]
@@ -781,6 +784,7 @@ fn read_aloud(reply: &Msg, mic: RwSignal<Mic>) {
             crate::client::haru::mute(true);
             crate::client::voice::speak(&words).await;
             crate::client::haru::mute(false);
+            crate::client::haru::tell(if waiting > 0 { "Juggernaught has that ready, it just needs my okay on screen." } else { "Juggernaught finished that one, it's on screen now." });
             if mic.try_get_untracked() == Some(Mic::Speaking) {
                 let _ = mic.try_set(Mic::Idle);
             }

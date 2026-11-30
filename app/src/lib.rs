@@ -31,6 +31,8 @@ pub mod haru;
 #[cfg(feature = "ssr")]
 pub mod icon_sets;
 #[cfg(feature = "ssr")]
+pub mod local_voice;
+#[cfg(feature = "ssr")]
 pub mod image_sets;
 #[cfg(feature = "ssr")]
 pub mod images;

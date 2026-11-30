@@ -859,7 +859,14 @@ impl Tool for Voiceover {
         let st = crate::media::settings(&self.0).await;
         let title: String = args["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or_else(|| format!("Voiceover · {}", text.chars().take(40).collect::<String>())).chars().take(80).collect();
         if st.voice_engine != "elevenlabs" {
-            return Err(ToolError::Args("Voice is set to Kokoro (on this machine): use the speak tool for this script.".into()));
+            // Kokoro, on this machine.
+            let haru = Some(crate::haru::dir(&self.0.cfg));
+            let voice = args["voice"].as_str();
+            let wav = crate::local_voice::speak(haru, &text, voice).await.map_err(ToolError::Failed)?;
+            let name = format!("voiceover-{}.wav", &jugg_crypto::sha256_hex(&wav)[..10]);
+            std::fs::write(job_path(ctx, &name)?, &wav).map_err(|e| ToolError::Failed(e.to_string()))?;
+            jugg_tools::write_meta(&job_path(ctx, &name)?, AssetKind::Audio, &title, None)?;
+            return Ok(ToolOutput { summary: format!("Voiceover “{title}” made with Kokoro on this Mac. It's in Assets."), files: vec![name.into()], data: Value::Null });
         }
         let mp3 = crate::media::elevenlabs_speech(&self.0, &text, args["voice"].as_str()).await.map_err(ToolError::Failed)?;
         let name = format!("voiceover-{}.mp3", &jugg_crypto::sha256_hex(&mp3)[..10]);
@@ -899,6 +906,38 @@ impl Tool for TweakLogo {
             files: vec![],
             data: json!({ "url": url }),
         })
+    }
+}
+
+/// Everything in Assets, so the agent can use the brand's own files (photos on the
+/// website, the logo in a post): ids, titles, kinds and whether they're approved.
+pub struct ListAssets(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for ListAssets {
+    fn spec(&self) -> ToolSpec {
+        spec("list_assets", "List the owner's files in Assets (photos, illustrations, logos, icon sets, videos, audio, documents), newest first, with each one's id, title, kind and status. Use it whenever the owner refers to existing images or files. On website pages and in social posts, refer to an approved asset as \"asset:<id>\" (only approved ones can be published; ask the owner to approve a draft in Assets first).",
+            json!({"type":"object","properties":{
+                "kind":{"type":"string","description":"optional: image, logo, icon_set, video, audio, social_post, poster, pdf"},
+                "search":{"type":"string","description":"optional words in the title"}}}), Risk::Read)
+    }
+    async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let kind = args["kind"].as_str().unwrap_or_default().to_string();
+        let search = format!("%{}%", args["search"].as_str().unwrap_or_default().to_lowercase().replace(['%', '_'], ""));
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT id, title, kind, status FROM assets WHERE discarded_at IS NULL AND parent_id IS NULL AND (? = '' OR kind = ?) AND lower(title) LIKE ? ORDER BY created_at DESC LIMIT 60",
+        )
+        .bind(&kind)
+        .bind(&kind)
+        .bind(&search)
+        .fetch_all(&self.0.pool)
+        .await
+        .map_err(|e| ToolError::Failed(e.to_string()))?;
+        if rows.is_empty() {
+            return Ok(ToolOutput { summary: "No matching files in Assets.".into(), files: vec![], data: json!([]) });
+        }
+        let lines: Vec<String> = rows.iter().map(|(id, t, k, s)| format!("asset:{id} · {t} · {k} · {}", if s == "final" { "approved" } else { s })).collect();
+        Ok(ToolOutput { summary: lines.join("\n"), files: vec![], data: json!(rows.iter().map(|(id, t, k, s)| json!({"id": id, "title": t, "kind": k, "status": s})).collect::<Vec<_>>()) })
     }
 }
 
