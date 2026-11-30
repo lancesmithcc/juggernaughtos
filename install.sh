@@ -214,6 +214,22 @@ apt-get install -y -qq --no-install-recommends \
   ca-certificates curl tar nftables bubblewrap sqlite3 systemd unattended-upgrades libssl3 >/dev/null \
   || apt-get install -y -qq --no-install-recommends ca-certificates curl tar nftables bubblewrap sqlite3 systemd unattended-upgrades libssl3t64 >/dev/null
 
+# Ubuntu 24.04+ blocks unprivileged user namespaces unless an AppArmor profile
+# allows them. Allow them for bubblewrap only (not system-wide), so tools and
+# agent CLIs can run in their sandbox (production refuses to run them without it).
+if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns && $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) == 1 && -d /etc/apparmor.d ]]; then
+  cat > /etc/apparmor.d/juggernaught-bwrap <<'PROFILE'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile juggernaught-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/juggernaught-bwrap>
+}
+PROFILE
+  apparmor_parser -r /etc/apparmor.d/juggernaught-bwrap && say "AppArmor: bubblewrap may create its sandbox"
+fi
+
 # ------------------------------------------------------------------ users + dirs
 id jugg >/dev/null 2>&1 || useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin --user-group jugg
 id jugg-steward >/dev/null 2>&1 || useradd --system --home-dir /var/lib/juggernaught-steward --shell /usr/sbin/nologin --no-create-home --user-group jugg-steward

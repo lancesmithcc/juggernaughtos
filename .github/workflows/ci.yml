@@ -35,6 +35,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: System packages
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libssl-dev pkg-config clang bubblewrap
+      # Ubuntu 24.04 blocks unprivileged user namespaces by default, which bubblewrap
+      # needs; a Juggernaught server allows them (see install.sh / docs/SECURITY.md).
+      - name: Allow bubblewrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # The desktop crate needs WebKitGTK; --workspace would pull it in, so it is excluded.
       - name: Clippy (correctness and suspicious lints are errors)
         run: cargo clippy --workspace --exclude juggernaught-desktop --all-targets --features juggernaught/ssr -- -D clippy::correctness -D clippy::suspicious

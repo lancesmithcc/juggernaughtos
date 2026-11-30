@@ -1,8 +1,9 @@
 # Desktop app (Tauri)
 
 The desktop app is the whole Juggernaught workspace in one macOS window. It does
-not need a server to host it. The public website still has to be published
-somewhere else, such as Cloudflare Pages, a static host or a VPS.
+not need a server to host it. Websites are built and previewed here; Go live sends
+a published site to the owner's server over SSH (Juggernaught's key or a password)
+or pushes it to a GitHub repository their host deploys from.
 
 ## How it works
 

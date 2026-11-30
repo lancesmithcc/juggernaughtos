@@ -461,61 +461,39 @@ mod ctx {
 
 // ---------------------------------------------------------------- go live
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct GoLiveStep {
-    pub key: String,
-    pub title: String,
-    /// done | active | needs_you | waiting | todo
-    pub status: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Where one website is sent when it's published.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct GoLiveView {
     /// The site this view is about, and every site (id, name, hostname).
     pub site: String,
     pub site_name: String,
     pub sites: Vec<(String, String, String)>,
-    pub domain: Option<String>,
-    /// The registered domain (the parent, for a subdomain).
-    pub apex: Option<String>,
-    pub registered: Option<bool>,
-    pub registrar: Option<String>,
-    pub cloudflare_connected: bool,
-    pub zone_status: Option<String>,
-    /// Cloudflare's nameservers for the domain.
-    pub nameservers: Vec<String>,
-    /// What public DNS shows right now.
-    pub current_ns: Vec<String>,
-    /// vps | other | here
-    pub target: Option<String>,
+    /// ssh | github | "" (not connected yet)
+    pub target: String,
     pub platform: String,
     pub server: String,
     pub ssh_user: String,
     pub ssh_port: u16,
     pub web_root: String,
+    /// key | password
+    pub ssh_auth: String,
+    pub has_password: bool,
     pub server_key_pinned: bool,
-    /// Juggernaught's public SSH key, to add on the server.
+    pub git_repo: String,
+    pub git_branch: String,
+    /// The owner's setup notes for the agent.
+    pub notes: String,
+    /// Juggernaught's public SSH key, to add on the server or as a GitHub deploy key.
     pub public_key: String,
-    /// Commands to prepare a fresh VPS.
-    pub setup_commands: String,
-    /// DNS records to add by hand when not using Cloudflare's API.
-    pub dns_records: Vec<String>,
     pub url: String,
-    pub error: Option<String>,
-    pub checked_at: Option<i64>,
-    /// Title of the first step waiting on the owner.
-    pub needs_you: Option<String>,
-    pub steps: Vec<GoLiveStep>,
-    pub token_url: String,
-    pub sign_up_url: String,
-    pub buy_url: String,
+    pub last_deploy_at: Option<i64>,
+    pub last_deploy_error: Option<String>,
 }
 
-/// Hosting details for one site (from the Go live form).
+/// Where a site is sent (from the Go live form).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct HostingInput {
-    /// vps | other | here
+    /// ssh | github | ""
     pub hosting: String,
     #[serde(default)]
     pub platform: String,
@@ -527,6 +505,18 @@ pub struct HostingInput {
     pub ssh_port: Option<u16>,
     #[serde(default)]
     pub web_root: String,
+    /// key | password
+    #[serde(default)]
+    pub ssh_auth: String,
+    /// A new password (only sent when typed; never sent back).
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub git_repo: String,
+    #[serde(default)]
+    pub git_branch: String,
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[cfg(feature = "ssr")]
@@ -628,39 +618,6 @@ pub async fn go_live(site: Option<String>) -> Result<GoLiveView, ServerFnError> 
 }
 
 #[server]
-pub async fn go_live_check(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
-    let st = ctx::state()?;
-    ctx::owner(&st).await?;
-    let site = golive_site(&st, site).await?;
-    crate::golive::refresh(&st.site, &site).await;
-    Ok(crate::golive::view(&st.site, &site).await)
-}
-
-#[server]
-pub async fn go_live_domain(site: Option<String>, domain: String) -> Result<GoLiveView, ServerFnError> {
-    let st = ctx::state()?;
-    ctx::owner(&st).await?;
-    let site = golive_site(&st, site).await?;
-    crate::golive::set_domain(&st.site, &site, &domain).await.map_err(ServerFnError::new)
-}
-
-#[server]
-pub async fn go_live_token(site: Option<String>, token: String) -> Result<GoLiveView, ServerFnError> {
-    let st = ctx::state()?;
-    ctx::owner(&st).await?;
-    let site = golive_site(&st, site).await?;
-    crate::golive::save_token(&st.site, &site, &token).await.map_err(ServerFnError::new)
-}
-
-#[server]
-pub async fn go_live_forget_token(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
-    let st = ctx::state()?;
-    ctx::owner(&st).await?;
-    let site = golive_site(&st, site).await?;
-    crate::golive::forget_token(&st.site, &site).await.map_err(ServerFnError::new)
-}
-
-#[server]
 pub async fn go_live_hosting(site: Option<String>, hosting: HostingInput) -> Result<GoLiveView, ServerFnError> {
     let st = ctx::state()?;
     ctx::owner(&st).await?;
@@ -685,20 +642,12 @@ pub async fn go_live_forget_server_key(site: Option<String>) -> Result<GoLiveVie
     crate::golive::forget_server_key(&st.site, &site).await.map_err(ServerFnError::new)
 }
 
-#[server]
-pub async fn go_live_point(site: Option<String>) -> Result<GoLiveView, ServerFnError> {
-    let st = ctx::state()?;
-    ctx::owner(&st).await?;
-    let site = golive_site(&st, site).await?;
-    crate::golive::point_domain(&st.site, &site).await.map_err(ServerFnError::new)
-}
-
 /// Start another website (its own pages, domain and hosting). Returns its id.
 #[server]
-pub async fn create_site(name: String, domain: Option<String>) -> Result<String, ServerFnError> {
+pub async fn create_site(name: String) -> Result<String, ServerFnError> {
     let st = ctx::state()?;
     ctx::owner(&st).await?;
-    crate::golive::create_site(&st.site, &name, domain.as_deref()).await.map_err(ServerFnError::new)
+    crate::golive::create_site(&st.site, &name).await.map_err(ServerFnError::new)
 }
 
 // ---------------------------------------------------------------- overview + chat
@@ -727,7 +676,7 @@ pub async fn get_overview() -> Result<Overview, ServerFnError> {
         provider: provider.label(),
         provider_ready,
         suggestions: crate::server::suggestions(&st, setup_complete, provider_ready).await,
-        go_live_needs_you: crate::golive::view(&st.site, crate::site::MAIN).await.needs_you.is_some(),
+        go_live_needs_you: false,
     })
 }
 

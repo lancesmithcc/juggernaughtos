@@ -229,37 +229,37 @@ Internal review of the whole system, done 2026-11-22. Each finding and what chan
 - An earlier Playwright worker that drove ChatGPT was removed: ChatGPT's Cloudflare check and
   Google sign-in block automated browsers, and we don't build bot-check evasion.
 
-### Publishing to the owner's server (SSH)
+### Publishing a site (SSH or GitHub)
+
+Sites are built and previewed locally. On publish, a site with a connection is sent where it lives;
+Juggernaught does not manage domains or DNS.
 
 - Juggernaught makes one ed25519 key of its own (`ssh-keygen`, no passphrase); the private half is sealed
   (`golive:ssh_key`) and only ever written to a 0600 temp file under `data/run/ssh/` for the length of one
-  `ssh` run, then removed. The owner adds the public half to the server. No SSH passwords are asked for or stored.
-- Server, user, port and web folder are validated to plain characters before use; the folder is single-quoted
-  in the remote command. `BatchMode=yes`, `IdentitiesOnly=yes`, a private known-hosts file: the first connection
-  pins the server's host key (`sites.host_key`) and later connections use `StrictHostKeyChecking=yes`. "Forget
-  server key" is an explicit owner action (audited).
-- A publish streams a tar of the release over SSH into `<folder>/.juggernaught-upload`, then copies it into the
-  folder; nothing else there is deleted. Juggernaught never runs sudo; VPS preparation commands are shown for the
-  owner to paste.
-- "Point the domain" uses the Cloudflare token to create a proxied A/AAAA/CNAME record for the site's hostname only.
+  `ssh`/`git` run, then removed. The owner adds the public half to the server, or to a GitHub repository as a
+  deploy key with write access.
+- SSH password login is optional. The password is sealed per site (`sites:ssh_password:<id>`), never sent back
+  to the browser or the agent, and only replaced when a new one is typed. For a run it is written to a 0600
+  temp file read by a 0700 `SSH_ASKPASS` helper (`SSH_ASKPASS_REQUIRE=force`, public-key auth off, one prompt);
+  both are removed afterwards. It never appears on a command line or in logs.
+- Server, user, port, web folder, repository (`owner/name`) and branch are validated to plain characters before
+  use; the folder is single-quoted in the remote command. `IdentitiesOnly=yes`, a private known-hosts file: the
+  first SSH connection pins the server's host key (`sites.host_key`) and later connections use
+  `StrictHostKeyChecking=yes`. "Forget server key" is an explicit owner action (audited).
+- SSH publish streams a tar of the release into `<folder>/.juggernaught-upload`, then copies it into the folder;
+  nothing else there is deleted. Juggernaught never runs sudo.
+- GitHub publish commits the release in a throwaway bare repository and force-pushes it to the chosen branch of
+  `git@github.com:<owner/name>.git` (that branch is replaced; others are untouched). `GIT_TERMINAL_PROMPT=0`,
+  no system git config.
+- The platform name and setup notes are plain text the owner writes for the agent (`go_live_status`); they hold
+  no secrets, and the agent is told never to ask for passwords or keys in chat.
+- Every change (connection saved, password changed, server key forgotten, site sent) is audit-logged.
 
 ### Media engines (OpenRouter, ElevenLabs)
 
 - The OpenRouter key for images and video (`openrouter_media`) and the ElevenLabs key are sealed provider secrets;
   they're sent only to openrouter.ai and api.elevenlabs.io and never to the browser. AI video is off by default and
   each clip starts from an approved brand image.
-
-### Go live (domain and Cloudflare)
-
-- Owner-only server functions. The Cloudflare API token is checked with Cloudflare before it is kept,
-  then sealed (`golive:cloudflare_token`) like other provider secrets; it is never sent to the browser
-  or to the agent, and the agent is told never to ask for it in chat. The pre-filled token link asks
-  only for Zone Edit, DNS Edit and Account Settings Read.
-- Lookups use public services with the domain name only: RDAP (`rdap.org`) for registration and
-  registrar, DNS over HTTPS (`cloudflare-dns.com`) for nameservers. Domains are normalised to plain
-  ASCII hostnames before any request.
-- Juggernaught never buys anything: the owner registers domains on Cloudflare's own page.
-- Every change (domain set, Cloudflare connected or removed, zone added) is audit-logged.
 
 ### Images attached to chat messages
 

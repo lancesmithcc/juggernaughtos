@@ -808,7 +808,7 @@ fn capability(name: &str) -> Option<(&'static str, &'static str, &'static str, &
         "speak" => ("chat", "Voiceovers", "Reads a script aloud for videos, right on this machine.", DRAFT),
         "site_pages" | "site_save_page" => ("page", "Website pages", "Writes and updates pages from checked, accessible blocks.", "Saves drafts; nothing goes live"),
         "site_publish" | "site_rollback" => ("website", "Publishing", "Puts your site live, or rolls it back, only when you say so.", ASKS),
-        "go_live_status" | "go_live_set_domain" => ("golive", "Your domain", "Walks you through putting everything on your own web address.", "Tells you when it needs you"),
+        "go_live_status" => ("golive", "Where your site lives", "Knows where each website is sent and your setup notes for it.", "Reads only"),
         "design_audit" => ("eye", "Design check", "Reviews a page or file against your brand and good practice.", "Looks only"),
         _ => return None,
     })

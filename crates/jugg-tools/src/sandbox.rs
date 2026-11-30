@@ -217,7 +217,7 @@ mod tests {
         // Only PATH, HOME and the tool's own variables reach it; no provider keys.
         std::env::set_var("ANTHROPIC_API_KEY", "secret-should-not-leak");
         let out = run(&spec(dir.path(), "/usr/bin/env", &[])).await.unwrap();
-        assert!(out.stdout.contains("TOOL_SETTING=1"));
+        assert!(out.stdout.contains("TOOL_SETTING=1"), "status {} stdout {:?} stderr {:?}", out.status, out.stdout, out.stderr_tail);
         assert!(!out.stdout.contains("ANTHROPIC_API_KEY"), "{}", out.stdout);
         // Output is capped while it's read.
         let big = run(&spec(dir.path(), "/bin/sh", &["-c", "head -c 5000000 /dev/zero | tr '\\\\0' a"])).await.unwrap();

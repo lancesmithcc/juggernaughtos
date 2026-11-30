@@ -28,7 +28,7 @@ One install is one business, on hardware the owner controls. Intelligence comes 
 
 - **The admin.** Chat is the front door. Around it sit Assets, Website, Brand, Security, Settings and Go live.
 - **Approvals.** Work arrives as drafts that the owner approves. Publishing and anything risky asks first.
-- **Waiting on others.** Some steps need the owner to act outside Juggernaught: ChatGPT for images, Cloudflare for domains, a VPS host. The interface tells them clearly when something "needs you".
+- **Waiting on others.** Some steps need the owner to act outside Juggernaught: ChatGPT for images, adding Juggernaught's key on their server or GitHub. The interface tells them clearly when something "needs you".
 - **Sign-in.** Passkeys, email links, an authenticator app, or recovery codes.
 
 ## Capabilities and Constraints

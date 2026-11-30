@@ -14,7 +14,6 @@ use leptos_axum::{generate_route_list, LeptosRoutes};
 pub fn spawn_background(state: &AppState) -> Result<(), String> {
     lock_workspace(&state.cfg)?;
     tokio::spawn(crate::assets::worker(state.clone()));
-    tokio::spawn(crate::golive::watch(state.clone()));
     // Agent bridge: sandboxed CLIs reach the tools only through this socket.
     let st = state.clone();
     let registry = state.registry.clone();

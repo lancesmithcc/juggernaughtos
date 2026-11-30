@@ -215,7 +215,6 @@ impl AppState {
         registry.register(crate::studio::ListAssets(site.clone()));
         registry.register(crate::studio::LogoFiles(site.clone()));
         registry.register(crate::golive::GoLiveStatus(site.clone()));
-        registry.register(crate::golive::GoLiveDomain(site.clone()));
         registry.register(crate::studio::SocialPost(site.clone()));
         registry.register(crate::studio::BrandBook(site.clone()));
         // The brand logo kit for cards and signatures (replace the built-ins).

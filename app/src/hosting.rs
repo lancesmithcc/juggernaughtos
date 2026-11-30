@@ -1,4 +1,7 @@
-//! Sending a published site to the owner's own server over SSH.
+//! Sending a published site where it lives: the owner's own server over SSH
+//! (Juggernaught's key, or the owner's password via SSH_ASKPASS, never on a
+//! command line), or a GitHub repository (the site is force-pushed to a deploy
+//! branch with Juggernaught's key added there as a deploy key).
 //!
 //! Juggernaught makes one SSH key of its own (ed25519, private half sealed in the
 //! database, never shown); the owner adds the public half to their server. Each
@@ -24,6 +27,28 @@ pub struct Target {
     pub port: u16,
     pub root: String,
     pub host_key: Option<String>,
+    /// key | password
+    pub auth: String,
+    pub password: Option<String>,
+    /// owner/name, and the branch the site is pushed to.
+    pub repo: String,
+    pub branch: String,
+}
+
+pub fn password_aad(site: &str) -> Vec<u8> {
+    format!("sites:ssh_password:{site}").into_bytes()
+}
+
+/// `owner/name` on GitHub.
+pub fn valid_repo(s: &str) -> bool {
+    let mut parts = s.split('/');
+    let ok = |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.len() <= 100 && !p.starts_with(['.', '-']) && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')));
+    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+/// A plain branch name (no options, no ranges).
+pub fn valid_branch(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && !s.starts_with(['-', '/', '.']) && !s.contains("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
 }
 
 /// An IP address or hostname (no user, port or path).
@@ -121,42 +146,87 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
+type TargetRow = (Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>, Option<String>, Option<String>, Option<Vec<u8>>, Option<String>, Option<String>);
+
 pub async fn target(env: &SiteEnv, site: &str) -> Option<Target> {
-    let row: (Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>, Option<String>) =
-        sqlx::query_as("SELECT hosting, server, ssh_user, ssh_port, web_root, host_key FROM sites WHERE id = ?").bind(site).fetch_optional(&env.pool).await.ok().flatten()?;
-    let (hosting, server, user, port, root, host_key) = row;
+    let row: TargetRow = sqlx::query_as("SELECT hosting, server, ssh_user, ssh_port, web_root, host_key, ssh_auth, ssh_password_enc, git_repo, git_branch FROM sites WHERE id = ?")
+        .bind(site)
+        .fetch_optional(&env.pool)
+        .await
+        .ok()
+        .flatten()?;
+    let (hosting, server, user, port, root, host_key, auth, password, repo, branch) = row;
+    let password = password.and_then(|enc| jugg_crypto::open(&env.ring, &enc, &password_aad(site)).ok()).and_then(|p| String::from_utf8(p).ok());
     Some(Target {
-        hosting: hosting.unwrap_or_default(),
+        hosting: match hosting.as_deref() {
+            Some("vps" | "other") => "ssh".into(),
+            other => other.unwrap_or_default().to_string(),
+        },
         server: server.unwrap_or_default(),
         user: user.unwrap_or_default(),
         port: port.and_then(|p| u16::try_from(p).ok()).unwrap_or(22),
         root: root.unwrap_or_default(),
         host_key,
+        auth: auth.unwrap_or_else(|| "key".into()),
+        password,
+        repo: repo.unwrap_or_default(),
+        branch: branch.unwrap_or_else(|| "gh-pages".into()),
     })
 }
 
 impl Target {
-    /// Hosted on the owner's server, with everything needed to send files there.
+    /// Sent to the owner's server over SSH, with everything needed to do it.
     pub fn remote(&self) -> bool {
-        matches!(self.hosting.as_str(), "vps" | "other") && valid_server(&self.server) && valid_user(&self.user) && valid_root(&self.root)
+        self.hosting == "ssh" && valid_server(&self.server) && valid_user(&self.user) && valid_root(&self.root) && (self.auth != "password" || self.password.is_some())
     }
+
+    /// Pushed to a GitHub repository.
+    pub fn github(&self) -> bool {
+        self.hosting == "github" && valid_repo(&self.repo) && valid_branch(&self.branch)
+    }
+}
+
+/// Juggernaught's private key in a 0600 file (removed when dropped).
+async fn key_file(env: &SiteEnv, dir: &Path, n: &str) -> Result<TempFile, String> {
+    let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT ssh_key_enc FROM golive WHERE id = 'golive'").fetch_optional(&env.pool).await.map_err(|e| e.to_string())?.flatten();
+    let key = jugg_crypto::open(&env.ring, &enc.ok_or("Juggernaught's SSH key hasn't been made yet; open Go live first.")?, KEY_AAD).map_err(|_| "couldn't open the SSH key".to_string())?;
+    let f = TempFile(dir.join(format!("id-{n}")));
+    write_private(&f.0, &key)?;
+    Ok(f)
 }
 
 /// Run `command` on the site's server (stdin from `input`, if any). Pins the host
 /// key on first use. Returns stdout.
 async fn ssh(env: &SiteEnv, site: &str, t: &Target, command: &str, input: Option<&Path>) -> Result<String, String> {
-    let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT ssh_key_enc FROM golive WHERE id = 'golive'").fetch_optional(&env.pool).await.map_err(|e| e.to_string())?.flatten();
-    let key = jugg_crypto::open(&env.ring, &enc.ok_or("Juggernaught's SSH key hasn't been made yet; open Go live first.")?, KEY_AAD).map_err(|_| "couldn't open the SSH key".to_string())?;
     let dir = run_dir(env)?;
     let n = jugg_core::new_id();
-    let key_file = TempFile(dir.join(format!("id-{n}")));
-    write_private(&key_file.0, &key)?;
     let known = TempFile(dir.join(format!("known-{n}")));
     let pinned = t.host_key.clone().filter(|k| !k.trim().is_empty());
     write_private(&known.0, pinned.as_deref().unwrap_or("").as_bytes())?;
     let mut cmd = tokio::process::Command::new("ssh");
-    cmd.arg("-i").arg(&key_file.0)
-        .args(["-p", &t.port.to_string(), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR"])
+    // Kept alive until ssh is done: the key, or the password and the helper that reads it.
+    let mut _secrets: Vec<TempFile> = Vec::new();
+    if t.auth == "password" {
+        let pw = t.password.as_deref().ok_or("No password is saved for this server.")?;
+        let pw_file = TempFile(dir.join(format!("pw-{n}")));
+        write_private(&pw_file.0, pw.as_bytes())?;
+        let helper = TempFile(dir.join(format!("askpass-{n}")));
+        write_private(&helper.0, format!("#!/bin/sh\nexec cat '{}'\n", pw_file.0.display()).as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper.0, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        }
+        cmd.env("SSH_ASKPASS", &helper.0).env("SSH_ASKPASS_REQUIRE", "force").env("DISPLAY", ":0");
+        cmd.args(["-o", "BatchMode=no", "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1"]);
+        _secrets.push(pw_file);
+        _secrets.push(helper);
+    } else {
+        let key = key_file(env, &dir, &n).await?;
+        cmd.arg("-i").arg(&key.0).args(["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]);
+        _secrets.push(key);
+    }
+    cmd.args(["-p", &t.port.to_string(), "-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR"])
         .arg("-o").arg(format!("UserKnownHostsFile={}", known.0.display()))
         .arg("-o").arg(if pinned.is_some() { "StrictHostKeyChecking=yes" } else { "StrictHostKeyChecking=accept-new" })
         .arg(format!("{}@{}", t.user, t.server))
@@ -208,6 +278,8 @@ pub fn explain(stderr: &str) -> String {
     let e = stderr.to_ascii_lowercase();
     if e.contains("host key verification failed") || e.contains("remote host identification has changed") {
         "the server's identity changed since the first connection. If you rebuilt the server, press Forget server key on Go live; otherwise don't continue".into()
+    } else if e.contains("permission denied") && e.contains("password") {
+        "the server refused the password (check the user and password)".into()
     } else if e.contains("permission denied") {
         "the server refused the key. Add Juggernaught's public key (shown on Go live) to ~/.ssh/authorized_keys for that user".into()
     } else if e.contains("could not resolve") || e.contains("name or service not known") {
@@ -225,6 +297,13 @@ pub fn explain(stderr: &str) -> String {
 /// Check the server: can we log in, and can we write to the web folder?
 pub async fn test(env: &SiteEnv, site: &str) -> Result<String, String> {
     let t = target(env, site).await.ok_or("no such site")?;
+    if t.hosting == "github" {
+        if !t.github() {
+            return Err("Fill in the repository (owner/name) and branch first.".into());
+        }
+        git(env, &t, &["ls-remote", "--heads", &repo_url(&t.repo)], None).await?;
+        return Ok(format!("Connected to github.com/{}. Publishing pushes the site to the {} branch (replacing what's there).", t.repo, t.branch));
+    }
     if !t.remote() {
         return Err("Fill in the server, SSH user and web folder first.".into());
     }
@@ -241,15 +320,15 @@ pub async fn test(env: &SiteEnv, site: &str) -> Result<String, String> {
 /// site is served from this box.
 pub async fn upload(env: &SiteEnv, site: &str, dir: &Path) -> Option<Result<String, String>> {
     let t = target(env, site).await?;
-    if !matches!(t.hosting.as_str(), "vps" | "other") {
-        return None;
-    }
-    if !t.remote() {
-        return Some(Err("the server details aren't filled in yet (Go live → Where it lives)".into()));
-    }
-    let r = ssh(env, site, &t, &unpack_command(&t.root), Some(dir)).await.and_then(|out| {
-        if out.contains("juggernaught-ok") { Ok(format!("{}:{}", t.server, t.root)) } else { Err("the server didn't confirm the files arrived".into()) }
-    });
+    let r = match t.hosting.as_str() {
+        "github" if t.github() => push(env, &t, dir).await,
+        "github" => Err("the repository isn't filled in yet (Go live)".into()),
+        "ssh" if t.remote() => ssh(env, site, &t, &unpack_command(&t.root), Some(dir)).await.and_then(|out| {
+            if out.contains("juggernaught-ok") { Ok(format!("{}:{}", t.server, t.root)) } else { Err("the server didn't confirm the files arrived".into()) }
+        }),
+        "ssh" => Err("the server details aren't filled in yet (Go live)".into()),
+        _ => return None,
+    };
     let _ = sqlx::query("UPDATE sites SET last_deploy_at = CASE WHEN ? THEN ? ELSE last_deploy_at END, last_deploy_error = ? WHERE id = ?")
         .bind(r.is_ok())
         .bind(jugg_core::now_unix())
@@ -261,22 +340,67 @@ pub async fn upload(env: &SiteEnv, site: &str, dir: &Path) -> Option<Result<Stri
     Some(r)
 }
 
-/// Commands for a fresh Ubuntu/Debian VPS: a web server that serves the folder,
-/// behind Cloudflare. Shown to the owner to paste (Juggernaught never runs sudo).
-pub fn vps_setup(host: &str, root: &str, user: &str, public_key: &str) -> String {
-    let host = if host.is_empty() { "yourdomain.com" } else { host };
-    format!(
-        "# 1. Let Juggernaught in (as the user that owns the web folder)\n\
-         mkdir -p ~/.ssh && chmod 700 ~/.ssh\n\
-         echo '{public_key}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys\n\n\
-         # 2. A web server for the site (Caddy), serving the web folder\n\
-         sudo apt update && sudo apt install -y caddy\n\
-         sudo mkdir -p {root} && sudo chown {user}: {root}\n\
-         printf '%s {{\\n  root * %s\\n  file_server\\n  encode zstd gzip\\n}}\\n' '{host}' '{root}' | sudo tee /etc/caddy/Caddyfile\n\
-         sudo systemctl reload caddy\n\n\
-         # 3. Only Cloudflare and SSH from outside\n\
-         sudo ufw allow OpenSSH && sudo ufw allow 80 && sudo ufw allow 443 && sudo ufw --force enable\n"
-    )
+fn repo_url(repo: &str) -> String {
+    format!("git@github.com:{repo}.git")
+}
+
+/// Run git with Juggernaught's key (and a throwaway known_hosts), in `cwd`.
+async fn git(env: &SiteEnv, _t: &Target, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    let dir = run_dir(env)?;
+    let n = jugg_core::new_id();
+    let key = key_file(env, &dir, &n).await?;
+    let known = TempFile(dir.join(format!("known-{n}")));
+    write_private(&known.0, b"")?;
+    let ssh = format!(
+        "ssh -i '{}' -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile='{}' -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o LogLevel=ERROR",
+        key.0.display(),
+        known.0.display()
+    );
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
+        .env("GIT_SSH_COMMAND", ssh)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(c) = cwd {
+        cmd.current_dir(c);
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(TIMEOUT_SECS), cmd.output()).await.map_err(|_| "GitHub took too long".to_string())?.map_err(|e| format!("couldn't run git: {e}"))?;
+    if !out.status.success() {
+        let e = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        return Err(if e.contains("permission denied") || e.contains("could not read from remote") {
+            "GitHub refused Juggernaught's key. Add the public key (shown on Go live) to the repository as a deploy key with write access".into()
+        } else if e.contains("repository not found") {
+            "that repository wasn't found (check owner/name, and that the deploy key is on it)".into()
+        } else {
+            String::from_utf8_lossy(&out.stderr).lines().find(|l| !l.trim().is_empty()).unwrap_or("git failed").chars().take(200).collect()
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Push the release folder to the repository's deploy branch (replacing what's there).
+async fn push(env: &SiteEnv, t: &Target, dir: &Path) -> Result<String, String> {
+    let work = run_dir(env)?.join(format!("git-{}", jugg_core::new_id()));
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let _cleanup = TempDir(work.clone());
+    let git_dir = format!("--git-dir={}", work.join("repo").display());
+    let tree = format!("--work-tree={}", dir.display());
+    git(env, t, &["init", "-q", "--bare", &work.join("repo").to_string_lossy()], None).await?;
+    git(env, t, &[&git_dir, &tree, "add", "-A"], Some(dir)).await?;
+    git(env, t, &[&git_dir, &tree, "-c", "user.name=Juggernaught", "-c", "user.email=publish@juggernaught.invalid", "commit", "-q", "-m", "Publish from Juggernaught"], Some(dir)).await?;
+    git(env, t, &[&git_dir, "push", "-q", "-f", &repo_url(&t.repo), &format!("HEAD:refs/heads/{}", t.branch)], Some(dir)).await?;
+    Ok(format!("github.com/{} ({})", t.repo, t.branch))
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +425,18 @@ mod tests {
         let c = unpack_command("/var/www/site");
         assert!(c.starts_with("set -e; R='/var/www/site';") && c.ends_with("echo juggernaught-ok"));
         assert!(unpack_command("~/public_html").contains("R=\"$HOME\"/'public_html'"));
+    }
+
+    #[test]
+    fn repos_and_branches_are_plain() {
+        assert!(valid_repo("lance/dilly-site") && valid_repo("Org_1/site.github.io"));
+        for bad in ["", "lance", "a/b/c", "-x/y", "a/.git", "a b/c", "a/b;rm"] {
+            assert!(!valid_repo(bad), "{bad}");
+        }
+        assert!(valid_branch("gh-pages") && valid_branch("deploy/site"));
+        for bad in ["", "-f", "a..b", "/x", "a b", "x;y"] {
+            assert!(!valid_branch(bad), "{bad}");
+        }
     }
 
     #[test]
