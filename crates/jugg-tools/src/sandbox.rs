@@ -93,28 +93,39 @@ pub fn build_command(spec: &SandboxSpec) -> Command {
         if !spec.network {
             c.arg("--unshare-net");
         }
+        // `--clearenv` empties the tool's environment, so its variables are set
+        // with `--setenv` (setting them on bwrap itself wouldn't reach the tool).
         c.arg("--clearenv");
+        for (k, v) in tool_env(spec, true) {
+            c.args(["--setenv", &k, &v]);
+        }
         c.arg(&spec.program);
         c
     } else {
         let mut c = Command::new(&spec.program);
         c.current_dir(&spec.job_dir);
         c.env_clear();
+        c.envs(tool_env(spec, false));
         c
     };
     cmd.args(&spec.args);
-    // Inside bubblewrap the system dirs are all there is; outside it (development
-    // on a Mac), add wherever Node lives so npm tools like HyperFrames can start.
-    cmd.env("PATH", if use_bwrap { "/usr/local/bin:/usr/bin:/bin".to_string() } else { crate::install::tool_path() });
-    cmd.env("HOME", if use_bwrap { "/work".into() } else { spec.job_dir.to_string_lossy().to_string() });
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
     cmd.kill_on_drop(true);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd
+}
+
+/// The tool's whole environment: PATH, HOME and its own declared variables.
+fn tool_env(spec: &SandboxSpec, in_bwrap: bool) -> Vec<(String, String)> {
+    // Inside bubblewrap the system dirs are all there is; outside it (development
+    // on a Mac), add wherever Node lives so npm tools like HyperFrames can start.
+    let mut env = vec![
+        ("PATH".to_string(), if in_bwrap { "/usr/local/bin:/usr/bin:/bin".to_string() } else { crate::install::tool_path() }),
+        ("HOME".to_string(), if in_bwrap { "/work".to_string() } else { spec.job_dir.to_string_lossy().to_string() }),
+    ];
+    env.extend(spec.env.iter().cloned());
+    env
 }
 
 pub async fn run(spec: &SandboxSpec) -> Result<RunResult, ToolError> {
