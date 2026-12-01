@@ -946,8 +946,8 @@ impl Tool for ListAssets {
     async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let kind = args["kind"].as_str().unwrap_or_default().to_string();
         let search = format!("%{}%", args["search"].as_str().unwrap_or_default().to_lowercase().replace(['%', '_'], ""));
-        let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, title, kind, status, style_role FROM assets WHERE discarded_at IS NULL AND parent_id IS NULL AND (? = '' OR kind = ? OR style_role = ?) AND lower(title) LIKE ? ORDER BY created_at DESC LIMIT 60",
+        let rows: Vec<(String, String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, title, kind, status, style_role, style_check_json FROM assets WHERE discarded_at IS NULL AND parent_id IS NULL AND (? = '' OR kind = ? OR style_role = ?) AND lower(title) LIKE ? ORDER BY created_at DESC LIMIT 60",
         )
         .bind(&kind)
         .bind(&kind)
@@ -965,14 +965,23 @@ impl Tool for ListAssets {
         let ref_of = |id: &str| refs.iter().filter(|r| r.asset_id == id).map(|r| name_of(&r.role)).collect::<Vec<_>>();
         let lines: Vec<String> = rows
             .iter()
-            .map(|(id, t, k, s, role)| {
+            .map(|(id, t, k, s, role, check)| {
                 let made_as = role.as_deref().map(|r| format!(" (category: {})", name_of(r))).unwrap_or_default();
                 let marks = ref_of(id);
                 let mark = if marks.is_empty() { String::new() } else { format!(" · style reference: {}", marks.join(", ")) };
-                format!("asset:{id} · {t} · {k}{made_as} · {}{mark}", if s == "final" { "approved" } else { s })
+                let check: Option<crate::style_check::Check> = check.as_deref().and_then(|j| serde_json::from_str(j).ok());
+                let checked = match check {
+                    Some(c) if c.status == "pass" || c.status == "fail" => {
+                        let problems = if c.problems.is_empty() { String::new() } else { format!(": {}", c.problems.join("; ")) };
+                        format!(" · style check {} ({}/10){problems}", c.status, c.score)
+                    }
+                    Some(c) if c.status == "checking" => " · style check running".to_string(),
+                    _ => String::new(),
+                };
+                format!("asset:{id} · {t} · {k}{made_as} · {}{mark}{checked}", if s == "final" { "approved" } else { s })
             })
             .collect();
-        let data: Vec<Value> = rows.iter().map(|(id, t, k, s, role)| json!({"id": id, "title": t, "kind": k, "made_as": role, "status": s, "style_reference_for": ref_of(id)})).collect();
+        let data: Vec<Value> = rows.iter().map(|(id, t, k, s, role, check)| json!({"id": id, "title": t, "kind": k, "made_as": role, "status": s, "style_reference_for": ref_of(id), "style_check": check.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok())})).collect();
         Ok(ToolOutput { summary: lines.join("\n"), files: vec![], data: json!(data) })
     }
 }
@@ -1164,7 +1173,7 @@ pub async fn save_image_key(env: &SiteEnv, key: Option<String>, model: Option<St
 #[async_trait]
 impl Tool for GenerateImage {
     fn spec(&self) -> ToolSpec {
-        spec("generate_image", "Make ONE image (stock-style photo, illustration, character, brand graphic, texture, icon, logo exploration) with GPT Image in the owner's own ChatGPT plan. The brand's palette and imagery rules are written into the prompt for you, and the brand's style references go with it as reference images automatically: the main style reference plus the one for its category. The owner keeps their own image categories (see style_references: e.g. Team portraits, Menu illustrations, Mascot); pass category to make one of them. The first approved image of a category becomes its reference, so until a category has one, make a single image of it and let the owner approve it before making more. To work from existing files (an approved photo to restyle, a character to keep, a layout to follow), pass their asset ids in references. When Codex is signed in on this box the image is made automatically in the background (about a minute); otherwise the owner gets an Open in ChatGPT button and drops the result back here. Either way it lands in Assets for review and you get a message naming it. For a logo (kind logo): don't vectorize it yourself. When the owner approves it in Assets, Vectorverter makes the full logo file set (SVG, PDF, EPS, PNG, WebP) automatically; if they approve it in chat instead, call finish_logo with its asset id. Call once per image the owner needs (at most 3 per reply), then stop and tell the owner in one short sentence that the image is on its way. Never call again for the same image.",
+        spec("generate_image", "Make ONE image (stock-style photo, illustration, character, brand graphic, texture, icon, logo exploration) with GPT Image in the owner's own ChatGPT plan. The brand's palette and imagery rules are written into the prompt for you, and the brand's style references go with it as reference images automatically: the main style reference plus the one for its category. The owner keeps their own image categories (see style_references: e.g. Team portraits, Menu illustrations, Mascot); pass category to make one of them. The first approved image of a category becomes its reference, so until a category has one, make a single image of it and let the owner approve it before making more. Every new image is then style-checked automatically against its references and the brand; one that's off is rejected with the reasons (list_assets shows the style check), so make it again fixing those problems rather than asking the owner to accept it. To work from existing files (an approved photo to restyle, a character to keep, a layout to follow), pass their asset ids in references. When Codex is signed in on this box the image is made automatically in the background (about a minute); otherwise the owner gets an Open in ChatGPT button and drops the result back here. Either way it lands in Assets for review and you get a message naming it. For a logo (kind logo): don't vectorize it yourself. When the owner approves it in Assets, Vectorverter makes the full logo file set (SVG, PDF, EPS, PNG, WebP) automatically; if they approve it in chat instead, call finish_logo with its asset id. Call once per image the owner needs (at most 3 per reply), then stop and tell the owner in one short sentence that the image is on its way. Never call again for the same image.",
             json!({"type":"object","required":["prompt"],"properties":{
                 "prompt":{"type":"string","description":"what to show; the brand rules are added automatically"},
                 "title":{"type":"string","description":"short name for the asset, e.g. 'Homepage hero'"},

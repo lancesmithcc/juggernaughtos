@@ -122,6 +122,36 @@ pub struct Completion<'a> {
     /// Let the model search the web (read-only search, no fetching, no other tools).
     /// Only for research questions; providers without search answer from what they know.
     pub web: bool,
+    /// Pictures the model should look at (PNG, JPEG or WebP files), in order:
+    /// the prompt refers to them as image 1, image 2, ….
+    pub images: &'a [std::path::PathBuf],
+}
+
+/// Each picture of a request copied into the CLI's private working folder as
+/// `look-<n>.<ext>`, so a model allowed to read only that folder can see them.
+/// Returns the relative names, in order.
+pub fn stage_images(cwd: &std::path::Path, images: &[std::path::PathBuf]) -> Result<Vec<String>, AiError> {
+    let mut names = Vec::new();
+    for (i, p) in images.iter().enumerate() {
+        let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).filter(|e| ["png", "jpg", "jpeg", "webp", "gif"].contains(&e.as_str())).unwrap_or_else(|| "png".into());
+        let name = format!("look-{}.{ext}", i + 1);
+        std::fs::copy(p, cwd.join(&name)).map_err(|e| AiError::Provider(format!("couldn't prepare an image: {e}")))?;
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// "data:image/png;base64,…" for a picture file.
+pub fn data_url(path: &std::path::Path) -> Result<String, AiError> {
+    use base64::Engine;
+    let bytes = std::fs::read(path).map_err(|e| AiError::Provider(format!("couldn't read an image: {e}")))?;
+    let mime = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/png",
+    };
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 /// Used until the owner connects a provider in the setup wizard.

@@ -231,6 +231,8 @@ async fn attach_formats(st: &AppState, c: &mut AssetCard) {
 async fn attach_style(st: &AppState, c: &mut AssetCard) {
     c.style_role = sqlx::query_scalar("SELECT style_role FROM assets WHERE id = ?").bind(&c.id).fetch_optional(&st.pool).await.ok().flatten().flatten();
     c.reference_for = sqlx::query_scalar("SELECT role FROM style_refs WHERE asset_id = ?").bind(&c.id).fetch_all(&st.pool).await.unwrap_or_default();
+    let check: Option<String> = sqlx::query_scalar("SELECT style_check_json FROM assets WHERE id = ?").bind(&c.id).fetch_optional(&st.pool).await.ok().flatten().flatten();
+    c.style_check = check.and_then(|j| serde_json::from_str(&j).ok());
 }
 
 /// The owner's high/low rating of this asset, if any.
@@ -335,6 +337,7 @@ pub fn to_card(brand: &jugg_brand::BrandStandards, (id, kind, title, status, mim
         score_note: String::new(),
         style_role: None,
         reference_for: vec![],
+        style_check: None,
     }
 }
 
@@ -673,7 +676,9 @@ pub async fn decide(st: &AppState, user: &str, id: &str, approve: bool, reason: 
     if approve {
         crate::folder::sync_asset(&st.site, id).await;
         // The first approved image of a kind sets that kind's style (and the main one).
-        crate::style_refs::adopt_first(&st.site, id).await;
+        if !crate::style_refs::adopt_first(&st.site, id).await.is_empty() {
+            crate::style_check::fill_notes(st);
+        }
     }
     card(st, id).await.ok_or_else(|| "Asset not found.".into())
 }

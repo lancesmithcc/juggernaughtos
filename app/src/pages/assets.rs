@@ -146,6 +146,38 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
     let renaming = RwSignal::new(None::<String>);
     let tweak_here = use_context::<TweakTarget>();
     let style = slots();
+    // While its style is being checked, look again every few seconds.
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        if card.with(|c| c.style_check.as_ref().is_some_and(|s| s.status == "checking")) {
+            set_timeout(
+                move || {
+                    let Some(id) = card.try_with_untracked(|c| c.id.clone()) else { return };
+                    leptos::task::spawn_local(async move {
+                        if let Ok(c) = crate::api::get_asset_card(id).await {
+                            let _ = card.try_set(c);
+                        }
+                    });
+                },
+                std::time::Duration::from_secs(6),
+            );
+        }
+    });
+    let recheck = move |_| {
+        note.set(None);
+        let id = card.get_untracked().id;
+        card.update(|c| c.style_check = Some(crate::api::StyleCheckView { status: "checking".into(), ..Default::default() }));
+        leptos::task::spawn_local(async move {
+            match crate::api::recheck_style(id).await {
+                Ok(c) => {
+                    let _ = card.try_set(c);
+                }
+                Err(e) => {
+                    let _ = note.try_set(Some(server_msg(e)));
+                }
+            }
+        });
+    };
     // Make this approved picture a style reference (main, or one of the categories).
     let use_as_ref = move |role: String| {
         note.set(None);
@@ -308,6 +340,25 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                             }.into_any(),
                         }}
                         {c.tweak_of_title.clone().filter(|_| c.status != "final").map(|t| view! { <p class="tweak-of">{format!("A tweak of “{t}”")}</p> })}
+                        {c.style_check.clone().map(|s| {
+                            let checking = s.status == "checking";
+                            let head = check_text(&crate::api::StyleCheckView { problems: vec![], ..s.clone() });
+                            let problems = s.problems.clone();
+                            view! {
+                                <div class="style-check" data-status=s.status.clone() role="status">
+                                    <p>
+                                        {if checking { view! { <span class="spinner"></span> }.into_any() } else { ().into_any() }}
+                                        {head}
+                                        {(!checking).then(|| view! { " " <button type="button" class="linkish" on:click=recheck>"Check again"</button> })}
+                                    </p>
+                                    {(!problems.is_empty()).then(|| view! {
+                                        <details><summary>{format!("What it noticed ({})", problems.len())}</summary>
+                                            <ul>{problems.into_iter().map(|p| view! { <li>{p}</li> }).collect_view()}</ul>
+                                        </details>
+                                    })}
+                                </div>
+                            }
+                        })}
                         {(!c.reference_for.is_empty()).then(|| view! {
                             <p><span class="ref-badge" title="New images of this kind are drawn to match it">{format!("Style reference · {}", c.reference_for.iter().map(|r| style.label(r)).collect::<Vec<_>>().join(", "))}</span></p>
                         })}
@@ -577,6 +628,18 @@ fn IconSetSheet(id: String, title: String, open: RwSignal<bool>) -> impl IntoVie
     }
 }
 
+/// A style check as one paragraph for the owner.
+fn check_text(s: &crate::api::StyleCheckView) -> String {
+    let head = match s.status.as_str() {
+        "pass" => format!("On style ({}/10).", s.score),
+        "fail" => format!("Off style ({}/10), so it was rejected.", s.score),
+        "skipped" => "Not checked.".to_string(),
+        _ => "Checking the style…".to_string(),
+    };
+    let problems = if s.problems.is_empty() { String::new() } else { format!(" Problems: {}.", s.problems.join("; ")) };
+    format!("{head} {}{problems}", s.summary).trim().to_string()
+}
+
 /// What the viewer shows for an asset card.
 fn shown_for(c: &AssetCard) -> crate::app::Shown {
     use crate::app::{Media, Shot, Shown};
@@ -592,6 +655,7 @@ fn shown_for(c: &AssetCard) -> crate::app::Shown {
             title: c.title.clone(),
             shots: vec![Shot { label: c.title.clone(), src, dark: false, media, pdf: c.mime.starts_with("application/pdf") }],
             downloads: if final_ { vec![("Download".into(), format!("{}/download", c.url))] } else { vec![] },
+            notes: c.style_check.as_ref().filter(|s| s.status != "checking").map(|s| vec![("Style check".to_string(), check_text(s))]).unwrap_or_default(),
         };
     }
     // The lockups, in the order people reach for them.
@@ -606,7 +670,7 @@ fn shown_for(c: &AssetCard) -> crate::app::Shown {
     }
     let mut downloads: Vec<(String, String)> = c.formats.iter().map(|(l, id)| (l.clone(), format!("/files/asset/{id}/download"))).collect();
     downloads.push(("Original drawing".into(), format!("{}/download", c.url)));
-    Shown { title: c.title.clone(), shots, downloads }
+    Shown { title: c.title.clone(), shots, downloads, notes: vec![] }
 }
 
 const KINDS: &[(&str, &str)] = &[

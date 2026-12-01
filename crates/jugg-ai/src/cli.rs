@@ -210,16 +210,37 @@ impl Provider for ClaudeCodeCli {
         // a plain question and a plain answer, under our own system prompt.
         // With `web`, the one tool is WebSearch (no WebFetch: nothing the page says
         // reaches a URL we'd load).
-        let tools = if req.web { "WebSearch" } else { "" };
+        // With images, the one other tool is Read, allowed only inside this request's
+        // own scratch folder, where the pictures are copied.
+        let looks = crate::stage_images(req.cwd, req.images)?;
+        let tools = match (req.web, looks.is_empty()) {
+            (true, true) => "WebSearch",
+            (true, false) => "WebSearch,Read",
+            (false, false) => "Read",
+            (false, true) => "",
+        };
         cmd.args(["-p", "--output-format", "json", "--tools", tools, "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"])
             .args(["--system-prompt", req.system]);
+        let mut allowed: Vec<&str> = Vec::new();
         if req.web {
-            cmd.args(["--allowedTools", "WebSearch"]);
+            allowed.push("WebSearch");
+        }
+        if !looks.is_empty() {
+            allowed.push("Read(./look-*)");
+        }
+        if !allowed.is_empty() {
+            cmd.args(["--allowedTools", &allowed.join(",")]);
         }
         if let Some(m) = &self.model {
             cmd.args(["--model", m]);
         }
-        let out = run_once(cmd, req.prompt).await?;
+        let prompt = if looks.is_empty() {
+            req.prompt.to_string()
+        } else {
+            let list: Vec<String> = looks.iter().enumerate().map(|(i, n)| format!("image {} = ./{n}", i + 1)).collect();
+            format!("Open each of these pictures with the Read tool before answering ({}).\n\n{}", list.join(", "), req.prompt)
+        };
+        let out = run_once(cmd, &prompt).await?;
         let v: Value = serde_json::from_str(out.trim()).map_err(|e| AiError::Provider(format!("unreadable reply: {e}")))?;
         if v["is_error"].as_bool() == Some(true) {
             return Err(AiError::Provider(v["result"].as_str().unwrap_or("provider error").chars().take(200).collect()));
@@ -339,6 +360,10 @@ impl Provider for CodexCli {
         cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only"]);
         if let Some(m) = &self.model {
             cmd.args(["--model", m]);
+        }
+        // Attached in order: the prompt calls them image 1, image 2, ….
+        for p in req.images {
+            cmd.arg(format!("--image={}", p.display()));
         }
         cmd.args(["--", "-"]);
         let out = run_once(cmd, &format!("{}\n\n---\n\n{}", req.system, req.prompt)).await?;

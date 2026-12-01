@@ -93,7 +93,16 @@ impl Provider for OpenRouter {
         }
     }
     async fn complete(&self, req: Completion<'_>) -> Result<String, AiError> {
-        let messages = [json!({"role": "system", "content": req.system}), json!({"role": "user", "content": req.prompt})];
+        let user = if req.images.is_empty() {
+            json!(req.prompt)
+        } else {
+            let mut parts = vec![json!({ "type": "text", "text": req.prompt })];
+            for p in req.images {
+                parts.push(json!({ "type": "image_url", "image_url": { "url": crate::data_url(p)? } }));
+            }
+            json!(parts)
+        };
+        let messages = [json!({"role": "system", "content": req.system}), json!({"role": "user", "content": user})];
         let body = request_body(&self.model, &messages, &[], req.web);
         Ok(self.send_completion(body).await?.text)
     }

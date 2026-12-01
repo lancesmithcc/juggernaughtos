@@ -206,6 +206,9 @@ fn StyleReferences() -> impl IntoView {
     let (new_name, new_base, new_notes) = (RwSignal::new(String::new()), RwSignal::new("illustration".to_string()), RwSignal::new(String::new()));
     let edit_name = RwSignal::new(String::new());
     let edit_notes = RwSignal::new(String::new());
+    // Style notes of a reference being edited: (role, text).
+    let style_edit = RwSignal::new(None::<(String, String)>);
+    let lightbox = use_context::<crate::app::LightboxCtx>();
     let slots = use_context::<crate::pages::assets::StyleSlots>();
     let done = move |r: Result<Vec<crate::api::StyleRefView>, ServerFnError>| match r {
         Ok(_) => {
@@ -226,6 +229,10 @@ fn StyleReferences() -> impl IntoView {
         let (n, t) = (edit_name.get_untracked(), edit_notes.get_untracked());
         editing.set(None);
         leptos::task::spawn_local(async move { done(crate::api::update_image_category(id, n, t).await) })
+    };
+    let save_style_notes = move |role: String, text: String| {
+        style_edit.set(None);
+        leptos::task::spawn_local(async move { done(crate::api::set_style_notes(role, text).await) })
     };
     let add = move |_| {
         let (n, b, t) = (new_name.get_untracked(), new_base.get_untracked(), new_notes.get_untracked());
@@ -261,7 +268,22 @@ fn StyleReferences() -> impl IntoView {
                                     {match r.asset.clone() {
                                         Some(a) => {
                                             let src = a.preview_url.clone().unwrap_or_else(|| a.url.clone());
-                                            view! { <a class="style-ref-art" href=a.url.clone() target="_blank" rel="noopener" data-lightbox="" data-title=a.title.clone()><img src=src alt=a.title.clone() loading="lazy"/></a> }.into_any()
+                                            // Opens with how its style applies and the prompt that made it.
+                                            let shown = crate::app::Shown {
+                                                title: format!("{} · style reference", r.label),
+                                                shots: vec![crate::app::Shot { label: a.title.clone(), src: a.url.clone(), dark: false, media: crate::app::Media::Image, pdf: false }],
+                                                downloads: vec![],
+                                                notes: [
+                                                    Some(("How this style applies".to_string(), if r.style_notes.trim().is_empty() { "Being written from the image… (or write your own with Edit notes)".to_string() } else { r.style_notes.clone() })),
+                                                    (!r.prompt.trim().is_empty()).then(|| ("Made with this prompt".to_string(), r.prompt.clone())),
+                                                ].into_iter().flatten().collect(),
+                                            };
+                                            view! {
+                                                <a class="style-ref-art" href=a.url.clone() target="_blank" rel="noopener" title="See how this style applies"
+                                                    on:click=move |ev| if let Some(lb) = lightbox { ev.prevent_default(); lb.show(shown.clone()); }>
+                                                    <img src=src alt=a.title.clone() loading="lazy"/>
+                                                </a>
+                                            }.into_any()
                                         }
                                         None => view! { <span class="style-ref-art" aria-hidden="true"><crate::icons::Icon name="image" size=40 stroke=1.5/></span> }.into_any(),
                                     }}
@@ -281,6 +303,33 @@ fn StyleReferences() -> impl IntoView {
                                             {(!notes_e.is_empty()).then(|| view! { <p class="style-ref-notes">{notes_e.clone()}</p> })}
                                         }.into_any()
                                     }}
+                                    {r.asset.is_some().then(|| {
+                                        let (role_n, notes_n) = (role.clone(), r.style_notes.clone());
+                                        view! {
+                                            {move || match style_edit.get().filter(|(x, _)| *x == role_n) {
+                                                Some((_, text)) => {
+                                                    let (id_s, id_w) = (role_n.clone(), role_n.clone());
+                                                    view! {
+                                                        <div class="style-ref-notes-edit">
+                                                            <textarea rows="5" aria-label="How this style applies" prop:value=text on:input=move |ev| style_edit.update(|e| if let Some(e) = e { e.1 = event_target_value(&ev) })></textarea>
+                                                            <div class="row-actions">
+                                                                <button type="button" class="btn primary small" on:click=move |_| save_style_notes(id_s.clone(), style_edit.get_untracked().map(|e| e.1).unwrap_or_default())>"Save notes"</button>
+                                                                <button type="button" class="btn ghost small" title="Clear them and have them written again from the image" on:click=move |_| save_style_notes(id_w.clone(), String::new())>"Write again"</button>
+                                                                <button type="button" class="btn ghost small" on:click=move |_| style_edit.set(None)>"Cancel"</button>
+                                                            </div>
+                                                        </div>
+                                                    }.into_any()
+                                                }
+                                                None => {
+                                                    let (id, text) = (role_n.clone(), notes_n.clone());
+                                                    view! {
+                                                        <p class="style-ref-notes" title="How this style applies">{if notes_n.trim().is_empty() { "Style notes are being written from the image…".to_string() } else { notes_n.replace('\n', " · ") }}</p>
+                                                        <p><button type="button" class="linkish" on:click=move |_| style_edit.set(Some((id.clone(), text.clone())))>"Edit notes"</button></p>
+                                                    }.into_any()
+                                                }
+                                            }}
+                                        }
+                                    })}
                                     <p>{match &r.asset {
                                         Some(a) => format!("Reference: {} · {}", a.title, if r.how == "first" { "first approved" } else { "your choice" }),
                                         None if main => "No reference yet: the first approved image sets it.".to_string(),

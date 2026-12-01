@@ -806,6 +806,8 @@ async fn finish(st: &AppState, user: &str, id: &str, asset: &str) -> Result<crat
         .await
         .map_err(|e| e.to_string())?;
     let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, "images.handoff_added", &json!({ "handoff": id, "asset": asset })).await;
+    // Every new picture is checked against its style references and the brand.
+    crate::style_check::check_new(st, asset);
     let row: HandoffRow = sqlx::query_as(handoff_row!("WHERE id = ?")).bind(id).fetch_one(&st.pool).await.map_err(|e| e.to_string())?;
     Ok(view(st, row).await)
 }

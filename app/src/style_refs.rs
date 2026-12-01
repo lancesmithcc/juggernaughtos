@@ -167,28 +167,30 @@ async fn valid_role(env: &SiteEnv, role: &str) -> bool {
     role == "main" || category(env, role).await.is_some_and(|c| c.id == role)
 }
 
-/// One reference in place: (role, asset id, asset title, how it was chosen: first | owner).
+/// One reference in place: (role, asset id, asset title, how it was chosen:
+/// first | owner, and notes on how its style applies).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ref {
     pub role: String,
     pub asset_id: String,
     pub title: String,
     pub how: String,
+    pub notes: String,
 }
 
 /// The references in place (main first, then the categories' order). A
 /// discarded asset, or a removed category, stops counting.
 pub async fn list(env: &SiteEnv) -> Vec<Ref> {
-    let rows: Vec<(String, String, String, String, Option<i64>)> = sqlx::query_as(
-        "SELECT r.role, r.asset_id, a.title, r.how, c.position FROM style_refs r JOIN assets a ON a.id = r.asset_id \
+    type Row = (String, String, String, String, Option<i64>, String);
+    let mut rows: Vec<Row> = sqlx::query_as(
+        "SELECT r.role, r.asset_id, a.title, r.how, c.position, r.notes FROM style_refs r JOIN assets a ON a.id = r.asset_id \
          LEFT JOIN image_categories c ON c.id = r.role WHERE a.discarded_at IS NULL AND (r.role = 'main' OR c.id IS NOT NULL)",
     )
     .fetch_all(&env.pool)
     .await
     .unwrap_or_default();
-    let mut rows = rows;
     rows.sort_by_key(|r| if r.0 == "main" { -1 } else { r.4.unwrap_or(999) });
-    rows.into_iter().map(|(role, asset_id, title, how, _)| Ref { role, asset_id, title, how }).collect()
+    rows.into_iter().map(|(role, asset_id, title, how, _, notes)| Ref { role, asset_id, title, how, notes }).collect()
 }
 
 /// After an image is approved: if it's the first approved image of its category,
@@ -252,7 +254,8 @@ pub async fn set(env: &SiteEnv, actor: &str, role: &str, asset_id: &str) -> Resu
     if status != "final" {
         return Err("Approve it in Assets first: only approved images can set the style.".into());
     }
-    sqlx::query("INSERT INTO style_refs (role, asset_id, how, set_at) VALUES (?, ?, 'owner', ?) ON CONFLICT(role) DO UPDATE SET asset_id = excluded.asset_id, how = 'owner', set_at = excluded.set_at")
+    // A new picture: its notes are written afresh (see `crate::style_check::fill_notes`).
+    sqlx::query("INSERT INTO style_refs (role, asset_id, how, set_at, notes) VALUES (?, ?, 'owner', ?, '') ON CONFLICT(role) DO UPDATE SET asset_id = excluded.asset_id, how = 'owner', set_at = excluded.set_at, notes = CASE WHEN style_refs.asset_id = excluded.asset_id THEN style_refs.notes ELSE '' END")
         .bind(role)
         .bind(asset_id)
         .bind(jugg_core::now_unix())
@@ -260,7 +263,20 @@ pub async fn set(env: &SiteEnv, actor: &str, role: &str, asset_id: &str) -> Resu
         .await
         .map_err(|e| e.to_string())?;
     let _ = jugg_db::audit::append(&env.pool, Some(&env.signer), actor, "style.reference_set", &serde_json::json!({ "asset": asset_id, "roles": [role], "how": "owner" })).await;
-    Ok(Ref { role: role.into(), asset_id: asset_id.into(), title, how: "owner".into() })
+    Ok(Ref { role: role.into(), asset_id: asset_id.into(), title, how: "owner".into(), notes: String::new() })
+}
+
+/// The owner's (or the AI's first draft of) notes on how a reference's style applies.
+pub async fn set_notes(env: &SiteEnv, actor: &str, role: &str, notes: &str) -> Result<(), String> {
+    let notes = clean(notes, 1200);
+    let n = sqlx::query("UPDATE style_refs SET notes = ? WHERE role = ?").bind(&notes).bind(role).execute(&env.pool).await.map_err(|e| e.to_string())?.rows_affected();
+    if n == 0 {
+        return Err("That style reference is gone.".into());
+    }
+    if actor != "system" {
+        let _ = jugg_db::audit::append(&env.pool, Some(&env.signer), actor, "style.notes_changed", &serde_json::json!({ "role": role })).await;
+    }
+    Ok(())
 }
 
 /// Clear a slot: the next approved image of that kind becomes its reference.
@@ -338,12 +354,15 @@ pub async fn note(env: &SiteEnv, role: Option<&str>, ids: &[String]) -> String {
             let n = i + 1;
             let is = |slot: &str| refs.iter().any(|r| r.role == slot && r.asset_id == *id);
             let own = cat.as_ref().filter(|c| is(&c.id));
+            let how = |slot: &str| {
+                refs.iter().find(|r| r.role == slot && r.asset_id == *id).map(|r| r.notes.trim().replace('\n', "; ")).filter(|n| !n.is_empty()).map(|n| format!(" How the style applies: {n}.")).unwrap_or_default()
+            };
             if let Some(c) = own.filter(|c| c.base == "character") {
-                format!("Image {n} is the brand's “{}” character: draw this same character (face, proportions, outfit, colours, line style); only pose, expression and setting change.", c.name)
+                format!("Image {n} is the brand's “{}” character: draw this same character (face, proportions, outfit, colours, line style); only pose, expression and setting change.{}", c.name, how(&c.id))
             } else if let Some(c) = own {
-                format!("Image {n} is the style reference for the “{}” images: match it closely (rendering, colour, light, line, finish).", c.name)
+                format!("Image {n} is the style reference for the “{}” images: match it closely (rendering, colour, light, line, finish).{}", c.name, how(&c.id))
             } else if is("main") {
-                format!("Image {n} is the brand's main style reference: keep its overall look and mood.")
+                format!("Image {n} is the brand's main style reference: keep its overall look and mood.{}", how("main"))
             } else {
                 format!("Image {n} is an asset the owner chose to work from: use it as the request says.")
             }

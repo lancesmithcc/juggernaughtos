@@ -335,6 +335,9 @@ pub struct Shown {
     pub shots: Vec<Shot>,
     /// (label, url) — each a real download.
     pub downloads: Vec<(String, String)>,
+    /// Text that goes with the picture: (heading, text), e.g. a style reference's
+    /// notes and the prompt it was made with.
+    pub notes: Vec<(String, String)>,
 }
 
 /// The workspace's one viewer; any page can open it.
@@ -367,7 +370,7 @@ fn open_marked_link(ev: &leptos::ev::MouseEvent, lb: LightboxCtx) {
         };
         let downloads = a.get_attribute("data-download").map(|d| vec![("Download".to_string(), d)]).unwrap_or_default();
         let pdf = media == Media::Page && a.get_attribute("data-pdf").is_some();
-        lb.show(Shown { title: title.clone(), shots: vec![Shot { label: title, src, dark: false, media, pdf }], downloads });
+        lb.show(Shown { title: title.clone(), shots: vec![Shot { label: title, src, dark: false, media, pdf }], downloads, notes: vec![] });
     }
     #[cfg(not(feature = "hydrate"))]
     let _ = (ev, lb);
@@ -462,6 +465,13 @@ fn Lightbox() -> impl IntoView {
                                         on:click=move |_| at.set(i)><img src=sh.src.clone() alt=""/></button></li>
                                 }).collect_view()}
                             </ul>
+                        })}
+                        {(!s.notes.is_empty()).then(|| view! {
+                            <div class="lightbox-notes">
+                                {s.notes.iter().map(|(h, t)| view! {
+                                    <section><h3>{h.clone()}</h3>{t.lines().map(|l| view! { <p>{l.to_string()}</p> }).collect_view()}</section>
+                                }).collect_view()}
+                            </div>
                         })}
                         {(!s.downloads.is_empty()).then(|| view! {
                             <div class="lightbox-downloads">

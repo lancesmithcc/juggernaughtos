@@ -74,6 +74,22 @@ pub struct AssetCard {
     /// The style references it is: "main" and/or its category.
     #[serde(default)]
     pub reference_for: Vec<String>,
+    /// The AI's style check of a newly made picture.
+    #[serde(default)]
+    pub style_check: Option<StyleCheckView>,
+}
+
+/// A picture's style check: checking | pass | fail | skipped, its score out of
+/// 10, a sentence for the owner and the problems found.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct StyleCheckView {
+    pub status: String,
+    #[serde(default)]
+    pub score: u8,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub problems: Vec<String>,
 }
 
 /// The main style, or one of the owner's image categories, with its reference.
@@ -90,6 +106,12 @@ pub struct StyleRefView {
     pub asset: Option<AssetCard>,
     /// first (the first approved one) | owner (chosen)
     pub how: String,
+    /// How this reference's style applies (written from the image, editable).
+    #[serde(default)]
+    pub style_notes: String,
+    /// The prompt the reference image was made with, if it was made here.
+    #[serde(default)]
+    pub prompt: String,
 }
 
 #[cfg(feature = "ssr")]
@@ -97,6 +119,10 @@ async fn style_ref_views(st: &crate::server::AppState) -> Vec<StyleRefView> {
     let refs = crate::style_refs::list(&st.site).await;
     let mut slots: Vec<(String, String, String, String)> = vec![("main".into(), "Main style".into(), String::new(), String::new())];
     slots.extend(crate::style_refs::categories(&st.site).await.into_iter().map(|c| (c.id, c.name, c.base, c.notes)));
+    // References still waiting for their notes get them written now.
+    if refs.iter().any(|r| r.notes.trim().is_empty()) {
+        crate::style_check::fill_notes(st);
+    }
     let mut out = Vec::new();
     for (role, label, base, notes) in slots {
         let r = refs.iter().find(|r| r.role == role);
@@ -104,7 +130,18 @@ async fn style_ref_views(st: &crate::server::AppState) -> Vec<StyleRefView> {
             Some(r) => crate::assets::card(st, &r.asset_id).await,
             None => None,
         };
-        out.push(StyleRefView { role, label, base, notes, asset, how: r.map(|r| r.how.clone()).unwrap_or_default() });
+        let prompt = match r {
+            Some(r) => jugg_db::sqlx::query_scalar::<_, Option<String>>("SELECT json_extract(recipe_json, '$.args.prompt') FROM assets WHERE id = ?")
+                .bind(&r.asset_id)
+                .fetch_optional(&st.pool)
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        out.push(StyleRefView { role, label, base, notes, asset, how: r.map(|r| r.how.clone()).unwrap_or_default(), style_notes: r.map(|r| r.notes.clone()).unwrap_or_default(), prompt });
     }
     out
 }
@@ -150,7 +187,29 @@ pub async fn set_style_ref(role: String, asset: String) -> Result<Vec<StyleRefVi
     let st = ctx::state()?;
     let user = ctx::owner(&st).await?;
     crate::style_refs::set(&st.site, &user, &role, &asset).await.map_err(ServerFnError::new)?;
+    crate::style_check::fill_notes(&st);
     Ok(style_ref_views(&st).await)
+}
+
+/// The owner's words on how a reference's style applies (empty: write them again from the image).
+#[server]
+pub async fn set_style_notes(role: String, notes: String) -> Result<Vec<StyleRefView>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::style_refs::set_notes(&st.site, &user, &role, &notes).await.map_err(ServerFnError::new)?;
+    if notes.trim().is_empty() {
+        crate::style_check::fill_notes(&st);
+    }
+    Ok(style_ref_views(&st).await)
+}
+
+/// Check a picture's style again (after the references changed, say).
+#[server]
+pub async fn recheck_style(asset: String) -> Result<AssetCard, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::owner(&st).await?;
+    crate::style_check::check(&st, &asset).await.ok_or_else(|| ServerFnError::new("Only pictures get a style check."))?;
+    crate::assets::card(&st, &asset).await.ok_or_else(|| ServerFnError::new("Asset not found."))
 }
 
 /// Clear a reference: the next approved image of that kind takes its place.

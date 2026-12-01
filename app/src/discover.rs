@@ -31,11 +31,16 @@ async fn mark_mode(st: &AppState, id: &str) -> String {
 /// One tool-free question to the connected AI. `None` when there's no AI, it
 /// fails, or it's too slow: discovery always has a way forward without it.
 pub(crate) async fn ask_ai(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64) -> Option<String> {
-    ask(st, job, system, prompt, secs, false).await
+    ask(st, job, system, prompt, secs, false, &[]).await
+}
+
+/// [`ask_ai`] with pictures for the model to look at (image 1, image 2, … in order).
+pub(crate) async fn ask_ai_seeing(st: &AppState, job: &str, system: &str, prompt: &str, images: &[std::path::PathBuf], secs: u64) -> Option<String> {
+    ask(st, job, system, prompt, secs, false, images).await
 }
 
 /// [`ask_ai`], optionally letting the model search the web (research only).
-async fn ask(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64, web: bool) -> Option<String> {
+async fn ask(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64, web: bool, images: &[std::path::PathBuf]) -> Option<String> {
     let provider = st.provider().await;
     if provider.kind() == jugg_ai::ProviderKind::Offline {
         return None;
@@ -49,7 +54,7 @@ async fn ask(st: &AppState, job: &str, system: &str, prompt: &str, secs: u64, we
             return None;
         }
     };
-    let req = jugg_ai::Completion { system, prompt, cwd: &dir, sandbox: sandbox.as_ref(), web };
+    let req = jugg_ai::Completion { system, prompt, cwd: &dir, sandbox: sandbox.as_ref(), web, images };
     let started = std::time::Instant::now();
     let out = match tokio::time::timeout(std::time::Duration::from_secs(secs), provider.complete(req)).await {
         Ok(Ok(t)) => Some(t),
@@ -125,7 +130,7 @@ pub async fn questions(st: &AppState, user: &str, seed: Answers) -> Result<(Stri
 /// Research the competition and store what was found ('none' when nothing was).
 async fn research(st: &AppState, id: &str, ans: &Answers) {
     let (system, prompt) = discovery::research_prompt(ans);
-    let found = ask(st, &format!("discovery-{id}-research"), &system, &prompt, RESEARCH_SECS, true).await.and_then(|r| discovery::parse_research(&r));
+    let found = ask(st, &format!("discovery-{id}-research"), &system, &prompt, RESEARCH_SECS, true, &[]).await.and_then(|r| discovery::parse_research(&r));
     let json = found.as_ref().and_then(|r| serde_json::to_string(r).ok()).unwrap_or_else(|| "none".into());
     tracing::info!(discovery = %id, competitors = found.as_ref().map(|r| r.competitors.len()).unwrap_or(0), "discovery: research done");
     let _ = sqlx::query("UPDATE brand_discoveries SET research_json = ? WHERE id = ?").bind(json).bind(id).execute(&st.pool).await;
