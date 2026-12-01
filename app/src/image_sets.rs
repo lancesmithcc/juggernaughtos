@@ -47,7 +47,9 @@ pub fn clean_item(i: &ImageSetItemView, position: usize) -> Option<ImageSetItemV
     if subject.is_empty() {
         return None;
     }
-    let kind = if kinds().contains(&i.kind.as_str()) { i.kind.clone() } else { "photo".into() };
+    // A base kind, or one of the owner's category ids (checked when it's made).
+    let slug_like = !i.kind.is_empty() && i.kind.len() <= 48 && i.kind.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let kind = if kinds().contains(&i.kind.as_str()) || slug_like { i.kind.clone() } else { "photo".into() };
     let format = if ["square", "landscape", "portrait"].contains(&i.format.as_str()) { i.format.clone() } else { "square".into() };
     Some(ImageSetItemView {
         id: i.id.clone(),
@@ -97,11 +99,23 @@ pub fn fallback_items(brief: &ImageSetBrief) -> Vec<ImageSetItemView> {
 /// The AI's list from the brief (falls back to [`fallback_items`]).
 async fn draft_items(st: &AppState, brief: &ImageSetBrief) -> Vec<ImageSetItemView> {
     let b = st.brand.read().await.clone();
+    let cats = crate::style_refs::categories(&st.site).await;
+    let only = match brief.category.as_deref() {
+        Some(c) => crate::style_refs::category(&st.site, c).await,
+        None => None,
+    };
+    let kinds_line = match &only {
+        Some(c) => format!("Every entry is kind \"{}\" (the owner's “{}” images{}).", c.id, c.name, if c.notes.is_empty() { String::new() } else { format!(": {}", c.notes) }),
+        None => format!(
+            "Each entry's kind is one of the owner's image categories, by id: {}.",
+            cats.iter().map(|c| if c.notes.is_empty() { format!("{} ({})", c.id, c.name) } else { format!("{} ({}: {})", c.id, c.name, c.notes) }).collect::<Vec<_>>().join("; ")
+        ),
+    };
     let system = "You are a brand art director planning a set of images for a small business. You reply with JSON only.";
     let prompt = format!(
         "Business: {name} ({what}).\nVisual direction: {dir}\nWhere the images will be used: {uses}\nScenes and subjects they need: {subjects}\n\
          Illustrations or graphic elements they need: {graphics}\n\n\
-         Plan the set: at most {MAX_ITEMS} entries, at most {MAX_IMAGES} images in total. Each entry: kind (photo | illustration | character | graphic | texture; character only for a recurring brand character or mascot), \
+         Plan the set: at most {MAX_ITEMS} entries, at most {MAX_IMAGES} images in total. {kinds_line} Each entry: kind, \
          purpose (where it's used, a few words), subject (a concrete visual brief, one or two sentences, no text in the image), \
          format (square | landscape | portrait, right for the use: website heroes landscape, social square or portrait, print portrait), \
          quantity (1 to 4 variations). Cover every use they named. No em dashes.\n\
@@ -129,7 +143,18 @@ async fn draft_items(st: &AppState, brief: &ImageSetBrief) -> Vec<ImageSetItemVi
         }).collect();
         (!items.is_empty()).then_some(items)
     });
-    let items = parsed.unwrap_or_else(|| fallback_items(brief));
+    let mut items = parsed.unwrap_or_else(|| fallback_items(brief));
+    // A set made from one category stays in it.
+    if let Some(c) = &only {
+        for i in items.iter_mut() {
+            i.kind = c.id.clone();
+        }
+    } else {
+        let known = |k: &str| cats.iter().any(|c| c.id == k) || kinds().contains(&k);
+        for i in items.iter_mut().filter(|i| !known(&i.kind)) {
+            i.kind = "photo".into();
+        }
+    }
     cap(items.iter().enumerate().filter_map(|(i, x)| clean_item(x, i)).collect())
 }
 
@@ -387,16 +412,20 @@ async fn run(st: &AppState, set: &str) {
             let _ = sqlx::query("UPDATE image_set_items SET status = 'done', made_json = ?, updated_at = ? WHERE id = ?").bind(&made).bind(jugg_core::now_unix()).bind(&item).execute(&st.pool).await;
             continue;
         }
-        // No batches before the style is set: the first image of a kind that has no
+        // The item's category (an owner's category id, or a base kind for older sets).
+        let cat = match crate::style_refs::resolve(&st.site, Some(&kind), &kind).await {
+            Some(c) => Some(c),
+            None => crate::style_refs::resolve(&st.site, None, &kind).await,
+        };
+        let role = cat.as_ref().map(|c| c.id.clone());
+        // No batches before the style is set: the first image of a category with no
         // style reference is made alone, and the set waits until the owner approves
         // it (it then becomes the reference and the rest follow it). The wait
         // re-checks every minute, so the set carries on by itself.
-        let role = jugg_brand::ImageKind::parse(&kind).style_role();
-        if let Some(r) = role {
-            if crate::style_refs::missing(&st.site, &[r]).await.iter().any(|m| m == r) {
-                if let Some(t) = crate::style_refs::pending_first(&st.site, r).await {
-                    let what = crate::style_refs::label(r).to_lowercase();
-                    pause(st, set, &format!("Approve “{t}” in Assets: it sets the style for {what}. This set carries on by itself after that."), Some(jugg_core::now_unix() + 60)).await;
+        if let Some(c) = &cat {
+            if crate::style_refs::missing(&st.site, &[c.id.as_str()]).await.contains(&c.id) {
+                if let Some(t) = crate::style_refs::pending_first(&st.site, &c.id).await {
+                    pause(st, set, &format!("Approve “{t}” in Assets: it sets the style for the “{}” images. This set carries on by itself after that.", c.name), Some(jugg_core::now_unix() + 60)).await;
                     continue;
                 }
             }
@@ -412,10 +441,14 @@ async fn run(st: &AppState, set: &str) {
         }
         let b = st.brand.read().await.clone();
         let brief = format!("{subject} (for {purpose})");
-        let prompt = b.image_prompt(jugg_brand::ImageKind::parse(&kind), jugg_brand::Aspect::parse(&format), &brief);
-        let library = if kind == "texture" { "texture" } else { "image" };
+        let look = cat.as_ref().map(|c| c.kind()).unwrap_or_else(|| jugg_brand::ImageKind::parse(&kind));
+        let mut prompt = b.image_prompt(look, jugg_brand::Aspect::parse(&format), &brief);
+        if let Some(c) = &cat {
+            prompt = format!("{prompt} {}", c.prompt_note());
+        }
+        let library = if look == jugg_brand::ImageKind::Texture { "texture" } else { "image" };
         let title: String = subject.chars().take(60).collect();
-        let handoff = match crate::images::create_handoff_styled(&st.site, &conversation(set), &prompt, library, &format, &title, role, &[]).await {
+        let handoff = match crate::images::create_handoff_styled(&st.site, &conversation(set), &prompt, library, &format, &title, role.as_deref(), &[]).await {
             Ok(h) => h,
             Err(e) => {
                 fail_item(st, &item, attempts, &e).await;
@@ -520,14 +553,16 @@ mod tests {
 
     #[test]
     fn lists_are_cleaned_and_capped() {
-        let brief = ImageSetBrief { uses: vec!["website".into()], subjects: "the crock on a counter\nhands packing jars; the market stall".into(), graphics: "a dill sprig pattern".into(), direction: String::new() };
+        let brief = ImageSetBrief { uses: vec!["website".into()], subjects: "the crock on a counter\nhands packing jars; the market stall".into(), graphics: "a dill sprig pattern".into(), direction: String::new(), category: None };
         let items = fallback_items(&brief);
         assert_eq!(items.len(), 4);
         assert_eq!(items[0].format, "landscape");
         assert_eq!(items[3].kind, "illustration");
-        let bad = ImageSetItemView { kind: "hologram".into(), format: "round".into(), subject: "  x ".into(), quantity: 9, ..Default::default() };
+        let bad = ImageSetItemView { kind: "Holo gram!".into(), format: "round".into(), subject: "  x ".into(), quantity: 9, ..Default::default() };
         let c = clean_item(&bad, 0).unwrap();
         assert_eq!((c.kind.as_str(), c.format.as_str(), c.quantity, c.subject.as_str()), ("photo", "square", 4, "x"));
+        let custom = ImageSetItemView { kind: "menu-dishes".into(), subject: "soup".into(), ..Default::default() };
+        assert_eq!(clean_item(&custom, 0).unwrap().kind, "menu-dishes", "an owner's category id is kept");
         assert!(clean_item(&ImageSetItemView::default(), 0).is_none(), "an entry needs a subject");
         let many: Vec<ImageSetItemView> = (0..30).map(|i| ImageSetItemView { subject: format!("s{i}"), quantity: 4, ..Default::default() }).collect();
         let capped = cap(many);

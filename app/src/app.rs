@@ -187,6 +187,14 @@ fn Workspace() -> impl IntoView {
     // after a look at Assets or Settings.
     let chat = crate::pages::chat::ChatSession::new();
     provide_context(chat);
+    // Image categories for asset cards everywhere (chat included).
+    let style_slots = crate::pages::assets::StyleSlots::new();
+    provide_context(style_slots);
+    Effect::new(move |prev: Option<()>| {
+        if prev.is_none() {
+            style_slots.load();
+        }
+    });
     let navigate = leptos_router::hooks::use_navigate();
     Effect::new(move |prev: Option<()>| {
         if prev.is_none() {

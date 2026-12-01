@@ -170,7 +170,7 @@ pub fn BrandPanel() -> impl IntoView {
                     })
                 })}
             </Suspense>
-            <h2 class="section-h" id="m-style">"Style references"</h2>
+            <h2 class="section-h" id="m-style">"Image categories and style references"</h2>
             <StyleReferences/>
             <h2 class="section-h">"People"</h2>
             <People/>
@@ -180,64 +180,151 @@ pub fn BrandPanel() -> impl IntoView {
     }
 }
 
-/// The images every new one is drawn to match: the main look, then one per kind.
+/// A link that opens Chat with this request in the composer (percent-encoded).
+pub fn ask_link(text: &str) -> String {
+    let enc: String = text
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("/?ask={enc}")
+}
+
+const BASES: [(&str, &str); 5] = [("photo", "Photo"), ("illustration", "Illustration"), ("character", "Character"), ("graphic", "Graphic"), ("texture", "Texture")];
+
+/// The owner's image categories, each with its style reference, and the main look
+/// above them: add, rename, remove; make one, a set or a clip from each.
 #[component]
 fn StyleReferences() -> impl IntoView {
     let refs = Resource::new(|| (), |_| crate::api::style_refs());
+    let media = Resource::new(|| (), |_| crate::api::media_settings());
     let msg = RwSignal::new(None::<String>);
-    let clear = move |role: String| {
-        msg.set(None);
-        leptos::task::spawn_local(async move {
-            match crate::api::clear_style_ref(role).await {
-                Ok(_) => refs.refetch(),
-                Err(e) => msg.set(Some(e.to_string().replace("error running server function: ", ""))),
+    let editing = RwSignal::new(None::<String>);
+    let removing = RwSignal::new(None::<String>);
+    let (new_name, new_base, new_notes) = (RwSignal::new(String::new()), RwSignal::new("illustration".to_string()), RwSignal::new(String::new()));
+    let edit_name = RwSignal::new(String::new());
+    let edit_notes = RwSignal::new(String::new());
+    let slots = use_context::<crate::pages::assets::StyleSlots>();
+    let done = move |r: Result<Vec<crate::api::StyleRefView>, ServerFnError>| match r {
+        Ok(_) => {
+            msg.set(None);
+            refs.refetch();
+            if let Some(s) = slots {
+                s.load();
             }
+        }
+        Err(e) => msg.set(Some(e.to_string().replace("error running server function: ", ""))),
+    };
+    let clear = move |role: String| leptos::task::spawn_local(async move { done(crate::api::clear_style_ref(role).await) });
+    let remove = move |id: String| {
+        removing.set(None);
+        leptos::task::spawn_local(async move { done(crate::api::remove_image_category(id).await) })
+    };
+    let save_edit = move |id: String| {
+        let (n, t) = (edit_name.get_untracked(), edit_notes.get_untracked());
+        editing.set(None);
+        leptos::task::spawn_local(async move { done(crate::api::update_image_category(id, n, t).await) })
+    };
+    let add = move |_| {
+        let (n, b, t) = (new_name.get_untracked(), new_base.get_untracked(), new_notes.get_untracked());
+        leptos::task::spawn_local(async move {
+            let r = crate::api::add_image_category(n, b, t).await;
+            if r.is_ok() {
+                new_name.set(String::new());
+                new_notes.set(String::new());
+            }
+            done(r)
         });
     };
     view! {
-        <p class="hint">"Every new image is drawn to match these, so your pictures look like one family. The first approved image of each kind sets its reference (and the first of any kind sets the main one); until a kind has one, images of it are made one at a time, never in batches. To change one, open an approved image in Assets and choose Use as reference."</p>
+        <p class="hint">"Your image categories. Every new image is drawn to match its category's style reference and the main one above them, so your pictures look like one family. The first approved image of a category sets its reference; until then its images are made one at a time, never in batches. To change a reference, open an approved image in Assets and choose Use as reference."</p>
         <Suspense fallback=|| view! { <div class="skeleton"></div> }>
             {move || Suspend::new(async move {
                 let list = refs.await.unwrap_or_default();
+                let video = media.await.map(|m| m.video_enabled).unwrap_or(false);
                 view! {
                     <ul class="style-refs">
                         {list.into_iter().map(|r| {
                             let role = r.role.clone();
                             let main = role == "main";
-                            let ask = match role.as_str() {
-                                "main" => "Make a hero image that sets our style".to_string(),
-                                "photo" => "Make a stock-style photo for the homepage".to_string(),
-                                "illustration" => "Make an illustration for the website".to_string(),
-                                "character" => "Design our brand character".to_string(),
-                                "graphic" => "Make a brand graphic (a badge or shape)".to_string(),
-                                _ => "Make a background texture".to_string(),
-                            };
+                            let name = r.label.clone();
+                            let base = BASES.iter().find(|(b, _)| *b == r.base).map(|(_, l)| *l).unwrap_or("");
+                            let ask_one = if main { "Make a hero image that sets our style".to_string() } else { format!("Make one of our “{name}” images") };
+                            let ask_clip = format!("Make a short video clip from our “{}” style reference", if main { "main".to_string() } else { name.clone() });
+                            let has_ref = r.asset.is_some();
+                            let (role_e, role_r, role_c, role_s) = (role.clone(), role.clone(), role.clone(), role.clone());
+                            let (name_e, notes_e) = (name.clone(), r.notes.clone());
                             view! {
                                 <li class="style-ref" data-main=main.to_string()>
                                     {match r.asset.clone() {
                                         Some(a) => {
                                             let src = a.preview_url.clone().unwrap_or_else(|| a.url.clone());
-                                            view! {
-                                                <a class="style-ref-art" href=a.url.clone() target="_blank" rel="noopener" data-lightbox="" data-title=a.title.clone()><img src=src alt=a.title.clone() loading="lazy"/></a>
-                                                <h4>{r.label.clone()}</h4>
-                                                <p>{format!("{} · {}", a.title, if r.how == "first" { "first approved" } else { "your choice" })}</p>
-                                                <div class="row-actions">
-                                                    <button type="button" class="btn ghost small" on:click={ let role = role.clone(); move |_| clear(role.clone()) }>"Clear"</button>
-                                                </div>
-                                            }.into_any()
+                                            view! { <a class="style-ref-art" href=a.url.clone() target="_blank" rel="noopener" data-lightbox="" data-title=a.title.clone()><img src=src alt=a.title.clone() loading="lazy"/></a> }.into_any()
                                         }
-                                        None => view! {
-                                            <span class="style-ref-art" aria-hidden="true"><crate::icons::Icon name="image" size=40 stroke=1.5/></span>
-                                            <h4>{r.label.clone()}</h4>
-                                            <p>{if main { "None yet: the first approved image sets it." } else { "None yet: the first approved one of this kind sets it." }}</p>
-                                            <div class="row-actions">
-                                                <a class="btn ghost small" href=format!("/?ask={}", ask.replace(' ', "%20"))>"Ask for one"</a>
-                                            </div>
-                                        }.into_any(),
+                                        None => view! { <span class="style-ref-art" aria-hidden="true"><crate::icons::Icon name="image" size=40 stroke=1.5/></span> }.into_any(),
                                     }}
+                                    {move || if editing.get().as_deref() == Some(role_e.as_str()) {
+                                        let id = role_e.clone();
+                                        view! {
+                                            <input aria-label="Category name" prop:value=move || edit_name.get() on:input=move |ev| edit_name.set(event_target_value(&ev))/>
+                                            <textarea aria-label="Notes" rows="3" placeholder="What these images are and how they look" prop:value=move || edit_notes.get() on:input=move |ev| edit_notes.set(event_target_value(&ev))></textarea>
+                                            <div class="row-actions">
+                                                <button type="button" class="btn primary small" on:click=move |_| save_edit(id.clone())>"Save"</button>
+                                                <button type="button" class="btn ghost small" on:click=move |_| editing.set(None)>"Cancel"</button>
+                                            </div>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <h4>{name_e.clone()}{(!base.is_empty()).then(|| view! { <span class="style-ref-base">{base}</span> })}</h4>
+                                            {(!notes_e.is_empty()).then(|| view! { <p class="style-ref-notes">{notes_e.clone()}</p> })}
+                                        }.into_any()
+                                    }}
+                                    <p>{match &r.asset {
+                                        Some(a) => format!("Reference: {} · {}", a.title, if r.how == "first" { "first approved" } else { "your choice" }),
+                                        None if main => "No reference yet: the first approved image sets it.".to_string(),
+                                        None => "No reference yet: its first approved image sets it.".to_string(),
+                                    }}</p>
+                                    <div class="row-actions">
+                                        <a class="btn ghost small" href=ask_link(&ask_one) title="Ask in chat for one">"Make one"</a>
+                                        {(!main).then(|| view! { <a class="btn ghost small" href=format!("/image-sets?category={role_s}") title="Plan a set of these">"Make a set"</a> })}
+                                        {(video && has_ref).then(|| view! { <a class="btn ghost small" href=ask_link(&ask_clip) title="A short AI video clip that starts from the reference">"Make a clip"</a> })}
+                                    </div>
+                                    <div class="row-actions">
+                                        {has_ref.then(|| view! { <button type="button" class="btn ghost small" on:click={ let role = role_c.clone(); move |_| clear(role.clone()) }>"Clear reference"</button> })}
+                                        {(!main).then(|| {
+                                            let (id_edit, id_rm, id_rm2) = (role.clone(), role_r.clone(), role_r.clone());
+                                            let (n, t) = (name.clone(), r.notes.clone());
+                                            view! {
+                                                <button type="button" class="btn ghost small" on:click=move |_| { edit_name.set(n.clone()); edit_notes.set(t.clone()); editing.set(Some(id_edit.clone())); }>"Edit"</button>
+                                                {move || if removing.get().as_deref() == Some(id_rm.as_str()) {
+                                                    let id = id_rm.clone();
+                                                    view! {
+                                                        <button type="button" class="btn ghost small warn" on:click=move |_| remove(id.clone())>"Remove it"</button>
+                                                        <button type="button" class="btn ghost small" on:click=move |_| removing.set(None)>"Keep"</button>
+                                                    }.into_any()
+                                                } else {
+                                                    let id = id_rm2.clone();
+                                                    view! { <button type="button" class="btn ghost small" title="Its images stay in Assets" on:click=move |_| removing.set(Some(id.clone()))>"Remove"</button> }.into_any()
+                                                }}
+                                            }
+                                        })}
+                                    </div>
                                 </li>
                             }
                         }).collect_view()}
+                        <li class="style-ref style-ref-new">
+                            <h4>"Add a category"</h4>
+                            <input aria-label="Name" placeholder="e.g. Menu dishes, Team portraits, Mascot" prop:value=move || new_name.get() on:input=move |ev| new_name.set(event_target_value(&ev))/>
+                            <label>"Starts from"
+                                <select prop:value=move || new_base.get() on:change=move |ev| new_base.set(event_target_value(&ev))>
+                                    {BASES.iter().map(|(v, l)| view! { <option value=*v selected=move || new_base.with(|b| b == v)>{*l}</option> }).collect_view()}
+                                </select>
+                            </label>
+                            <textarea rows="3" aria-label="Notes" placeholder="What these images are and how they look (optional)" prop:value=move || new_notes.get() on:input=move |ev| new_notes.set(event_target_value(&ev))></textarea>
+                            <div class="row-actions"><button type="button" class="btn primary small" disabled=move || new_name.with(|n| n.trim().is_empty()) on:click=add>"Add category"</button></div>
+                        </li>
                     </ul>
                 }
             })}

@@ -18,9 +18,35 @@ const USES: [&str; 6] = ["Website", "Social", "Print", "Ads", "Email", "Slides"]
 const KINDS: [(&str, &str); 5] = [("photo", "Photo"), ("illustration", "Illustration"), ("character", "Character"), ("graphic", "Graphic"), ("texture", "Texture")];
 const FORMATS: [(&str, &str); 3] = [("landscape", "Landscape 3:2"), ("square", "Square"), ("portrait", "Portrait 2:3")];
 
+/// The owner's image categories (id, name), for the kind pickers.
+#[derive(Clone, Copy)]
+struct Categories(RwSignal<Vec<(String, String)>>);
+
+impl Categories {
+    /// Their categories, or the built-in kinds before they've loaded.
+    fn options(&self) -> Vec<(String, String)> {
+        let c = self.0.get();
+        if c.is_empty() { KINDS.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect() } else { c }
+    }
+    fn name(&self, id: &str) -> String {
+        self.options().into_iter().find(|(v, _)| v == id).map(|(_, l)| l).unwrap_or_else(|| id.replace('-', " "))
+    }
+}
+
 #[component]
 pub fn ImageSetsPage() -> impl IntoView {
     let id = move || use_query_map().with(|q| q.get("id"));
+    let cats = Categories(RwSignal::new(vec![]));
+    provide_context(cats);
+    Effect::new(move |prev: Option<()>| {
+        if prev.is_none() {
+            leptos::task::spawn_local(async move {
+                if let Ok(list) = crate::api::style_refs().await {
+                    let _ = cats.0.try_set(list.into_iter().filter(|r| r.role != "main").map(|r| (r.role, r.label)).collect());
+                }
+            });
+        }
+    });
     view! {
         <section class="panel image-sets">
             <crate::pages::panels::SectionPlate no="" title="Image set" lede="Plan a whole set of brand images at once: say where they'll be used and what they show, check the list, then they're made one at a time."/>
@@ -38,6 +64,9 @@ fn NewSet() -> impl IntoView {
     let subjects = RwSignal::new(String::new());
     let graphics = RwSignal::new(String::new());
     let direction = RwSignal::new(String::new());
+    // "Make a set" from a category in Brand arrives with ?category=<id>.
+    let category = RwSignal::new(use_query_map().with_untracked(|q| q.get("category")).unwrap_or_default());
+    let cats = expect_context::<Categories>();
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let sets = Resource::new(|| (), |_| list_image_sets());
@@ -56,7 +85,13 @@ fn NewSet() -> impl IntoView {
     let draft = move |_| {
         busy.set(true);
         error.set(None);
-        let brief = ImageSetBrief { uses: uses.get_untracked(), subjects: subjects.get_untracked(), graphics: graphics.get_untracked(), direction: direction.get_untracked() };
+        let brief = ImageSetBrief {
+            uses: uses.get_untracked(),
+            subjects: subjects.get_untracked(),
+            graphics: graphics.get_untracked(),
+            direction: direction.get_untracked(),
+            category: Some(category.get_untracked()).filter(|c| !c.is_empty()),
+        };
         let navigate = navigate.clone();
         leptos::task::spawn_local(async move {
             match create_image_set(brief).await {
@@ -80,6 +115,12 @@ fn NewSet() -> impl IntoView {
                     }).collect_view()}
                 </div>
             </fieldset>
+            <label>"Image category"
+                <select prop:value=move || category.get() on:change=move |ev| category.set(event_target_value(&ev))>
+                    <option value="">"Any of my categories"</option>
+                    {move || cats.options().into_iter().map(|(v, l)| { let sel = category.with(|c| *c == v); view! { <option value=v selected=sel>{l}</option> } }).collect_view()}
+                </select>
+            </label>
             <label>"Scenes and subjects (one per line)"
                 <textarea rows="4" placeholder="Hands packing jars at the market\nThe crock on the kitchen counter\nA family picnic with a jar of dills"
                     prop:value=move || subjects.get() on:input=move |ev| subjects.set(event_target_value(&ev))></textarea>
@@ -217,7 +258,7 @@ fn SetView(id: String) -> impl IntoView {
                             view! {
                                 <li class=format!("set-item s-{}", i.status)>
                                     <div class="set-item-head">
-                                        <span class="set-kind">{KINDS.iter().find(|k| k.0 == i.kind).map(|k| k.1).unwrap_or("Photo")}</span>
+                                        <span class="set-kind">{expect_context::<Categories>().name(&i.kind)}</span>
                                         <strong>{i.purpose.clone()}</strong>
                                         <span class=format!("set-pill s-{}", i.status)>{status_label(&i.status)}</span>
                                     </div>
@@ -253,6 +294,7 @@ fn SetView(id: String) -> impl IntoView {
 /// The list before approval: every field editable, entries added and removed.
 #[component]
 fn DraftList(edit: RwSignal<Vec<ImageSetItemView>>) -> impl IntoView {
+    let cats = expect_context::<Categories>();
     let field = move |k: usize, f: fn(&mut ImageSetItemView, String)| move |ev: leptos::ev::Event| {
         let v = event_target_value(&ev);
         edit.update(|e| if let Some(i) = e.get_mut(k) { f(i, v) });
@@ -261,8 +303,8 @@ fn DraftList(edit: RwSignal<Vec<ImageSetItemView>>) -> impl IntoView {
         <ol class="set-draft">
             {move || edit.get().into_iter().enumerate().map(|(k, i)| view! {
                 <li class="set-row">
-                    <select aria-label="Kind" on:change=field(k, |i, v| i.kind = v)>
-                        {KINDS.iter().map(|(v, l)| view! { <option value=*v selected=i.kind == *v>{*l}</option> }).collect_view()}
+                    <select aria-label="Category" on:change=field(k, |i, v| i.kind = v)>
+                        {cats.options().into_iter().map(|(v, l)| { let sel = i.kind == v; view! { <option value=v selected=sel>{l}</option> } }).collect_view()}
                     </select>
                     <input aria-label="What it's for" placeholder="Homepage hero" prop:value=i.purpose.clone() on:change=field(k, |i, v| i.purpose = v)/>
                     <textarea aria-label="What it shows" rows="2" prop:value=i.subject.clone() on:change=field(k, |i, v| i.subject = v)></textarea>

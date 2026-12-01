@@ -1797,3 +1797,9 @@ html.hydrated #boot { opacity: 0; visibility: hidden; transition-delay: 900ms; p
 .style-ref p { margin: 0; font: 500 12px/1.35 var(--font); color: var(--ink-soft); }
 .style-ref .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .ref-badge { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 999px; background: var(--ink); color: var(--raised); font: 700 11px/1 var(--font); }
+.style-ref h4 { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.style-ref-base { padding: 2px 7px; border-radius: 999px; background: var(--surface-sunk); color: var(--ink-soft); font: 700 10px/1.3 var(--font); letter-spacing: .06em; text-transform: uppercase; }
+.style-ref .style-ref-notes { color: var(--ink); }
+.style-ref input, .style-ref textarea, .style-ref select { width: 100%; font: inherit; font-size: 13px; }
+.style-ref label { display: grid; gap: 4px; font: 600 12px/1.3 var(--font); }
+.style-ref-new { border-style: dashed; align-content: start; }

@@ -88,11 +88,47 @@ pub(crate) fn day(ts: i64) -> String {
     format!("{d} {} {y}", MONTHS[(m - 1) as usize])
 }
 
-/// Style-reference slots as the owner reads them.
-const STYLE_SLOTS: [(&str, &str); 6] = [("main", "Main style"), ("photo", "Stock photos"), ("illustration", "Illustrations"), ("character", "Characters"), ("graphic", "Graphics"), ("texture", "Textures")];
+/// The style-reference slots (main, then the owner's categories) and whether video
+/// clips are on: kept by the workspace, refreshed when Assets opens or Brand changes.
+#[derive(Clone, Copy)]
+pub struct StyleSlots {
+    pub list: RwSignal<Vec<(String, String)>>,
+    pub video: RwSignal<bool>,
+}
 
-fn slot_label(role: &str) -> &'static str {
-    STYLE_SLOTS.iter().find(|(r, _)| *r == role).map(|(_, l)| *l).unwrap_or("Images")
+impl StyleSlots {
+    pub fn new() -> Self {
+        Self { list: RwSignal::new(vec![]), video: RwSignal::new(false) }
+    }
+
+    /// Fetch the current categories (and the video switch).
+    pub fn load(self) {
+        leptos::task::spawn_local(async move {
+            if let Ok(l) = crate::api::style_refs().await {
+                let _ = self.list.try_set(l.into_iter().map(|r| (r.role, r.label)).collect());
+            }
+            if let Ok(m) = crate::api::media_settings().await {
+                let _ = self.video.try_set(m.video_enabled);
+            }
+        });
+    }
+
+    fn label(&self, role: &str) -> String {
+        if role == "main" {
+            return "Main style".into();
+        }
+        self.list.with_untracked(|l| l.iter().find(|(r, _)| r == role).map(|(_, n)| n.clone())).unwrap_or_else(|| role.replace('-', " "))
+    }
+}
+
+impl Default for StyleSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn slots() -> StyleSlots {
+    use_context::<StyleSlots>().unwrap_or_default()
 }
 
 /// One asset: preview, status, the brand gate's verdict, and the owner's decision.
@@ -109,17 +145,18 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
     let stamped = RwSignal::new(false);
     let renaming = RwSignal::new(None::<String>);
     let tweak_here = use_context::<TweakTarget>();
-    // Make this approved picture a style reference (main, or a kind).
-    let use_as_ref = move |role: &'static str| {
+    let style = slots();
+    // Make this approved picture a style reference (main, or one of the categories).
+    let use_as_ref = move |role: String| {
         note.set(None);
         let id = card.get_untracked().id;
         leptos::task::spawn_local(async move {
-            match crate::api::set_style_ref(role.to_string(), id.clone()).await {
+            match crate::api::set_style_ref(role.clone(), id.clone()).await {
                 Ok(_) => {
                     if let Ok(c) = crate::api::get_asset_card(id).await {
                         card.set(c);
                     }
-                    note.set(Some(format!("Now the {} reference: new images of that kind follow it.", slot_label(role).to_lowercase())));
+                    let _ = note.try_set(Some(format!("Now the reference for {}: new images there follow it.", style.label(&role))));
                 }
                 Err(e) => note.set(Some(server_msg(e))),
             }
@@ -272,7 +309,7 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                         }}
                         {c.tweak_of_title.clone().filter(|_| c.status != "final").map(|t| view! { <p class="tweak-of">{format!("A tweak of “{t}”")}</p> })}
                         {(!c.reference_for.is_empty()).then(|| view! {
-                            <p><span class="ref-badge" title="New images of this kind are drawn to match it">{format!("Style reference · {}", c.reference_for.iter().map(|r| slot_label(r)).collect::<Vec<_>>().join(", "))}</span></p>
+                            <p><span class="ref-badge" title="New images of this kind are drawn to match it">{format!("Style reference · {}", c.reference_for.iter().map(|r| style.label(r)).collect::<Vec<_>>().join(", "))}</span></p>
                         })}
                         <dl class="spec">
                             <dt>"Kind"</dt><dd>{label(&c.kind)}</dd>
@@ -352,22 +389,28 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                 view! { <a class="btn ghost small" download="" rel="external" href=format!("{}/download", c.url)>"Download"</a> }.into_any()
                             }}
                             {(status == "final" && c.mime.starts_with("image/") && !c.mime.contains("svg") && c.kind != "logo").then(|| {
-                                // Its own kind first; an older picture with no kind can fill any slot.
-                                let slots: Vec<(&'static str, &'static str)> = match c.style_role.as_deref() {
-                                    Some(r) => STYLE_SLOTS.iter().copied().filter(|(s, _)| *s == "main" || *s == r).collect(),
-                                    None => STYLE_SLOTS.to_vec(),
-                                };
+                                // Main, then its own category first and the rest after it.
+                                let own = c.style_role.clone();
                                 let already = c.reference_for.clone();
+                                let mut choices: Vec<(String, String)> = vec![("main".into(), "Main style".into())];
+                                let mut cats = style.list.get();
+                                cats.retain(|(r, _)| r != "main");
+                                cats.sort_by_key(|(r, _)| Some(r) != own.as_ref());
+                                choices.extend(cats);
+                                let clip = format!("Make a short video clip from my image “{}” (asset {})", c.title, c.id);
                                 view! {
                                     <details class="formats">
-                                        <summary class="btn ghost small" title="Every new image of that kind is drawn to match it">"Use as reference"</summary>
+                                        <summary class="btn ghost small" title="Every new image in that category is drawn to match it">"Use as reference"</summary>
                                         <ul>
-                                            {slots.into_iter().map(|(r, l)| {
-                                                let on = already.iter().any(|a| a == r);
-                                                view! { <li><button type="button" disabled=on on:click=move |_| use_as_ref(r)>{if on { format!("{l} ✓") } else { l.to_string() }}</button></li> }
+                                            {choices.into_iter().map(|(r, l)| {
+                                                let on = already.contains(&r);
+                                                view! { <li><button type="button" disabled=on on:click=move |_| use_as_ref(r.clone())>{if on { format!("{l} ✓") } else { l }}</button></li> }
                                             }).collect_view()}
                                         </ul>
                                     </details>
+                                    {move || style.video.get().then(|| view! {
+                                        <a class="btn ghost small" href=crate::pages::panels::ask_link(&clip) title="A short AI video clip that starts from this image">"Make a clip"</a>
+                                    })}
                                 }
                             })}
                             {undecided.then(|| if rejected {
@@ -580,6 +623,13 @@ const KINDS: &[(&str, &str)] = &[
 
 #[component]
 pub fn AssetsPanel() -> impl IntoView {
+    // Fresh categories each time Assets opens (in the browser; effects don't run on the server).
+    let style = slots();
+    Effect::new(move |prev: Option<()>| {
+        if prev.is_none() {
+            style.load();
+        }
+    });
     let kind = RwSignal::new(String::new());
     let query = RwSignal::new(String::new());
     // What the search asks the server for: settles 250 ms after typing stops.

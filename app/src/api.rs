@@ -76,12 +76,17 @@ pub struct AssetCard {
     pub reference_for: Vec<String>,
 }
 
-/// One style-reference slot for the Brand panel.
+/// The main style, or one of the owner's image categories, with its reference.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct StyleRefView {
-    /// main | photo | illustration | character | graphic | texture
+    /// "main", or the category id
     pub role: String,
     pub label: String,
+    /// photo | illustration | character | graphic | texture ("" for main)
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub notes: String,
     pub asset: Option<AssetCard>,
     /// first (the first approved one) | owner (chosen)
     pub how: String,
@@ -90,16 +95,45 @@ pub struct StyleRefView {
 #[cfg(feature = "ssr")]
 async fn style_ref_views(st: &crate::server::AppState) -> Vec<StyleRefView> {
     let refs = crate::style_refs::list(&st.site).await;
+    let mut slots: Vec<(String, String, String, String)> = vec![("main".into(), "Main style".into(), String::new(), String::new())];
+    slots.extend(crate::style_refs::categories(&st.site).await.into_iter().map(|c| (c.id, c.name, c.base, c.notes)));
     let mut out = Vec::new();
-    for role in crate::style_refs::ROLES {
+    for (role, label, base, notes) in slots {
         let r = refs.iter().find(|r| r.role == role);
         let asset = match r {
             Some(r) => crate::assets::card(st, &r.asset_id).await,
             None => None,
         };
-        out.push(StyleRefView { role: role.into(), label: crate::style_refs::label(role).into(), asset, how: r.map(|r| r.how.clone()).unwrap_or_default() });
+        out.push(StyleRefView { role, label, base, notes, asset, how: r.map(|r| r.how.clone()).unwrap_or_default() });
     }
     out
+}
+
+/// Add one of the owner's image categories.
+#[server]
+pub async fn add_image_category(name: String, base: String, notes: String) -> Result<Vec<StyleRefView>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::style_refs::add_category(&st.site, &user, &name, &base, &notes).await.map_err(ServerFnError::new)?;
+    Ok(style_ref_views(&st).await)
+}
+
+/// Rename a category or change its notes.
+#[server]
+pub async fn update_image_category(id: String, name: String, notes: String) -> Result<Vec<StyleRefView>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::style_refs::update_category(&st.site, &user, &id, &name, &notes).await.map_err(ServerFnError::new)?;
+    Ok(style_ref_views(&st).await)
+}
+
+/// Remove a category (its images stay in Assets).
+#[server]
+pub async fn remove_image_category(id: String) -> Result<Vec<StyleRefView>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::style_refs::remove_category(&st.site, &user, &id).await.map_err(ServerFnError::new)?;
+    Ok(style_ref_views(&st).await)
 }
 
 /// The brand's style references (main, then each kind of image).
@@ -1813,6 +1847,9 @@ pub struct ImageSetBrief {
     /// The visual direction (suggested from the brand, editable).
     #[serde(default)]
     pub direction: String,
+    /// Make the whole set in one of the owner's image categories (its id).
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// One entry on a set's list.
