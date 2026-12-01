@@ -15,7 +15,7 @@ fn msg(e: ServerFnError) -> String {
 }
 
 const USES: [&str; 6] = ["Website", "Social", "Print", "Ads", "Email", "Slides"];
-const KINDS: [(&str, &str); 4] = [("photo", "Photo"), ("illustration", "Illustration"), ("graphic", "Graphic"), ("texture", "Texture")];
+const KINDS: [(&str, &str); 5] = [("photo", "Photo"), ("illustration", "Illustration"), ("character", "Character"), ("graphic", "Graphic"), ("texture", "Texture")];
 const FORMATS: [(&str, &str); 3] = [("landscape", "Landscape 3:2"), ("square", "Square"), ("portrait", "Portrait 2:3")];
 
 #[component]

@@ -68,6 +68,64 @@ pub struct AssetCard {
     pub score: i8,
     #[serde(default)]
     pub score_note: String,
+    /// What a picture was made as: photo | illustration | character | graphic | texture.
+    #[serde(default)]
+    pub style_role: Option<String>,
+    /// The style references it is: "main" and/or its category.
+    #[serde(default)]
+    pub reference_for: Vec<String>,
+}
+
+/// One style-reference slot for the Brand panel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct StyleRefView {
+    /// main | photo | illustration | character | graphic | texture
+    pub role: String,
+    pub label: String,
+    pub asset: Option<AssetCard>,
+    /// first (the first approved one) | owner (chosen)
+    pub how: String,
+}
+
+#[cfg(feature = "ssr")]
+async fn style_ref_views(st: &crate::server::AppState) -> Vec<StyleRefView> {
+    let refs = crate::style_refs::list(&st.site).await;
+    let mut out = Vec::new();
+    for role in crate::style_refs::ROLES {
+        let r = refs.iter().find(|r| r.role == role);
+        let asset = match r {
+            Some(r) => crate::assets::card(st, &r.asset_id).await,
+            None => None,
+        };
+        out.push(StyleRefView { role: role.into(), label: crate::style_refs::label(role).into(), asset, how: r.map(|r| r.how.clone()).unwrap_or_default() });
+    }
+    out
+}
+
+/// The brand's style references (main, then each kind of image).
+#[server]
+pub async fn style_refs() -> Result<Vec<StyleRefView>, ServerFnError> {
+    let st = ctx::state()?;
+    ctx::user(&st).await?;
+    Ok(style_ref_views(&st).await)
+}
+
+/// Make an approved image the reference for a kind (or the main one).
+#[server]
+pub async fn set_style_ref(role: String, asset: String) -> Result<Vec<StyleRefView>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::style_refs::set(&st.site, &user, &role, &asset).await.map_err(ServerFnError::new)?;
+    Ok(style_ref_views(&st).await)
+}
+
+/// Clear a reference: the next approved image of that kind takes its place.
+#[server]
+pub async fn clear_style_ref(role: String) -> Result<Vec<StyleRefView>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    crate::style_refs::clear(&st.site, &user, &role).await.map_err(ServerFnError::new)?;
+    Ok(style_ref_views(&st).await)
 }
 
 /// What to do when posting an AI-made file by hand (shown on its card).
@@ -1425,6 +1483,9 @@ pub struct HandoffView {
     /// The finished image's file name in the chat's job folder (for the agent's tools).
     #[serde(default)]
     pub file: Option<String>,
+    /// Reference images to attach when making it by hand: (title, file url).
+    #[serde(default)]
+    pub refs: Vec<(String, String)>,
 }
 
 #[server]

@@ -221,6 +221,7 @@ impl AppState {
         registry.register(crate::studio::BusinessCardTool(site.clone()));
         registry.register(crate::studio::EmailSignatureTool(site.clone()));
         registry.register(crate::studio::GenerateImage(site.clone()));
+        registry.register(crate::studio::StyleReferences(site.clone()));
         registry.register(crate::studio::MakeIconSet(site.clone()));
         registry.register(crate::studio::TweakLogo(site.clone()));
         registry.register(crate::studio::UpdateBrand(site.clone()));

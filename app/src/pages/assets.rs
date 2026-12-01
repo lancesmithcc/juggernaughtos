@@ -88,6 +88,13 @@ pub(crate) fn day(ts: i64) -> String {
     format!("{d} {} {y}", MONTHS[(m - 1) as usize])
 }
 
+/// Style-reference slots as the owner reads them.
+const STYLE_SLOTS: [(&str, &str); 6] = [("main", "Main style"), ("photo", "Stock photos"), ("illustration", "Illustrations"), ("character", "Characters"), ("graphic", "Graphics"), ("texture", "Textures")];
+
+fn slot_label(role: &str) -> &'static str {
+    STYLE_SLOTS.iter().find(|(r, _)| *r == role).map(|(_, l)| *l).unwrap_or("Images")
+}
+
 /// One asset: preview, status, the brand gate's verdict, and the owner's decision.
 #[component]
 pub fn AssetTile(card: AssetCard) -> impl IntoView {
@@ -102,6 +109,22 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
     let stamped = RwSignal::new(false);
     let renaming = RwSignal::new(None::<String>);
     let tweak_here = use_context::<TweakTarget>();
+    // Make this approved picture a style reference (main, or a kind).
+    let use_as_ref = move |role: &'static str| {
+        note.set(None);
+        let id = card.get_untracked().id;
+        leptos::task::spawn_local(async move {
+            match crate::api::set_style_ref(role.to_string(), id.clone()).await {
+                Ok(_) => {
+                    if let Ok(c) = crate::api::get_asset_card(id).await {
+                        card.set(c);
+                    }
+                    note.set(Some(format!("Now the {} reference: new images of that kind follow it.", slot_label(role).to_lowercase())));
+                }
+                Err(e) => note.set(Some(server_msg(e))),
+            }
+        });
+    };
     let lightbox = use_context::<crate::app::LightboxCtx>();
     let icon_sheet = RwSignal::new(false);
     // Open the card's picture in the workspace viewer. A logo opens as a sheet of its
@@ -248,6 +271,9 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                             }.into_any(),
                         }}
                         {c.tweak_of_title.clone().filter(|_| c.status != "final").map(|t| view! { <p class="tweak-of">{format!("A tweak of “{t}”")}</p> })}
+                        {(!c.reference_for.is_empty()).then(|| view! {
+                            <p><span class="ref-badge" title="New images of this kind are drawn to match it">{format!("Style reference · {}", c.reference_for.iter().map(|r| slot_label(r)).collect::<Vec<_>>().join(", "))}</span></p>
+                        })}
                         <dl class="spec">
                             <dt>"Kind"</dt><dd>{label(&c.kind)}</dd>
                             <dt>"Format"</dt><dd>{format_of(&c.mime)}</dd>
@@ -325,6 +351,25 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                             } else {
                                 view! { <a class="btn ghost small" download="" rel="external" href=format!("{}/download", c.url)>"Download"</a> }.into_any()
                             }}
+                            {(status == "final" && c.mime.starts_with("image/") && !c.mime.contains("svg") && c.kind != "logo").then(|| {
+                                // Its own kind first; an older picture with no kind can fill any slot.
+                                let slots: Vec<(&'static str, &'static str)> = match c.style_role.as_deref() {
+                                    Some(r) => STYLE_SLOTS.iter().copied().filter(|(s, _)| *s == "main" || *s == r).collect(),
+                                    None => STYLE_SLOTS.to_vec(),
+                                };
+                                let already = c.reference_for.clone();
+                                view! {
+                                    <details class="formats">
+                                        <summary class="btn ghost small" title="Every new image of that kind is drawn to match it">"Use as reference"</summary>
+                                        <ul>
+                                            {slots.into_iter().map(|(r, l)| {
+                                                let on = already.iter().any(|a| a == r);
+                                                view! { <li><button type="button" disabled=on on:click=move |_| use_as_ref(r)>{if on { format!("{l} ✓") } else { l.to_string() }}</button></li> }
+                                            }).collect_view()}
+                                        </ul>
+                                    </details>
+                                }
+                            })}
                             {undecided.then(|| if rejected {
                                 view! { <button class="btn ghost small warn" disabled=move || working.get() on:click=move |_| decide(true)
                                     title="This doesn't match your brand rules. Using it anyway is recorded.">"Use anyway"</button> }.into_any()

@@ -1033,6 +1033,7 @@ fn HandoffCard(item: HandoffView, assets: RwSignal<Vec<AssetCard>>) -> impl Into
     let over = RwSignal::new(false);
     let copied = RwSignal::new(false);
     let (id, title, prompt, url, api, codex) = (item.id.clone(), item.title.clone(), item.prompt.clone(), item.open_url.clone(), item.api_key_set, item.codex_ready);
+    let refs = StoredValue::new(item.refs.clone());
     let finish = move |v: HandoffView| {
         working.set(None);
         making.set(false);
@@ -1185,6 +1186,21 @@ fn HandoffCard(item: HandoffView, assets: RwSignal<Vec<AssetCard>>) -> impl Into
                         {api.then(|| view! { <button class="btn ghost" type="button" disabled=move || working.get().is_some() on:click=use_api.clone()>"Use my API key"</button> })}
                     </div>
                     <details class="handoff-prompt"><summary>"See the prompt"</summary><p>{prompt.clone()}</p></details>
+                    {(!refs.with_value(Vec::is_empty)).then(|| view! {
+                        <div class="handoff-refs">
+                            <p class="hint">"Attach these in ChatGPT too, in this order, so it matches your style:"</p>
+                            <ul>
+                                {refs.get_value().into_iter().enumerate().map(|(i, (t, u))| {
+                                    let (label, tip, href) = (format!("{} · {t}", i + 1), format!("Download “{t}”"), u.clone());
+                                    view! {
+                                        <li><a href=href download="" rel="external" title=tip>
+                                            <img src=u alt=t loading="lazy"/><span>{label}</span>
+                                        </a></li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        </div>
+                    })}
                     <label class="dropzone" class:over=move || over.get() for=input_id.clone() tabindex="0"
                         on:dragover=move |ev: leptos::ev::DragEvent| { ev.prevent_default(); over.set(true); }
                         on:dragleave=move |_| over.set(false)

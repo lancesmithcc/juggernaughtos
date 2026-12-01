@@ -85,6 +85,10 @@ pub enum ImageKind {
     #[default]
     Photo,
     Illustration,
+    /// A recurring character or mascot (kept the same from image to image).
+    Character,
+    /// Brand graphics: shapes, badges, dividers, abstract motifs.
+    Graphic,
     Icon,
     Texture,
     Logo,
@@ -94,14 +98,32 @@ impl ImageKind {
     /// Tool/asset words → kind ("image" is a photo, "icon_set" an icon).
     pub fn parse(s: &str) -> ImageKind {
         match s.trim().to_ascii_lowercase().as_str() {
-            "illustration" | "graphic" => ImageKind::Illustration,
+            "illustration" | "drawing" => ImageKind::Illustration,
+            "character" | "characters" | "mascot" => ImageKind::Character,
+            "graphic" | "graphics" | "shape" | "badge" | "motif" => ImageKind::Graphic,
             "icon" | "icon_set" | "icons" => ImageKind::Icon,
             "texture" | "pattern" | "background" => ImageKind::Texture,
             "logo" | "mark" => ImageKind::Logo,
             _ => ImageKind::Photo,
         }
     }
+
+    /// The style-reference category this kind is kept consistent within, if any.
+    /// Icons and logos have their own systems (icon style, the logo itself).
+    pub fn style_role(self) -> Option<&'static str> {
+        match self {
+            ImageKind::Photo => Some("photo"),
+            ImageKind::Illustration => Some("illustration"),
+            ImageKind::Character => Some("character"),
+            ImageKind::Graphic => Some("graphic"),
+            ImageKind::Texture => Some("texture"),
+            ImageKind::Icon | ImageKind::Logo => None,
+        }
+    }
 }
+
+/// Style-reference categories, in the order they're shown.
+pub const STYLE_ROLES: [(&str, &str); 5] = [("photo", "Stock photos"), ("illustration", "Illustrations"), ("character", "Characters"), ("graphic", "Graphics"), ("texture", "Textures")];
 
 /// Canvas shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -185,6 +207,24 @@ impl BrandStandards {
                 "Composition: one clear idea, generous negative space, balanced weight, no tiny details that disappear when small.".into(),
                 format!("Avoid: {}; photo-realism, 3D, heavy gradients, drop shadows; {no_text}.", avoid.join(", ")),
             ],
+            ImageKind::Character => vec![
+                format!("A character for {who}: a recurring brand character or mascot."),
+                match self.imagery.illustration.trim() {
+                    "" => format!("Style: clean illustrated character with simple, confident shapes and consistent line weight; friendly, expressive and easy to recognise; mood: {style}."),
+                    own => format!("Style: {own}, drawn as a character; the same style every time."),
+                },
+                format!("Colour: the brand palette: primary {primary} and ink {ink} for the character, surface {surface} or a plain flat background, ink-soft {soft} for detail."),
+                "Consistency: the same character must be recognisable across many images: keep face, proportions, outfit, colours and line style identical; only pose, expression and setting change.".into(),
+                "Composition: the character as the clear focus, full figure unless asked otherwise, generous space around it, readable small.".into(),
+                format!("Avoid: {}; photo-realism, uncanny faces, extra limbs or fingers, {no_text}.", avoid.join(", ")),
+            ],
+            ImageKind::Graphic => vec![
+                format!("A brand graphic for {who}: an abstract shape, badge, divider, sticker or motif, not a scene."),
+                format!("Style: flat vector-like shapes with crisp edges, consistent corner radius and stroke; built to sit beside type and photos; mood: {style}."),
+                format!("Colour: only the brand palette, exactly: primary {primary}, ink {ink}, surface {surface}{}; solid fills, no gradients.", self.color("secondary").map(|s2| format!(", secondary {s2}")).unwrap_or_default()),
+                "Composition: one graphic element centred on a plain flat background with clear space around it, so it can be cut out and reused.".into(),
+                format!("Avoid: scenes, people, photographic detail, 3D, shadows, textures; {no_text}."),
+            ],
             ImageKind::Icon => vec![
                 format!("An icon for {who}."),
                 format!("Style: {}.", self.imagery.icon_style_or_default()),
@@ -261,6 +301,20 @@ mod tests {
         assert!(p.ends_with("Square 1:1 aspect ratio."));
         b.imagery.icon_style = "duotone glyphs with 3 px strokes".into();
         assert!(b.image_brief(ImageKind::Icon, Aspect::Square).contains("duotone glyphs with 3 px strokes"));
+    }
+
+    #[test]
+    fn character_and_graphic_have_their_own_briefs_and_roles() {
+        let b = brand();
+        let c = b.image_brief(ImageKind::Character, Aspect::Square);
+        assert!(c.contains("recurring brand character") && c.contains("keep face, proportions, outfit"));
+        let g = b.image_brief(ImageKind::Graphic, Aspect::Square);
+        assert!(g.contains("not a scene") && g.contains("no gradients"));
+        assert_eq!(ImageKind::parse("mascot"), ImageKind::Character);
+        assert_eq!(ImageKind::parse("graphic"), ImageKind::Graphic);
+        assert_eq!(ImageKind::parse("image").style_role(), Some("photo"));
+        assert_eq!(ImageKind::Icon.style_role(), None);
+        assert!(STYLE_ROLES.iter().all(|(r, _)| ["photo", "illustration", "character", "graphic", "texture"].contains(r)));
     }
 
     #[test]

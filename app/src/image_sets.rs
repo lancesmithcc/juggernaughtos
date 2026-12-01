@@ -28,8 +28,8 @@ const ITEM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Sets with a queue running in this process (one runner per set).
 static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-fn kinds() -> [&'static str; 4] {
-    ["photo", "illustration", "graphic", "texture"]
+fn kinds() -> [&'static str; 5] {
+    ["photo", "illustration", "character", "graphic", "texture"]
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -101,7 +101,7 @@ async fn draft_items(st: &AppState, brief: &ImageSetBrief) -> Vec<ImageSetItemVi
     let prompt = format!(
         "Business: {name} ({what}).\nVisual direction: {dir}\nWhere the images will be used: {uses}\nScenes and subjects they need: {subjects}\n\
          Illustrations or graphic elements they need: {graphics}\n\n\
-         Plan the set: at most {MAX_ITEMS} entries, at most {MAX_IMAGES} images in total. Each entry: kind (photo | illustration | graphic | texture), \
+         Plan the set: at most {MAX_ITEMS} entries, at most {MAX_IMAGES} images in total. Each entry: kind (photo | illustration | character | graphic | texture; character only for a recurring brand character or mascot), \
          purpose (where it's used, a few words), subject (a concrete visual brief, one or two sentences, no text in the image), \
          format (square | landscape | portrait, right for the use: website heroes landscape, social square or portrait, print portrait), \
          quantity (1 to 4 variations). Cover every use they named. No em dashes.\n\
@@ -387,6 +387,20 @@ async fn run(st: &AppState, set: &str) {
             let _ = sqlx::query("UPDATE image_set_items SET status = 'done', made_json = ?, updated_at = ? WHERE id = ?").bind(&made).bind(jugg_core::now_unix()).bind(&item).execute(&st.pool).await;
             continue;
         }
+        // No batches before the style is set: the first image of a kind that has no
+        // style reference is made alone, and the set waits until the owner approves
+        // it (it then becomes the reference and the rest follow it). The wait
+        // re-checks every minute, so the set carries on by itself.
+        let role = jugg_brand::ImageKind::parse(&kind).style_role();
+        if let Some(r) = role {
+            if crate::style_refs::missing(&st.site, &[r]).await.iter().any(|m| m == r) {
+                if let Some(t) = crate::style_refs::pending_first(&st.site, r).await {
+                    let what = crate::style_refs::label(r).to_lowercase();
+                    pause(st, set, &format!("Approve “{t}” in Assets: it sets the style for {what}. This set carries on by itself after that."), Some(jugg_core::now_unix() + 60)).await;
+                    continue;
+                }
+            }
+        }
         // The engine and its wait signals: never push past a cooldown.
         let Some(engine) = crate::images::auto_engine(st).await else {
             pause(st, set, "Connect image generation in Settings (Codex or an API key), then resume.", None).await;
@@ -401,7 +415,7 @@ async fn run(st: &AppState, set: &str) {
         let prompt = b.image_prompt(jugg_brand::ImageKind::parse(&kind), jugg_brand::Aspect::parse(&format), &brief);
         let library = if kind == "texture" { "texture" } else { "image" };
         let title: String = subject.chars().take(60).collect();
-        let handoff = match crate::images::create_handoff(&st.site, &conversation(set), &prompt, library, &format, &title).await {
+        let handoff = match crate::images::create_handoff_styled(&st.site, &conversation(set), &prompt, library, &format, &title, role, &[]).await {
             Ok(h) => h,
             Err(e) => {
                 fail_item(st, &item, attempts, &e).await;

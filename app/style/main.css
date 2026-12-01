@@ -1389,8 +1389,9 @@ html.went .brief-grid div { animation: deal var(--slow) var(--spring) calc(var(-
 .formats summary { list-style: none; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .formats summary::-webkit-details-marker { display: none; }
 .formats ul { position: absolute; z-index: 5; left: 0; top: calc(100% + 4px); min-width: 230px; list-style: none; margin: 0; padding: 6px; border: 1.5px solid var(--ink); border-radius: var(--r); background: var(--raised); box-shadow: 4px 4px 0 var(--ink); display: grid; gap: 2px; }
-.formats a { display: block; padding: 7px 10px; border-radius: calc(var(--r) - 2px); color: var(--ink); text-decoration: none; font-size: 13px; }
-.formats a:hover, .formats a:focus-visible { background: var(--surface-sunk); }
+.formats a, .formats li button { display: block; width: 100%; padding: 7px 10px; border: 0; border-radius: calc(var(--r) - 2px); background: none; color: var(--ink); text-align: left; text-decoration: none; font: inherit; font-size: 13px; cursor: pointer; }
+.formats a:hover, .formats a:focus-visible, .formats li button:hover, .formats li button:focus-visible { background: var(--surface-sunk); }
+.formats li button:disabled { cursor: default; color: var(--ink-soft); background: none; }
 .dir-byhand { display: grid; gap: 8px; padding: 12px; border-radius: var(--r); background: var(--surface-sunk); }
 .byhand-why { margin: 0; font-size: 13px; color: var(--ink-soft); }
 .byhand-row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
@@ -1781,3 +1782,18 @@ html.hydrated #boot { opacity: 0; visibility: hidden; transition-delay: 900ms; p
 .auth-choice { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 16px; margin: 0; padding: 0; border: 0; font-size: 14px; }
 .auth-choice legend { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
 .auth-choice label { display: flex; align-items: center; gap: 6px; font-weight: 400; }
+
+/* ------------------------------------------------------------ style references */
+.handoff-refs ul { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.handoff-refs a { display: grid; gap: 4px; width: 96px; color: inherit; text-decoration: none; font: 600 11px/1.3 var(--font); }
+.handoff-refs img { width: 96px; height: 96px; object-fit: cover; border: 2px solid var(--line-strong); border-radius: var(--r); background: var(--surface); }
+.handoff-refs span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.style-refs { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.style-ref { display: grid; gap: 6px; padding: 10px; border: 2px solid var(--line-strong); border-radius: var(--r); background: var(--raised); }
+.style-ref[data-main="true"] { border-color: var(--ink); box-shadow: 4px 4px 0 var(--ink); }
+.style-ref-art { display: grid; place-items: center; aspect-ratio: 1; border-radius: calc(var(--r) - 2px); background: var(--surface); overflow: hidden; color: var(--ink-soft); }
+.style-ref-art img { width: 100%; height: 100%; object-fit: cover; }
+.style-ref h4 { margin: 0; font: 800 14px/1.2 var(--font); }
+.style-ref p { margin: 0; font: 500 12px/1.35 var(--font); color: var(--ink-soft); }
+.style-ref .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ref-badge { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 999px; background: var(--ink); color: var(--raised); font: 700 11px/1 var(--font); }

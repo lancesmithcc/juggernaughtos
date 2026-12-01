@@ -132,7 +132,7 @@ pub fn BrandPanel() -> impl IntoView {
                             <a class="btn primary small" href="/?tweak=brand"><crate::icons::Icon name="sparkle" size=14/>"Tweak the brand in chat"</a>
                         </div>
                         <nav class="manual-toc" aria-label="On this page">
-                            {[("logo", "Logo"), ("colour", "Colour"), ("type", "Type"), ("space", "Spacing"), ("voice", "Voice"), ("imagery", "Imagery"), ("in-use", "In use")]
+                            {[("logo", "Logo"), ("colour", "Colour"), ("type", "Type"), ("space", "Spacing"), ("voice", "Voice"), ("imagery", "Imagery"), ("style", "Style references"), ("in-use", "In use")]
                                 .into_iter().map(|(id, l)| view! { <a href=format!("#m-{id}")>{l}</a> }).collect_view()}
                         </nav>
                         {match b.logo.clone() {
@@ -170,11 +170,79 @@ pub fn BrandPanel() -> impl IntoView {
                     })
                 })}
             </Suspense>
+            <h2 class="section-h" id="m-style">"Style references"</h2>
+            <StyleReferences/>
             <h2 class="section-h">"People"</h2>
             <People/>
             <h2 class="section-h">"Back up or move your brand"</h2>
             <crate::pages::portable::BrandBackup/>
         </Panel>
+    }
+}
+
+/// The images every new one is drawn to match: the main look, then one per kind.
+#[component]
+fn StyleReferences() -> impl IntoView {
+    let refs = Resource::new(|| (), |_| crate::api::style_refs());
+    let msg = RwSignal::new(None::<String>);
+    let clear = move |role: String| {
+        msg.set(None);
+        leptos::task::spawn_local(async move {
+            match crate::api::clear_style_ref(role).await {
+                Ok(_) => refs.refetch(),
+                Err(e) => msg.set(Some(e.to_string().replace("error running server function: ", ""))),
+            }
+        });
+    };
+    view! {
+        <p class="hint">"Every new image is drawn to match these, so your pictures look like one family. The first approved image of each kind sets its reference (and the first of any kind sets the main one); until a kind has one, images of it are made one at a time, never in batches. To change one, open an approved image in Assets and choose Use as reference."</p>
+        <Suspense fallback=|| view! { <div class="skeleton"></div> }>
+            {move || Suspend::new(async move {
+                let list = refs.await.unwrap_or_default();
+                view! {
+                    <ul class="style-refs">
+                        {list.into_iter().map(|r| {
+                            let role = r.role.clone();
+                            let main = role == "main";
+                            let ask = match role.as_str() {
+                                "main" => "Make a hero image that sets our style".to_string(),
+                                "photo" => "Make a stock-style photo for the homepage".to_string(),
+                                "illustration" => "Make an illustration for the website".to_string(),
+                                "character" => "Design our brand character".to_string(),
+                                "graphic" => "Make a brand graphic (a badge or shape)".to_string(),
+                                _ => "Make a background texture".to_string(),
+                            };
+                            view! {
+                                <li class="style-ref" data-main=main.to_string()>
+                                    {match r.asset.clone() {
+                                        Some(a) => {
+                                            let src = a.preview_url.clone().unwrap_or_else(|| a.url.clone());
+                                            view! {
+                                                <a class="style-ref-art" href=a.url.clone() target="_blank" rel="noopener" data-lightbox="" data-title=a.title.clone()><img src=src alt=a.title.clone() loading="lazy"/></a>
+                                                <h4>{r.label.clone()}</h4>
+                                                <p>{format!("{} · {}", a.title, if r.how == "first" { "first approved" } else { "your choice" })}</p>
+                                                <div class="row-actions">
+                                                    <button type="button" class="btn ghost small" on:click={ let role = role.clone(); move |_| clear(role.clone()) }>"Clear"</button>
+                                                </div>
+                                            }.into_any()
+                                        }
+                                        None => view! {
+                                            <span class="style-ref-art" aria-hidden="true"><crate::icons::Icon name="image" size=40 stroke=1.5/></span>
+                                            <h4>{r.label.clone()}</h4>
+                                            <p>{if main { "None yet: the first approved image sets it." } else { "None yet: the first approved one of this kind sets it." }}</p>
+                                            <div class="row-actions">
+                                                <a class="btn ghost small" href=format!("/?ask={}", ask.replace(' ', "%20"))>"Ask for one"</a>
+                                            </div>
+                                        }.into_any(),
+                                    }}
+                                </li>
+                            }
+                        }).collect_view()}
+                    </ul>
+                }
+            })}
+        </Suspense>
+        {move || msg.get().map(|m| view! { <p class="hint" role="alert">{m}</p> })}
     }
 }
 
@@ -804,7 +872,8 @@ fn capability(name: &str) -> Option<(&'static str, &'static str, &'static str, &
         "email_signature" => ("mail", "Email signatures", "Makes a signature that looks right in Gmail, Outlook and Apple Mail.", DRAFT),
         "social_post" => ("social", "Social posts", "Designs posts sized for Instagram, Facebook and LinkedIn.", DRAFT),
         "brand_book" | "brand_guide" => ("doc", "Brand book", "Writes down your colours, type and logo rules as a PDF guide.", DRAFT),
-        "generate_image" => ("image", "Images", "Makes photos and illustrations in your brand's style.", DRAFT),
+        "generate_image" => ("image", "Images", "Makes photos, illustrations, characters, graphics and textures, each matched to your style references.", DRAFT),
+        "style_references" => ("eye", "Style references", "Keeps every new image in step with the images you approved first.", "Changes them only when you ask"),
         "update_brand" | "undo_brand_change" => ("brand", "Brand changes", "Adjusts your colours, fonts, voice and imagery when you ask, and can undo it.", "Saves a new version you can undo"),
         "generate_video" => ("video", "AI video clips", "Turns an approved brand image into a short moving clip (when turned on in Settings).", DRAFT),
         "voiceover" => ("chat", "Voiceovers (ElevenLabs)", "Reads a script aloud in the ElevenLabs voice you chose.", DRAFT),

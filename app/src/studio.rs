@@ -916,17 +916,18 @@ pub struct ListAssets(pub Arc<SiteEnv>);
 #[async_trait]
 impl Tool for ListAssets {
     fn spec(&self) -> ToolSpec {
-        spec("list_assets", "List the owner's files in Assets (photos, illustrations, logos, icon sets, videos, audio, documents), newest first, with each one's id, title, kind and status. Use it whenever the owner refers to existing images or files. On website pages and in social posts, refer to an approved asset as \"asset:<id>\" (only approved ones can be published; ask the owner to approve a draft in Assets first).",
+        spec("list_assets", "List the owner's files in Assets (photos, illustrations, characters, graphics, logos, icon sets, videos, audio, documents), newest first, with each one's id, title, kind, what it was made as, status, and whether it is a style reference. Use it whenever the owner refers to existing images or files, and to find assets to pass to other tools: \"asset:<id>\" on website pages, social posts and print; asset ids in generate_image references and generate_video image. Only approved ones can be published; ask the owner to approve a draft in Assets first.",
             json!({"type":"object","properties":{
-                "kind":{"type":"string","description":"optional: image, logo, icon_set, video, audio, social_post, poster, pdf"},
+                "kind":{"type":"string","description":"optional: image, logo, icon_set, video, audio, social_post, poster, pdf, or a style kind: photo, illustration, character, graphic, texture"},
                 "search":{"type":"string","description":"optional words in the title"}}}), Risk::Read)
     }
     async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let kind = args["kind"].as_str().unwrap_or_default().to_string();
         let search = format!("%{}%", args["search"].as_str().unwrap_or_default().to_lowercase().replace(['%', '_'], ""));
-        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT id, title, kind, status FROM assets WHERE discarded_at IS NULL AND parent_id IS NULL AND (? = '' OR kind = ?) AND lower(title) LIKE ? ORDER BY created_at DESC LIMIT 60",
+        let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, title, kind, status, style_role FROM assets WHERE discarded_at IS NULL AND parent_id IS NULL AND (? = '' OR kind = ? OR style_role = ?) AND lower(title) LIKE ? ORDER BY created_at DESC LIMIT 60",
         )
+        .bind(&kind)
         .bind(&kind)
         .bind(&kind)
         .bind(&search)
@@ -936,8 +937,19 @@ impl Tool for ListAssets {
         if rows.is_empty() {
             return Ok(ToolOutput { summary: "No matching files in Assets.".into(), files: vec![], data: json!([]) });
         }
-        let lines: Vec<String> = rows.iter().map(|(id, t, k, s)| format!("asset:{id} · {t} · {k} · {}", if s == "final" { "approved" } else { s })).collect();
-        Ok(ToolOutput { summary: lines.join("\n"), files: vec![], data: json!(rows.iter().map(|(id, t, k, s)| json!({"id": id, "title": t, "kind": k, "status": s})).collect::<Vec<_>>()) })
+        let refs = crate::style_refs::list(&self.0).await;
+        let ref_of = |id: &str| refs.iter().filter(|r| r.asset_id == id).map(|r| crate::style_refs::label(&r.role).to_lowercase()).collect::<Vec<_>>();
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|(id, t, k, s, role)| {
+                let made_as = role.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+                let marks = ref_of(id);
+                let mark = if marks.is_empty() { String::new() } else { format!(" · style reference: {}", marks.join(", ")) };
+                format!("asset:{id} · {t} · {k}{made_as} · {}{mark}", if s == "final" { "approved" } else { s })
+            })
+            .collect();
+        let data: Vec<Value> = rows.iter().map(|(id, t, k, s, role)| json!({"id": id, "title": t, "kind": k, "made_as": role, "status": s, "style_reference_for": ref_of(id)})).collect();
+        Ok(ToolOutput { summary: lines.join("\n"), files: vec![], data: json!(data) })
     }
 }
 
@@ -948,7 +960,7 @@ pub struct PlanImageSet(pub Arc<SiteEnv>);
 #[async_trait]
 impl Tool for PlanImageSet {
     fn spec(&self) -> ToolSpec {
-        spec("plan_image_set", "The owner wants several brand images at once (\"photos for the new website\", \"a set of images for our social posts this month\"). Open the image set planner: they say where the images go and what they show, check and edit the list, approve it, and the images are made one at a time (paced, resumable). Reply with the link from the result as a markdown link. For one single image use generate_image instead.",
+        spec("plan_image_set", "The owner wants several brand images at once (\"photos for the new website\", \"a set of images for our social posts this month\"). Open the image set planner: they say where the images go and what they show, check and edit the list, approve it, and the images are made one at a time (paced, resumable), each matched to the brand's style references. A kind of image with no style reference yet starts with a single image; the set waits until the owner approves it (it becomes the reference), then carries on by itself. Reply with the link from the result as a markdown link. For one single image use generate_image instead.",
             json!({"type":"object","properties":{}}), Risk::Read)
     }
     async fn run(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -1013,6 +1025,45 @@ impl Tool for MakeIconSet {
 
 // ------------------------------------------------------------------ image generation (owner's key)
 
+/// The brand's style references: list them, or set/clear one when the owner asks.
+pub struct StyleReferences(pub Arc<SiteEnv>);
+
+#[async_trait]
+impl Tool for StyleReferences {
+    fn spec(&self) -> ToolSpec {
+        spec("style_references", "The brand's style references: approved images every new image is drawn to match. 'main' is the overall look; photo, illustration, character, graphic and texture each have their own. generate_image sends main plus the one for its kind automatically. The first approved image of a kind becomes its reference by itself. Use action list to see them; set (with role and an approved asset id) or clear only when the owner asks to change one.",
+            json!({"type":"object","required":["action"],"properties":{
+                "action":{"type":"string","enum":["list","set","clear"]},
+                "role":{"type":"string","enum":["main","photo","illustration","character","graphic","texture"]},
+                "asset":{"type":"string","description":"for set: the approved image's asset id"}}}), Risk::Create)
+    }
+    async fn run(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let role = args["role"].as_str().unwrap_or_default();
+        match args["action"].as_str().unwrap_or("list") {
+            "set" => {
+                let asset = args["asset"].as_str().map(|a| a.trim().trim_start_matches("asset:")).filter(|a| !a.is_empty()).ok_or_else(|| ToolError::Args("asset is required".into()))?;
+                let r = crate::style_refs::set(&self.0, "owner", role, asset).await.map_err(ToolError::Args)?;
+                Ok(ToolOutput { summary: format!("“{}” is now the {} reference. New images of that kind follow it.", r.title, crate::style_refs::label(role).to_lowercase()), files: vec![], data: json!({ "role": role, "asset": r.asset_id }) })
+            }
+            "clear" => {
+                crate::style_refs::clear(&self.0, "owner", role).await.map_err(ToolError::Args)?;
+                Ok(ToolOutput { summary: format!("Cleared the {} reference; the next approved one of that kind takes its place.", crate::style_refs::label(role).to_lowercase()), files: vec![], data: json!({ "role": role }) })
+            }
+            _ => {
+                let refs = crate::style_refs::list(&self.0).await;
+                let lines: Vec<String> = crate::style_refs::ROLES
+                    .iter()
+                    .map(|role| match refs.iter().find(|r| r.role == *role) {
+                        Some(r) => format!("{}: asset:{} · {} ({})", crate::style_refs::label(role), r.asset_id, r.title, if r.how == "first" { "first approved" } else { "chosen by the owner" }),
+                        None => format!("{}: none yet (the first approved one sets it)", crate::style_refs::label(role)),
+                    })
+                    .collect();
+                Ok(ToolOutput { summary: lines.join("\n"), files: vec![], data: json!(refs.iter().map(|r| json!({"role": r.role, "asset": r.asset_id, "title": r.title, "how": r.how})).collect::<Vec<_>>()) })
+            }
+        }
+    }
+}
+
 pub struct GenerateImage(pub Arc<SiteEnv>);
 
 pub async fn image_key(env: &SiteEnv) -> Option<(String, String)> {
@@ -1043,12 +1094,13 @@ pub async fn save_image_key(env: &SiteEnv, key: Option<String>, model: Option<St
 #[async_trait]
 impl Tool for GenerateImage {
     fn spec(&self) -> ToolSpec {
-        spec("generate_image", "Make ONE image (hero photo-style image, texture, icon, illustration, logo exploration) with GPT Image in the owner's own ChatGPT plan. The brand's palette and imagery rules are written into the prompt for you. When Codex is signed in on this box the image is made automatically in the background (about a minute); otherwise the owner gets an Open in ChatGPT button and drops the result back here. Either way it lands in Assets for review and you get a message naming it. For a logo (kind logo): don't vectorize it yourself. When the owner approves it in Assets, Vectorverter makes the full logo file set (SVG, PDF, EPS, PNG, WebP) automatically; if they approve it in chat instead, call finish_logo with its asset id. Call once per image the owner needs (at most 3 per reply), then stop and tell the owner in one short sentence that the image is on its way. Never call again for the same image.",
+        spec("generate_image", "Make ONE image (stock-style photo, illustration, character, brand graphic, texture, icon, logo exploration) with GPT Image in the owner's own ChatGPT plan. The brand's palette and imagery rules are written into the prompt for you, and the brand's style references go with it as reference images automatically: the main style reference plus the one for this kind (see style_references). The first approved image of a kind becomes that kind's reference, so until a kind has one, make a single image of it and let the owner approve it before making more. To work from existing files (an approved photo to restyle, a character to keep, a layout to follow), pass their asset ids in references. When Codex is signed in on this box the image is made automatically in the background (about a minute); otherwise the owner gets an Open in ChatGPT button and drops the result back here. Either way it lands in Assets for review and you get a message naming it. For a logo (kind logo): don't vectorize it yourself. When the owner approves it in Assets, Vectorverter makes the full logo file set (SVG, PDF, EPS, PNG, WebP) automatically; if they approve it in chat instead, call finish_logo with its asset id. Call once per image the owner needs (at most 3 per reply), then stop and tell the owner in one short sentence that the image is on its way. Never call again for the same image.",
             json!({"type":"object","required":["prompt"],"properties":{
                 "prompt":{"type":"string","description":"what to show; the brand rules are added automatically"},
                 "title":{"type":"string","description":"short name for the asset, e.g. 'Homepage hero'"},
-                "kind":{"type":"string","enum":["image","illustration","texture","icon_set","logo"],"description":"image = a realistic photo; illustration = flat brand-palette artwork; icon_set = one single pictogram (for a family of icons use make_icon_set instead); texture = a quiet background; logo = a logo exploration. Each gets its own brand brief."},
-                "shape":{"type":"string","enum":["square","landscape","portrait"]}}}), Risk::Create)
+                "kind":{"type":"string","enum":["image","illustration","character","graphic","texture","icon_set","logo"],"description":"image = a realistic stock-style photo; illustration = flat brand-palette artwork; character = the brand's recurring character or mascot (kept the same every time); graphic = a brand shape, badge, divider or motif; texture = a quiet background; icon_set = one single pictogram (for a family of icons use make_icon_set instead); logo = a logo exploration. Each gets its own brand brief and its own style reference."},
+                "shape":{"type":"string","enum":["square","landscape","portrait"]},
+                "references":{"type":"array","items":{"type":"string"},"maxItems":4,"description":"optional asset ids (from list_assets) of pictures to work from, sent with the style references"}}}), Risk::Create)
     }
     async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let prompt = args["prompt"].as_str().unwrap_or_default().trim().to_string();
@@ -1057,11 +1109,29 @@ impl Tool for GenerateImage {
         }
         let requested = args["kind"].as_str().unwrap_or("image");
         let brief = jugg_brand::ImageKind::parse(requested);
-        // Library kind (an illustration is filed as an image).
+        // Library kind (an illustration, character or graphic is filed as an image;
+        // what it was made as is its style role).
         let kind = match requested {
             k @ ("texture" | "icon_set" | "logo") => k,
             _ => "image",
         };
+        let role = brief.style_role();
+        let chosen: Vec<String> = args["references"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(|s| s.trim().trim_start_matches("asset:").to_string()).filter(|s| !s.is_empty()).take(4).collect();
+        // No batches before the style is set: while this kind has no reference, the
+        // one image already on its way (or waiting for approval) sets it.
+        let first = match role {
+            Some(r) => crate::style_refs::missing(&self.0, &[r]).await.iter().any(|m| m == r),
+            None => false,
+        };
+        if let (true, Some(r)) = (first, role) {
+            if let Some(t) = crate::style_refs::pending_first(&self.0, r).await {
+                return Err(ToolError::Args(format!(
+                    "“{t}” will set the style for {} once the owner approves it. Make no more {} until then; tell the owner to approve it in Assets (or pick a reference in Brand → Style references).",
+                    crate::style_refs::label(r).to_lowercase(),
+                    crate::style_refs::label(r).to_lowercase()
+                )));
+            }
+        }
         let shape = match args["shape"].as_str() {
             Some(s @ ("landscape" | "portrait")) => s,
             _ => "square",
@@ -1070,13 +1140,19 @@ impl Tool for GenerateImage {
         let conversation = ctx.job_dir.file_name().map(|n| n.to_string_lossy().to_string()).ok_or_else(|| ToolError::Failed("no conversation".into()))?;
         let brand = self.0.brand.read().await.clone();
         let full = brand.image_prompt(brief, jugg_brand::Aspect::parse(shape), &prompt);
-        let id = crate::images::create_handoff(&self.0, &conversation, &full, kind, shape, &title).await.map_err(ToolError::Failed)?;
+        let id = crate::images::create_handoff_styled(&self.0, &conversation, &full, kind, shape, &title, role, &chosen).await.map_err(ToolError::Failed)?;
+        let sets = if first {
+            format!(" It's the first {}: once the owner approves it, it becomes the style reference for every one after it, so make no more of this kind until then.", crate::style_refs::label(role.unwrap_or_default()).to_lowercase().trim_end_matches('s'))
+        } else {
+            String::new()
+        };
+        let how = if crate::images::codex_ready(&self.0.cfg).await {
+            format!("Image “{title}” is being made automatically in the owner's ChatGPT (about a minute). It appears in this chat and in Assets by itself; the owner has nothing to do.")
+        } else {
+            format!("Image “{title}” is ready for the owner to make: they get an Open in ChatGPT button with the prompt filled in, then drop the image back here. It then lands in Assets.")
+        };
         Ok(ToolOutput {
-            summary: if crate::images::codex_ready(&self.0.cfg).await {
-                format!("Image “{title}” is being made automatically in the owner's ChatGPT (about a minute). It appears in this chat and in Assets by itself; the owner has nothing to do.")
-            } else {
-                format!("Image “{title}” is ready for the owner to make: they get an Open in ChatGPT button with the prompt filled in, then drop the image back here. It then lands in Assets.")
-            },
+            summary: format!("{how}{sets}"),
             files: vec![],
             data: json!({ "handoff": id }),
         })

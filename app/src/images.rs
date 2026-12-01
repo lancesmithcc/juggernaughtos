@@ -137,10 +137,34 @@ fn shape_hint(shape: &str) -> &'static str {
 /// Make one image through the OpenAI Images API with the owner's saved key. With
 /// reference images (a discovery's design references, the current logo for a tweak)
 /// it goes through the edits endpoint, so the model sees them as Codex does.
-pub async fn generate_api(env: &SiteEnv, prompt: &str, shape: &str, refs: &[std::path::PathBuf]) -> Result<Vec<u8>, String> {
+pub async fn generate_api(env: &SiteEnv, prompt: &str, shape: &str, refs: &Refs) -> Result<Vec<u8>, String> {
     let (key, model) = crate::studio::image_key(env).await.ok_or("no OpenAI API key is saved (Settings → Image generation)")?;
-    let images: Vec<Vec<u8>> = refs.iter().take(MAX_API_REFS).filter_map(|p| std::fs::read(p).ok()).collect();
-    paced(env, API, &API_LIMITS, run_api(&key, &model, prompt, shape, images)).await
+    // The edits endpoint takes PNGs; library assets may be WebP or JPEG.
+    let images: Vec<Vec<u8>> = refs.files.iter().take(MAX_API_REFS).filter_map(|p| std::fs::read(p).ok()).filter_map(|b| to_png(&b).ok()).collect();
+    paced(env, API, &API_LIMITS, run_api(&key, &model, prompt, shape, images, &refs.note)).await
+}
+
+/// The reference images one request is drawn with, and what the model is told
+/// about them: a brand discovery's design references, or the brand's style
+/// references and any assets the agent chose (see `crate::style_refs`).
+#[derive(Debug, Default, Clone)]
+pub struct Refs {
+    pub files: Vec<std::path::PathBuf>,
+    pub note: String,
+}
+
+/// The references fixed on a request when it was made.
+pub async fn refs_for(st: &AppState, handoff: &str, conversation: &str) -> Refs {
+    let discovery = crate::discover::ref_files_for(st, conversation).await;
+    if !discovery.is_empty() {
+        return Refs { files: discovery, note: REFS_NOTE.into() };
+    }
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as("SELECT style_role, refs_json FROM image_handoffs WHERE id = ?").bind(handoff).fetch_optional(&st.pool).await.ok().flatten();
+    let Some((role, refs)) = row else { return Refs::default() };
+    let ids: Vec<String> = refs.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    // Only what's still there is attached (and described).
+    let (kept, files): (Vec<String>, Vec<std::path::PathBuf>) = crate::style_refs::files(&st.site, &ids).await.into_iter().unzip();
+    Refs { note: crate::style_refs::note(&st.site, role.as_deref(), &kept).await, files }
 }
 
 /// Most reference images sent with one API request.
@@ -179,7 +203,7 @@ fn to_png(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out.into_inner())
 }
 
-async fn run_api(key: &str, model: &str, prompt: &str, shape: &str, refs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+async fn run_api(key: &str, model: &str, prompt: &str, shape: &str, refs: Vec<Vec<u8>>, note: &str) -> Result<Vec<u8>, String> {
     let size = match shape {
         "landscape" => "1536x1024",
         "portrait" => "1024x1536",
@@ -191,7 +215,7 @@ async fn run_api(key: &str, model: &str, prompt: &str, shape: &str, refs: Vec<Ve
     } else {
         let mut form = reqwest::multipart::Form::new()
             .text("model", model.to_string())
-            .text("prompt", format!("{REFS_NOTE}\n\n{prompt}"))
+            .text("prompt", format!("{}\n\n{prompt}", if note.is_empty() { REFS_NOTE } else { note }))
             .text("size", size)
             .text("n", "1");
         for (i, bytes) in refs.into_iter().enumerate() {
@@ -326,8 +350,9 @@ async fn generate_codex(st: &AppState, prompt: &str, conversation: &str, handoff
     let job = st.cfg.data_dir.join("jobs").join(conversation);
     std::fs::create_dir_all(&job).map_err(|e| e.to_string())?;
     let home = codex_home(&st.cfg);
-    // Brand discovery logos see the owner's design references.
-    let refs = crate::discover::ref_files_for(st, conversation).await;
+    // Brand discovery logos see the owner's design references; everything else the
+    // brand's style references (and any assets the agent chose).
+    let Refs { files: refs, note: refs_note } = refs_for(st, handoff, conversation).await;
     let run = async {
         let mut c = codex_command(&st.cfg, &job)?;
         c.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--enable", "image_generation"]);
@@ -341,10 +366,13 @@ async fn generate_codex(st: &AppState, prompt: &str, conversation: &str, handoff
             .kill_on_drop(true);
         let mut child = c.spawn().map_err(|e| format!("couldn't start Codex: {e}"))?;
         let seeing = if refs.is_empty() {
-            ""
-        } else {
+            String::new()
+        } else if refs_note == REFS_NOTE {
             "The attached images are design references the owner likes. Draw the new image in their style: the same level of detail, \
              rendering, shading, lettering and kind of layout. Make it new for this business: never copy their artwork, text or characters.\n"
+                .to_string()
+        } else {
+            format!("{refs_note}\n")
         };
         let ask = format!(
             "Create exactly one image with your built-in image generation tool, then reply with the single word: done. \
@@ -510,7 +538,7 @@ async fn start_api(st: &AppState, id: &str, engine: &'static str) -> Result<(), 
     tokio::spawn(async move {
         let made = match engine {
             "openrouter" => paced(&st.site, OPENROUTER, &API_LIMITS, crate::media::openrouter_image(&st.site, &prompt, &shape)).await,
-            _ => generate_api(&st.site, &prompt, &shape, &crate::discover::ref_files_for(&st, &conversation).await).await,
+            _ => generate_api(&st.site, &prompt, &shape, &refs_for(&st, &id, &conversation).await).await,
         };
         let source = match engine {
             "openrouter" => crate::provenance::Source::generated("OpenRouter", Some(crate::media::settings(&st.site).await.openrouter_image_model).filter(|m| !m.is_empty())),
@@ -549,6 +577,14 @@ pub fn chatgpt_url(text: &str) -> String {
 
 /// Record a request for the owner. Returns its id.
 pub async fn create_handoff(env: &SiteEnv, conversation: &str, prompt: &str, kind: &str, shape: &str, title: &str) -> Result<String, String> {
+    create_handoff_styled(env, conversation, prompt, kind, shape, title, None, &[]).await
+}
+
+/// A request in a style category (photo, illustration, character, graphic,
+/// texture): it carries the brand's style references for that category, plus any
+/// assets the agent chose to work from, fixed now so every engine uses the same.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_handoff_styled(env: &SiteEnv, conversation: &str, prompt: &str, kind: &str, shape: &str, title: &str, style_role: Option<&str>, chosen: &[String]) -> Result<String, String> {
     let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM image_handoffs WHERE conversation_id = ? AND status IN ('waiting','making')")
         .bind(conversation)
         .fetch_one(&env.pool)
@@ -558,7 +594,8 @@ pub async fn create_handoff(env: &SiteEnv, conversation: &str, prompt: &str, kin
         return Err("six images are already waiting for the owner in this chat; wait until they add some".into());
     }
     let id = jugg_core::new_id();
-    sqlx::query("INSERT INTO image_handoffs (id, conversation_id, prompt, kind, shape, title, created_at) VALUES (?,?,?,?,?,?,?)")
+    let refs = crate::style_refs::for_request(env, style_role, chosen).await;
+    sqlx::query("INSERT INTO image_handoffs (id, conversation_id, prompt, kind, shape, title, created_at, style_role, refs_json) VALUES (?,?,?,?,?,?,?,?,?)")
         .bind(&id)
         .bind(conversation)
         .bind(chatgpt_prompt(prompt, shape))
@@ -566,6 +603,8 @@ pub async fn create_handoff(env: &SiteEnv, conversation: &str, prompt: &str, kin
         .bind(shape)
         .bind(title)
         .bind(jugg_core::now_unix())
+        .bind(style_role)
+        .bind((!refs.is_empty()).then(|| serde_json::to_string(&refs).unwrap_or_default()))
         .execute(&env.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -589,7 +628,33 @@ async fn view(st: &AppState, row: HandoffRow) -> crate::api::HandoffView {
         Some(a) => sqlx::query_scalar::<_, String>("SELECT sha256 FROM assets WHERE id = ?").bind(a).fetch_optional(&st.pool).await.ok().flatten().map(|sha| handoff_file_name(&sha)),
         None => None,
     };
+    let ids: Vec<String> = sqlx::query_scalar::<_, Option<String>>("SELECT refs_json FROM image_handoffs WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&st.pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+    let mut refs = Vec::new();
+    let mut kept = Vec::new();
+    for rid in ids {
+        if let Some(t) = sqlx::query_scalar::<_, String>("SELECT title FROM assets WHERE id = ? AND discarded_at IS NULL").bind(&rid).fetch_optional(&st.pool).await.ok().flatten() {
+            refs.push((t, format!("/files/asset/{rid}")));
+            kept.push(rid);
+        }
+    }
+    // Made by hand, the owner attaches the references in ChatGPT: the prompt says
+    // what each one is for, in the order shown.
+    let prompt = if kept.is_empty() {
+        prompt
+    } else {
+        let role: Option<String> = sqlx::query_scalar::<_, Option<String>>("SELECT style_role FROM image_handoffs WHERE id = ?").bind(&id).fetch_optional(&st.pool).await.ok().flatten().flatten();
+        format!("{}\n\n{prompt}", crate::style_refs::note(&st.site, role.as_deref(), &kept).await)
+    };
     crate::api::HandoffView {
+        refs,
         open_url: chatgpt_url(&prompt),
         id,
         prompt,
@@ -722,6 +787,7 @@ async fn finish(st: &AppState, user: &str, id: &str, asset: &str) -> Result<crat
     let _ = sqlx::query(
         "UPDATE assets SET \
            tweak_of = COALESCE(tweak_of, (SELECT h.tweak_of FROM image_handoffs h WHERE h.id = ?1)), \
+           style_role = COALESCE(style_role, (SELECT h.style_role FROM image_handoffs h WHERE h.id = ?1)), \
            recipe_json = COALESCE(recipe_json, (SELECT CASE h.kind \
              WHEN 'icon_sheet' THEN json_object('tool', 'make_icon_set', 'args', json_object('title', h.title, 'icons', json_extract(h.plan_json, '$.icons'))) \
              ELSE json_object('tool', 'generate_image', 'args', json_object('title', h.title, 'kind', h.kind, 'shape', h.shape, 'prompt', h.prompt)) END \
@@ -823,7 +889,7 @@ pub async fn make_with_api(st: &AppState, user: &str, id: &str) -> Result<crate:
         return Err("An image was already added for this request.".into());
     }
     let conversation: String = sqlx::query_scalar("SELECT conversation_id FROM image_handoffs WHERE id = ?").bind(id).fetch_optional(&st.pool).await.map_err(|e| e.to_string())?.unwrap_or_default();
-    let png = generate_api(&st.site, &prompt, &shape, &crate::discover::ref_files_for(st, &conversation).await).await?;
+    let png = generate_api(&st.site, &prompt, &shape, &refs_for(st, id, &conversation).await).await?;
     let model = crate::studio::image_key(&st.site).await.map(|(_, m)| m);
     attach(st, user, id, &png, crate::provenance::Source::generated("OpenAI API", model)).await
 }

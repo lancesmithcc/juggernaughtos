@@ -59,6 +59,8 @@ pub mod site;
 #[cfg(feature = "ssr")]
 pub mod studio;
 #[cfg(feature = "ssr")]
+pub mod style_refs;
+#[cfg(feature = "ssr")]
 pub mod voice;
 #[cfg(feature = "ssr")]
 pub mod web;

@@ -213,6 +213,7 @@ pub async fn card(st: &AppState, id: &str) -> Option<AssetCard> {
     attach_copy(st, &mut c).await;
     attach_formats(st, &mut c).await;
     attach_rating(st, &mut c).await;
+    attach_style(st, &mut c).await;
     Some(c)
 }
 
@@ -224,6 +225,12 @@ async fn attach_formats(st: &AppState, c: &mut AssetCard) {
     }
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, title FROM assets WHERE parent_id = ? AND discarded_at IS NULL ORDER BY rowid").bind(&c.id).fetch_all(&st.pool).await.unwrap_or_default();
     c.formats = rows.into_iter().map(|(id, t)| (t.rsplit(" · ").next().unwrap_or(&t).to_string(), id)).collect();
+}
+
+/// What a picture was made as, and which style references it is.
+async fn attach_style(st: &AppState, c: &mut AssetCard) {
+    c.style_role = sqlx::query_scalar("SELECT style_role FROM assets WHERE id = ?").bind(&c.id).fetch_optional(&st.pool).await.ok().flatten().flatten();
+    c.reference_for = sqlx::query_scalar("SELECT role FROM style_refs WHERE asset_id = ?").bind(&c.id).fetch_all(&st.pool).await.unwrap_or_default();
 }
 
 /// The owner's high/low rating of this asset, if any.
@@ -326,6 +333,8 @@ pub fn to_card(brand: &jugg_brand::BrandStandards, (id, kind, title, status, mim
         formats: vec![],
         score: 0,
         score_note: String::new(),
+        style_role: None,
+        reference_for: vec![],
     }
 }
 
@@ -578,6 +587,7 @@ pub async fn list(st: &AppState, kind: Option<String>, query: Option<String>) ->
         attach_copy(st, c).await;
         attach_formats(st, c).await;
         attach_rating(st, c).await;
+        attach_style(st, c).await;
     }
     cards
 }
@@ -662,6 +672,8 @@ pub async fn decide(st: &AppState, user: &str, id: &str, approve: bool, reason: 
     let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), user, if approve { "asset.approved" } else { "asset.rejected" }, &json!({ "id": id, "was": status })).await;
     if approve {
         crate::folder::sync_asset(&st.site, id).await;
+        // The first approved image of a kind sets that kind's style (and the main one).
+        crate::style_refs::adopt_first(&st.site, id).await;
     }
     card(st, id).await.ok_or_else(|| "Asset not found.".into())
 }

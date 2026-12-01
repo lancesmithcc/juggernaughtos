@@ -17,7 +17,7 @@ mod lint;
 mod prompt;
 
 pub use lint::{contrast_ratio, lint_css, Finding, Severity};
-pub use prompt::{defaults, Aspect, ImageKind};
+pub use prompt::{defaults, Aspect, ImageKind, STYLE_ROLES};
 
 use serde::{Deserialize, Serialize};
 
