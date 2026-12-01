@@ -480,7 +480,7 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                 cats.retain(|(r, _)| r != "main");
                                 cats.sort_by_key(|(r, _)| Some(r) != own.as_ref());
                                 choices.extend(cats);
-                                let clip = format!("Make a short video clip from my image “{}” (asset {})", c.title, c.id);
+                                let clip = format!("Make a short branded video featuring my image “{}” (asset {})", c.title, c.id);
                                 view! {
                                     <details class="formats" on:toggle=move |_| logo_confirm.set(false)>
                                         <summary class="btn ghost small" title="Make it your logo, or a style reference new images are drawn to match">"Use as…"</summary>
@@ -494,9 +494,8 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                             }).collect_view()}
                                         </ul>
                                     </details>
-                                    {move || style.video.get().then(|| view! {
-                                        <a class="btn ghost small" href=crate::pages::panels::ask_link(&clip) title="A short AI video clip that starts from this image">"Make a clip"</a>
-                                    })}
+                                    <a class="btn ghost small" href=crate::pages::panels::ask_link(&clip) title="A video built around this image, made on this machine">"Make a video"</a>
+
                                 }
                             })}
                             {undecided.then(|| if rejected {

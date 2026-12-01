@@ -787,7 +787,7 @@ pub struct GenerateVideo(pub Arc<SiteEnv>);
 #[async_trait]
 impl Tool for GenerateVideo {
     fn spec(&self) -> ToolSpec {
-        let mut s = spec("generate_video", "Make a short AI video clip (a few seconds) that starts from an approved brand image, so it keeps the brand's look: the image is the first frame and style reference, and the brand's palette and imagery rules go into the prompt. Uses the video model chosen in Settings (OpenRouter). Only when video generation is turned on in Settings; it costs the owner money per clip, so make one clip per request unless asked for more. Use these clips inside videos (render_video) when the owner wants motion. Runs in the background and lands in Assets.",
+        let mut s = spec("generate_video", "AI-generated footage: a few seconds of new motion made by an AI video model (OpenRouter) from an approved brand image. Only when the owner explicitly asks for AI-generated footage or an AI clip, and only when video generation is on in Settings; it costs the owner money per clip. For every other video request use make_video, which builds the video from the brand's own approved images at no cost. Runs in the background and lands in Assets.",
             json!({"type":"object","required":["prompt"],"properties":{
                 "prompt":{"type":"string","description":"what happens in the clip: motion, camera, mood"},
                 "image":{"type":"string","description":"asset id of an APPROVED image to start from"},

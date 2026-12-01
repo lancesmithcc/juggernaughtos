@@ -199,7 +199,6 @@ const BASES: [(&str, &str); 5] = [("photo", "Photo"), ("illustration", "Illustra
 #[component]
 fn StyleReferences() -> impl IntoView {
     let refs = Resource::new(|| (), |_| crate::api::style_refs());
-    let media = Resource::new(|| (), |_| crate::api::media_settings());
     let msg = RwSignal::new(None::<String>);
     let editing = RwSignal::new(None::<String>);
     let removing = RwSignal::new(None::<String>);
@@ -250,7 +249,6 @@ fn StyleReferences() -> impl IntoView {
         <Suspense fallback=|| view! { <div class="skeleton"></div> }>
             {move || Suspend::new(async move {
                 let list = refs.await.unwrap_or_default();
-                let video = media.await.map(|m| m.video_enabled).unwrap_or(false);
                 view! {
                     <ul class="style-refs">
                         {list.into_iter().map(|r| {
@@ -259,7 +257,7 @@ fn StyleReferences() -> impl IntoView {
                             let name = r.label.clone();
                             let base = BASES.iter().find(|(b, _)| *b == r.base).map(|(_, l)| *l).unwrap_or("");
                             let ask_one = if main { "Make a hero image that sets our style".to_string() } else { format!("Make one of our “{name}” images") };
-                            let ask_clip = format!("Make a short video clip from our “{}” style reference", if main { "main".to_string() } else { name.clone() });
+                            let ask_clip = if main { "Make a short branded video from our approved images".to_string() } else { format!("Make a short branded video from our “{name}” images") };
                             let has_ref = r.asset.is_some();
                             let (role_e, role_r, role_c, role_s) = (role.clone(), role.clone(), role.clone(), role.clone());
                             let (name_e, notes_e) = (name.clone(), r.notes.clone());
@@ -348,7 +346,7 @@ fn StyleReferences() -> impl IntoView {
                                     <div class="row-actions">
                                         <a class="btn ghost small" href=ask_link(&ask_one) title="Ask in chat for one">"Make one"</a>
                                         {(!main).then(|| view! { <a class="btn ghost small" href=format!("/image-sets?category={role_s}") title="Plan a set of these">"Make a set"</a> })}
-                                        {(video && has_ref).then(|| view! { <a class="btn ghost small" href=ask_link(&ask_clip) title="A short AI video clip that starts from the reference">"Make a clip"</a> })}
+                                        {has_ref.then(|| view! { <a class="btn ghost small" href=ask_link(&ask_clip) title="A video built from these approved images, made on this machine">"Make a video"</a> })}
                                     </div>
                                     <div class="row-actions">
                                         {has_ref.then(|| view! { <button type="button" class="btn ghost small" on:click={ let role = role_c.clone(); move |_| clear(role.clone()) }>"Clear reference"</button> })}

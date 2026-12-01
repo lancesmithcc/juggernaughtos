@@ -226,6 +226,7 @@ impl AppState {
         registry.register(crate::studio::TweakLogo(site.clone()));
         registry.register(crate::studio::UpdateBrand(site.clone()));
         registry.register(crate::studio::UndoBrandChange(site.clone()));
+        registry.register(crate::video::MakeVideo(site.clone()));
         registry.register(crate::studio::GenerateVideo(site.clone()));
         registry.register(crate::studio::Voiceover(site.clone()));
         let registry = registry.with_job_sink(Arc::new(crate::assets::DbJobSink { pool: pool.clone() })).with_approvals(Arc::new(crate::site::DbApprovals { pool: pool.clone() }));
