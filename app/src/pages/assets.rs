@@ -146,6 +146,35 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
     let renaming = RwSignal::new(None::<String>);
     let tweak_here = use_context::<TweakTarget>();
     let style = slots();
+    // "Use as… Logo" asks once more before it changes the brand's logo.
+    let logo_confirm = RwSignal::new(false);
+    let use_as_logo = move || {
+        if !logo_confirm.get_untracked() {
+            logo_confirm.set(true);
+            return;
+        }
+        logo_confirm.set(false);
+        working.set(true);
+        making.set(true);
+        note.set(None);
+        let id = card.get_untracked().id;
+        leptos::task::spawn_local(async move {
+            let r = crate::api::use_as_logo(id.clone()).await;
+            let _ = making.try_set(false);
+            match r {
+                Ok(_) => {
+                    if let Ok(c) = crate::api::get_asset_card(id).await {
+                        let _ = card.try_set(c);
+                    }
+                    let _ = note.try_set(Some("It's your logo now: the full file set is in Assets, and your website header and favicon use it next time it's published.".into()));
+                }
+                Err(e) => {
+                    let _ = note.try_set(Some(server_msg(e)));
+                }
+            }
+            let _ = working.try_set(false);
+        });
+    };
     // While its style is being checked, look again every few seconds.
     #[cfg(feature = "hydrate")]
     Effect::new(move |_| {
@@ -340,39 +369,45 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                             }.into_any(),
                         }}
                         {c.tweak_of_title.clone().filter(|_| c.status != "final").map(|t| view! { <p class="tweak-of">{format!("A tweak of “{t}”")}</p> })}
-                        {c.style_check.clone().map(|s| {
-                            let checking = s.status == "checking";
-                            let head = check_text(&crate::api::StyleCheckView { problems: vec![], ..s.clone() });
-                            let problems = s.problems.clone();
-                            view! {
-                                <div class="style-check" data-status=s.status.clone() role="status">
-                                    <p>
-                                        {if checking { view! { <span class="spinner"></span> }.into_any() } else { ().into_any() }}
-                                        {head}
-                                        {(!checking).then(|| view! { " " <button type="button" class="linkish" on:click=recheck>"Check again"</button> })}
-                                    </p>
-                                    {(!problems.is_empty()).then(|| view! {
-                                        <details><summary>{format!("What it noticed ({})", problems.len())}</summary>
-                                            <ul>{problems.into_iter().map(|p| view! { <li>{p}</li> }).collect_view()}</ul>
-                                        </details>
-                                    })}
-                                </div>
-                            }
-                        })}
                         {(!c.reference_for.is_empty()).then(|| view! {
                             <p><span class="ref-badge" title="New images of this kind are drawn to match it">{format!("Style reference · {}", c.reference_for.iter().map(|r| style.label(r)).collect::<Vec<_>>().join(", "))}</span></p>
                         })}
+                        // Kind and format at a glance; everything else behind "+".
                         <dl class="spec">
                             <dt>"Kind"</dt><dd>{label(&c.kind)}</dd>
                             <dt>"Format"</dt><dd>{format_of(&c.mime)}</dd>
-                            <dt>"Made"</dt><dd>{day(c.created_at)}</dd>
-                            <dt>"Status"</dt><dd class=format!("asset-status s-{status}")>{status_label(&status)}</dd>
-                            {(!c.summary.is_empty()).then(|| view! { <dt>"Brand check"</dt><dd>{c.summary.clone()}</dd> })}
-                            {(!c.origin.is_empty()).then(|| view! { <dt>"Origin"</dt><dd>{c.origin.clone()}</dd> })}
                         </dl>
-                        {(c.ai && matches!(c.kind.as_str(), "image" | "social_post" | "video" | "texture" | "poster")).then(|| view! {
-                            <p class="asset-disclose hint">{crate::api::AI_DISCLOSURE}</p>
-                        })}
+                        <details class="asset-more" open=c.style_check.as_ref().is_some_and(|s| s.status == "fail")>
+                            <summary title="More about this file" aria-label="More about this file"><span aria-hidden="true">"+"</span></summary>
+                            <dl class="spec">
+                                <dt>"Made"</dt><dd>{day(c.created_at)}</dd>
+                                <dt>"Status"</dt><dd class=format!("asset-status s-{status}")>{status_label(&status)}</dd>
+                                {(!c.summary.is_empty()).then(|| view! { <dt>"Brand check"</dt><dd>{c.summary.clone()}</dd> })}
+                                {(!c.origin.is_empty()).then(|| view! { <dt>"Origin"</dt><dd>{c.origin.clone()}</dd> })}
+                            </dl>
+                        {c.style_check.clone().map(|s| {
+                                let checking = s.status == "checking";
+                                let head = check_text(&crate::api::StyleCheckView { problems: vec![], ..s.clone() });
+                                let problems = s.problems.clone();
+                                view! {
+                                    <div class="style-check" data-status=s.status.clone() role="status">
+                                        <p>
+                                            {if checking { view! { <span class="spinner"></span> }.into_any() } else { ().into_any() }}
+                                            {head}
+                                            {(!checking).then(|| view! { " " <button type="button" class="linkish" on:click=recheck>"Check again"</button> })}
+                                        </p>
+                                        {(!problems.is_empty()).then(|| view! {
+                                            <details><summary>{format!("What it noticed ({})", problems.len())}</summary>
+                                                <ul>{problems.into_iter().map(|p| view! { <li>{p}</li> }).collect_view()}</ul>
+                                            </details>
+                                        })}
+                                    </div>
+                                }
+                            })}
+                            {(!c.findings.is_empty()).then(|| view! {
+                                <ul class="asset-findings">{c.findings.iter().take(4).map(|f| view! { <li>{f.clone()}</li> }).collect_view()}</ul>
+                            })}
+                        </details>
                         {c.needs_rights.then(|| {
                             let id = c.id.clone();
                             let say = move |r: &'static str| {
@@ -397,9 +432,6 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                     </div>
                                 </div>
                             }
-                        })}
-                        {(!c.findings.is_empty()).then(|| view! {
-                            <ul class="asset-findings">{c.findings.iter().take(4).map(|f| view! { <li>{f.clone()}</li> }).collect_view()}</ul>
                         })}
                         {c.copy.clone().map(|r| {
                             let id = c.id.clone();
@@ -450,9 +482,12 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                 choices.extend(cats);
                                 let clip = format!("Make a short video clip from my image “{}” (asset {})", c.title, c.id);
                                 view! {
-                                    <details class="formats">
-                                        <summary class="btn ghost small" title="Every new image in that category is drawn to match it">"Use as reference"</summary>
+                                    <details class="formats" on:toggle=move |_| logo_confirm.set(false)>
+                                        <summary class="btn ghost small" title="Make it your logo, or a style reference new images are drawn to match">"Use as…"</summary>
                                         <ul>
+                                            <li><button type="button" class:warn=move || logo_confirm.get() disabled=move || working.get() on:click=move |_| use_as_logo()>
+                                                {move || if logo_confirm.get() { "Make it the logo? Click again" } else { "Logo (makes the file set)" }}</button></li>
+                                            <li class="menu-label" aria-hidden="true">"Style reference for"</li>
                                             {choices.into_iter().map(|(r, l)| {
                                                 let on = already.contains(&r);
                                                 view! { <li><button type="button" disabled=on on:click=move |_| use_as_ref(r.clone())>{if on { format!("{l} ✓") } else { l }}</button></li> }

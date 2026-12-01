@@ -608,6 +608,7 @@ input::placeholder, textarea::placeholder { color: var(--ink-faint); }
 .asset-grid { grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); margin-top: 18px; }
 .chat-assets { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); margin-top: 14px; }
 .asset {
+  position: relative;
   display: flex; flex-direction: column;
   border-right: 1px solid var(--line); border-bottom: 1px solid var(--line);
   background: var(--raised);
@@ -1817,3 +1818,21 @@ html.hydrated #boot { opacity: 0; visibility: hidden; transition-delay: 900ms; p
 .style-check summary { cursor: pointer; text-decoration: underline; text-underline-offset: .2em; }
 .style-check ul { margin: 4px 0 0; padding-left: 18px; font-weight: 500; }
 .style-ref .style-ref-notes { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* A card with an open menu (Use as reference, Download) sits above its
+   neighbours: each card's entrance animation gives it its own layer, so the
+   card below would otherwise paint over the menu. */
+.asset:has(details[open]), .asset:focus-within { z-index: 20; }
+/* Kind and format show; the rest waits behind "+". */
+.asset-more { margin-top: 2px; }
+.asset-more > summary { list-style: none; display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1.5px solid var(--line-strong); border-radius: 50%; cursor: pointer; font: 800 15px/1 var(--font); color: var(--ink-soft); }
+.asset-more > summary::-webkit-details-marker { display: none; }
+.asset-more > summary:hover, .asset-more > summary:focus-visible { border-color: var(--ink); color: var(--ink); }
+.asset-more[open] > summary span { display: inline-block; transform: rotate(45deg); }
+.asset-more > .spec { margin-top: 6px; }
+.asset-more .style-check { margin-top: 6px; }
+.formats .menu-label { padding: 6px 10px 2px; border-top: 1px solid var(--line); margin-top: 4px; font: 700 11px/1.2 var(--font); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-faint); }
+.formats li button.warn { color: var(--err); font-weight: 700; }
+button.style-ref-art { width: 100%; border: 0; cursor: pointer; }
+button.style-ref-art:hover, button.style-ref-art:focus-visible, a.style-ref-art:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.lightbox-notes p { white-space: pre-wrap; }

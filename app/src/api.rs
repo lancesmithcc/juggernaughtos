@@ -112,6 +112,10 @@ pub struct StyleRefView {
     /// The prompt the reference image was made with, if it was made here.
     #[serde(default)]
     pub prompt: String,
+    /// What goes into every image prompt here: the brand brief for its base
+    /// look, the category's notes, and what the attached references are for.
+    #[serde(default)]
+    pub seed: String,
 }
 
 #[cfg(feature = "ssr")]
@@ -119,6 +123,7 @@ async fn style_ref_views(st: &crate::server::AppState) -> Vec<StyleRefView> {
     let refs = crate::style_refs::list(&st.site).await;
     let mut slots: Vec<(String, String, String, String)> = vec![("main".into(), "Main style".into(), String::new(), String::new())];
     slots.extend(crate::style_refs::categories(&st.site).await.into_iter().map(|c| (c.id, c.name, c.base, c.notes)));
+    let brand = st.brand.read().await.clone();
     // References still waiting for their notes get them written now.
     if refs.iter().any(|r| r.notes.trim().is_empty()) {
         crate::style_check::fill_notes(st);
@@ -141,7 +146,8 @@ async fn style_ref_views(st: &crate::server::AppState) -> Vec<StyleRefView> {
                 .unwrap_or_default(),
             None => String::new(),
         };
-        out.push(StyleRefView { role, label, base, notes, asset, how: r.map(|r| r.how.clone()).unwrap_or_default(), style_notes: r.map(|r| r.notes.clone()).unwrap_or_default(), prompt });
+        let seed = crate::style_refs::seed(&st.site, &brand, &role).await;
+        out.push(StyleRefView { role, label, base, notes, asset, how: r.map(|r| r.how.clone()).unwrap_or_default(), style_notes: r.map(|r| r.notes.clone()).unwrap_or_default(), prompt, seed });
     }
     out
 }
@@ -220,9 +226,6 @@ pub async fn clear_style_ref(role: String) -> Result<Vec<StyleRefView>, ServerFn
     crate::style_refs::clear(&st.site, &user, &role).await.map_err(ServerFnError::new)?;
     Ok(style_ref_views(&st).await)
 }
-
-/// What to do when posting an AI-made file by hand (shown on its card).
-pub const AI_DISCLOSURE: &str = "Made with AI. When you post it, turn on the platform's AI label: Instagram and Facebook “AI info”, TikTok “AI-generated content”, YouTube “altered or synthetic content”. Ads may need the same in their settings.";
 
 /// Suggest-only copy review: each item is accepted or declined by the owner.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -1247,6 +1250,30 @@ pub async fn finish_logo(id: String) -> Result<Vec<AssetCard>, ServerFnError> {
     let st = ctx::state()?;
     // Approving, publishing and rolling back are the owner's decisions.
     let user = ctx::owner(&st).await?;
+    let (_, ids) = crate::studio::finish_logo(&st.site, &user, &id).await.map_err(ServerFnError::new)?;
+    Ok(crate::studio::cards(&st, &ids).await)
+}
+
+/// Make an approved picture the brand's logo: it becomes a logo and gets the
+/// full logo file set (vector, print, PNG, WebP), and the brand uses it.
+#[server]
+pub async fn use_as_logo(id: String) -> Result<Vec<AssetCard>, ServerFnError> {
+    let st = ctx::state()?;
+    let user = ctx::owner(&st).await?;
+    let row: Option<(String, String, String)> = jugg_db::sqlx::query_as("SELECT kind, status, mime FROM assets WHERE id = ? AND discarded_at IS NULL").bind(&id).fetch_optional(&st.pool).await?;
+    let (kind, status, mime) = row.ok_or_else(|| ServerFnError::new("That image is no longer in Assets."))?;
+    if !mime.starts_with("image/") {
+        return Err(ServerFnError::new("Only a picture can become the logo."));
+    }
+    if status != "final" {
+        return Err(ServerFnError::new("Approve it first: only an approved image can become the logo."));
+    }
+    if kind != "logo" && kind != "logo_vector" {
+        jugg_db::sqlx::query("UPDATE assets SET kind = 'logo' WHERE id = ?").bind(&id).execute(&st.pool).await?;
+        // A logo isn't a style reference for pictures.
+        jugg_db::sqlx::query("DELETE FROM style_refs WHERE asset_id = ?").bind(&id).execute(&st.pool).await?;
+        let _ = jugg_db::audit::append(&st.pool, Some(&st.signer), &user, "asset.used_as_logo", &serde_json::json!({ "id": id, "was": kind })).await;
+    }
     let (_, ids) = crate::studio::finish_logo(&st.site, &user, &id).await.map_err(ServerFnError::new)?;
     Ok(crate::studio::cards(&st, &ids).await)
 }

@@ -265,28 +265,38 @@ fn StyleReferences() -> impl IntoView {
                             let (name_e, notes_e) = (name.clone(), r.notes.clone());
                             view! {
                                 <li class="style-ref" data-main=main.to_string()>
-                                    {match r.asset.clone() {
-                                        Some(a) => {
-                                            let src = a.preview_url.clone().unwrap_or_else(|| a.url.clone());
-                                            // Opens with how its style applies and the prompt that made it.
-                                            let shown = crate::app::Shown {
-                                                title: format!("{} · style reference", r.label),
-                                                shots: vec![crate::app::Shot { label: a.title.clone(), src: a.url.clone(), dark: false, media: crate::app::Media::Image, pdf: false }],
-                                                downloads: vec![],
-                                                notes: [
-                                                    Some(("How this style applies".to_string(), if r.style_notes.trim().is_empty() { "Being written from the image… (or write your own with Edit notes)".to_string() } else { r.style_notes.clone() })),
-                                                    (!r.prompt.trim().is_empty()).then(|| ("Made with this prompt".to_string(), r.prompt.clone())),
-                                                ].into_iter().flatten().collect(),
-                                            };
-                                            view! {
-                                                <a class="style-ref-art" href=a.url.clone() target="_blank" rel="noopener" title="See how this style applies"
-                                                    on:click=move |ev| if let Some(lb) = lightbox { ev.prevent_default(); lb.show(shown.clone()); }>
-                                                    <img src=src alt=a.title.clone() loading="lazy"/>
-                                                </a>
-                                            }.into_any()
+                                    {
+                                        // Opens with the category, how its style applies, its prompt seed and the prompt that made it.
+                                        let category = (!main).then(|| {
+                                            let base = if base.is_empty() { String::new() } else { format!(" · starts from {}", base.to_lowercase()) };
+                                            let notes = if r.notes.trim().is_empty() { String::new() } else { format!("\n{}", r.notes.trim()) };
+                                            ("Category".to_string(), format!("{}{base}{notes}", r.label))
+                                        });
+                                        let notes: Vec<(String, String)> = [
+                                            category,
+                                            r.asset.is_some().then(|| ("How this style applies".to_string(), if r.style_notes.trim().is_empty() { "Being written from the image… (or write your own with Edit notes)".to_string() } else { r.style_notes.clone() })),
+                                            (!r.seed.trim().is_empty()).then(|| ("Prompt seed (added to every prompt here)".to_string(), r.seed.clone())),
+                                            (!r.prompt.trim().is_empty()).then(|| ("The reference was made with this prompt".to_string(), r.prompt.clone())),
+                                        ].into_iter().flatten().collect();
+                                        let shots = r.asset.clone().map(|a| vec![crate::app::Shot { label: a.title.clone(), src: a.url.clone(), dark: false, media: crate::app::Media::Image, pdf: false }]).unwrap_or_default();
+                                        let shown = crate::app::Shown { title: if main { "Main style".to_string() } else { format!("{} · style and prompt seed", r.label) }, shots, downloads: vec![], notes };
+                                        let open = move |ev: leptos::ev::MouseEvent| if let Some(lb) = lightbox { ev.prevent_default(); lb.show(shown.clone()); };
+                                        match r.asset.clone() {
+                                            Some(a) => {
+                                                let src = a.preview_url.clone().unwrap_or_else(|| a.url.clone());
+                                                view! {
+                                                    <a class="style-ref-art" href=a.url.clone() target="_blank" rel="noopener" title="See its style notes and prompt seed" on:click=open>
+                                                        <img src=src alt=a.title.clone() loading="lazy"/>
+                                                    </a>
+                                                }.into_any()
+                                            }
+                                            None => view! {
+                                                <button type="button" class="style-ref-art" title="See its prompt seed" on:click=open>
+                                                    <crate::icons::Icon name="image" size=40 stroke=1.5/>
+                                                </button>
+                                            }.into_any(),
                                         }
-                                        None => view! { <span class="style-ref-art" aria-hidden="true"><crate::icons::Icon name="image" size=40 stroke=1.5/></span> }.into_any(),
-                                    }}
+                                    }
                                     {move || if editing.get().as_deref() == Some(role_e.as_str()) {
                                         let id = role_e.clone();
                                         view! {

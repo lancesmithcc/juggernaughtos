@@ -432,6 +432,10 @@ fn Lightbox() -> impl IntoView {
                             <button type="button" class="icon-btn lightbox-close" aria-label="Close" on:click=move |_| close()><crate::icons::Icon name="close" size=20/></button>
                         </header>
                         {move || {
+                            // A viewer of text only (a category's prompt seed) has no picture.
+                            if shots.is_empty() {
+                                return ().into_any();
+                            }
                             let shot = shots.get(at.get()).cloned().unwrap_or_default();
                             view! {
                                 <figure class="lightbox-stage" class:dark=shot.dark>
@@ -456,7 +460,7 @@ fn Lightbox() -> impl IntoView {
                                     }}
                                     {(many && !shot.label.is_empty()).then(|| view! { <figcaption>{shot.label.clone()}</figcaption> })}
                                 </figure>
-                            }
+                            }.into_any()
                         }}
                         {many.then(|| view! {
                             <ul class="lightbox-thumbs" aria-label="Versions">

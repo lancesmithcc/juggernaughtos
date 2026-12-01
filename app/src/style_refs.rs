@@ -374,6 +374,30 @@ pub async fn note(env: &SiteEnv, role: Option<&str>, ids: &[String]) -> String {
     )
 }
 
+/// The prompt seed for a category (or "main"): what every image prompt there
+/// carries besides its subject. The brand brief for its base look (the shape is
+/// added per request), the category's notes, and what its attached reference
+/// images are for, with their style notes.
+pub async fn seed(env: &SiteEnv, brand: &jugg_brand::BrandStandards, role: &str) -> String {
+    let refs = list(env).await;
+    if role == "main" {
+        let main = refs.iter().find(|r| r.role == "main").map(|r| vec![r.asset_id.clone()]).unwrap_or_default();
+        let note = note(env, Some("main"), &main).await;
+        return if note.is_empty() {
+            "Every image prompt carries the main style reference once there is one: the first approved image sets it.".into()
+        } else {
+            format!("Every image prompt, in every category, carries this:\n{note}")
+        };
+    }
+    let Some(c) = category(env, role).await.filter(|c| c.id == role) else { return String::new() };
+    let brief = brand.image_brief(c.kind(), jugg_brand::Aspect::Square);
+    let brief = brief.trim_end_matches(jugg_brand::Aspect::Square.sentence()).trim();
+    let ids = for_request(env, Some(&c.id), &[]).await;
+    let refs_note = note(env, Some(&c.id), &ids).await;
+    let refs_line = if refs_note.is_empty() { "No reference images yet: the first approved image here sets them.".to_string() } else { refs_note };
+    format!("Subject: (what you ask for). {brief} {}\n\n{refs_line}", c.prompt_note())
+}
+
 /// Categories among `roles` that have no reference yet (and "main" if there's none).
 pub async fn missing(env: &SiteEnv, roles: &[&str]) -> Vec<String> {
     let refs = list(env).await;
@@ -469,6 +493,12 @@ mod tests {
         let n = note(env, Some("illustration"), &["illo1".into(), "photo1".into()]).await;
         assert!(n.contains("Image 1 is the style reference for the “Illustrations” images") && n.contains("Image 2 is an asset the owner chose"), "{n}");
         assert_eq!(files(env, &["illo1".into(), "nope".into()]).await.len(), 1);
+        // The prompt seed: brief for its base look, its category note, what its references are for.
+        let brand = st.brand.read().await.clone();
+        let seed = seed(env, &brand, "illustration").await;
+        assert!(seed.contains("flat editorial illustration") && seed.contains("Category: the brand's “Illustrations” images") && seed.contains("style reference for the “Illustrations” images"), "{seed}");
+        assert!(!seed.contains("aspect ratio"), "the shape is per request");
+        assert!(super::seed(env, &brand, "main").await.contains("main style reference"));
 
         // The owner's choice: approved pictures only; clearing frees the slot.
         assert!(set(env, "owner", "main", "illo2").await.is_ok());
