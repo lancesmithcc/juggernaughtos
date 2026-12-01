@@ -45,7 +45,7 @@ fn NewSet() -> impl IntoView {
         if prev.is_none() {
             leptos::task::spawn_local(async move {
                 if let Ok(d) = image_set_direction().await {
-                    if direction.get_untracked().is_empty() {
+                    if direction.try_with_untracked(String::is_empty) == Some(true) {
                         direction.set(d);
                     }
                 }
@@ -133,11 +133,13 @@ fn SetView(id: String) -> impl IntoView {
     let edit = RwSignal::new(Vec::<ImageSetItemView>::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    // Also runs from a timer: the page may be gone by then, so only `try_` reads.
     let load = move || {
+        let Some(sid) = id.try_get_value() else { return };
         leptos::task::spawn_local(async move {
-            match get_image_set(id.get_value()).await {
+            match get_image_set(sid).await {
                 Ok(s) => {
-                    if s.status == "draft" && edit.with_untracked(|e| e.is_empty()) {
+                    if s.status == "draft" && edit.try_with_untracked(|e| e.is_empty()) == Some(true) {
                         edit.set(s.items.clone());
                     }
                     set.set(Some(s));

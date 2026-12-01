@@ -81,24 +81,113 @@ pub fn status(cfg: &jugg_core::Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The running sidecar: (process, socket path).
-static SIDECAR: tokio::sync::Mutex<Option<(tokio::process::Child, PathBuf)>> = tokio::sync::Mutex::const_new(None);
+/// Unload Haru (about 10 GB) when no voice conversation has used it for this long.
+const IDLE_STOP: Duration = Duration::from_secs(10 * 60);
+
+/// Runs the sidecar and ends it when this app goes away. Statics are never
+/// dropped at exit, so `kill_on_drop` alone left a 10 GB Python process behind
+/// after every session (and after a crash). The watchdog holds the read end of
+/// a pipe only this process writes to: when the app quits or dies the pipe
+/// closes, `read` returns, and the sidecar is stopped.
+const WATCHDOG: &str = r#"exec 3<&0 0</dev/null
+"$1" -m haru_mlx.native --socket "$2" &
+c=$!
+( read _ <&3; kill "$c" 2>/dev/null ) &
+r=$!
+exec 3<&-
+wait "$c"; s=$?
+kill "$r" 2>/dev/null
+rm -f "$2"
+exit $s"#;
+
+/// The running sidecar: the watchdog shell, its pipe (closing it stops Haru),
+/// and the socket.
+struct Sidecar {
+    child: tokio::process::Child,
+    _alive: tokio::process::ChildStdin,
+    sock: PathBuf,
+}
+
+static SIDECAR: tokio::sync::Mutex<Option<Sidecar>> = tokio::sync::Mutex::const_new(None);
+/// Voice conversations using Haru right now, and a count of every one started
+/// (an idle stop only fires if nothing started meanwhile).
+static IN_USE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stop the sidecar (closing its pipe lets the watchdog end Python cleanly).
+async fn stop_sidecar(why: &str) {
+    if let Some(mut s) = SIDECAR.lock().await.take() {
+        drop(s._alive);
+        if tokio::time::timeout(Duration::from_secs(10), s.child.wait()).await.is_err() {
+            let _ = s.child.kill().await;
+        }
+        let _ = std::fs::remove_file(&s.sock);
+        tracing::info!(why, "haru stopped");
+    }
+}
+
+/// One voice conversation is using Haru; when the last one ends and nothing new
+/// starts for [`IDLE_STOP`], Haru is unloaded.
+struct InUse;
+
+impl InUse {
+    fn new() -> Self {
+        IN_USE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SESSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InUse
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if IN_USE.fetch_sub(1, SeqCst) != 1 {
+            return;
+        }
+        let seen = SESSIONS.load(SeqCst);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                tokio::time::sleep(IDLE_STOP).await;
+                if IN_USE.load(SeqCst) == 0 && SESSIONS.load(SeqCst) == seen {
+                    stop_sidecar("idle").await;
+                }
+            });
+        }
+    }
+}
+
+/// Sockets left in the temp folder by sidecars of app runs that are gone.
+fn sweep_stale_sockets() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let me = std::process::id();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("jugg-haru-").and_then(|n| n.strip_suffix(".sock")).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        // Signal 0 only asks whether the process exists.
+        let alive = pid == me || std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        if !alive {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
 
 /// Start Haru's socket server if it isn't running, and return its socket.
 async fn ensure_running(cfg: &jugg_core::Config) -> Result<PathBuf, String> {
     status(cfg)?;
     let mut slot = SIDECAR.lock().await;
-    if let Some((child, sock)) = slot.as_mut() {
-        if child.try_wait().ok().flatten().is_none() && sock.exists() {
-            return Ok(sock.clone());
+    if let Some(s) = slot.as_mut() {
+        if s.child.try_wait().ok().flatten().is_none() && s.sock.exists() {
+            return Ok(s.sock.clone());
         }
     }
     *slot = None;
+    sweep_stale_sockets();
     let d = dir(cfg);
     // Short enough for macOS's 104-byte socket path limit.
     let sock = std::env::temp_dir().join(format!("jugg-haru-{}.sock", std::process::id()));
-    let mut child = tokio::process::Command::new(python(&d))
-        .args(["-m", "haru_mlx.native", "--socket"])
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .args(["-c", WATCHDOG, "haru-watchdog"])
+        .arg(python(&d))
         .arg(&sock)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -109,12 +198,13 @@ async fn ensure_running(cfg: &jugg_core::Config) -> Result<PathBuf, String> {
         .env("HF_HUB_DISABLE_TELEMETRY", "1")
         .env("PYTHONUNBUFFERED", "1")
         .current_dir(&d)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Couldn't start Haru: {e}"))?;
+    let alive = child.stdin.take().ok_or("Couldn't start Haru")?;
     let stdout = child.stdout.take().ok_or("Haru gave no output")?;
     let mut lines = tokio::io::BufReader::new(stdout).lines();
     let ready = tokio::time::timeout(START_TIMEOUT, async {
@@ -127,11 +217,15 @@ async fn ensure_running(cfg: &jugg_core::Config) -> Result<PathBuf, String> {
     })
     .await;
     if !matches!(ready, Ok(true)) {
+        drop(alive);
+        let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
         let _ = child.kill().await;
         return Err("Haru didn't start (loading the model failed or took too long).".into());
     }
+    // Keep draining its output: a full pipe would stall the sidecar.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     tracing::info!("haru ready");
-    *slot = Some((child, sock.clone()));
+    *slot = Some(Sidecar { child, _alive: alive, sock: sock.clone() });
     Ok(sock)
 }
 
@@ -194,6 +288,8 @@ async fn bridge(st: AppState, socket: WebSocket) {
     let (tx, mut rx) = socket.split();
     let tx = std::sync::Arc::new(tokio::sync::Mutex::new(tx));
     let _ = send_json(&tx, json!({ "type": "status", "message": "Starting Haru… (the first start loads the model, up to a minute)" })).await;
+    // Held for this conversation; the last one out starts the idle countdown.
+    let _in_use = InUse::new();
     let sock = match ensure_running(&st.cfg).await {
         Ok(s) => s,
         Err(e) => {

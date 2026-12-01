@@ -80,6 +80,18 @@ pub async fn finish(pool: &SqlitePool, id: &str, result: std::result::Result<ser
     Ok(())
 }
 
+/// Fail a job now, without retrying: bad arguments, missing setup, or work that
+/// costs the owner money per attempt (a retry would bill them again).
+pub async fn fail(pool: &SqlitePool, id: &str, error: &str) -> Result<()> {
+    sqlx::query("UPDATE jobs SET error=?, status='failed', finished_at=? WHERE id=?")
+        .bind(error)
+        .bind(jugg_core::now_unix())
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Requeue jobs whose worker died (no heartbeat for `stale_secs`).
 pub async fn reap_stale(pool: &SqlitePool, stale_secs: i64) -> Result<u64> {
     let cutoff = jugg_core::now_unix() - stale_secs;

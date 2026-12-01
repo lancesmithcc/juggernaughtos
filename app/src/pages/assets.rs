@@ -305,7 +305,7 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                         <div class="asset-actions">
                             // Drafts open for review; only approved work downloads as a deliverable.
                             {if status != "final" {
-                                view! { <a class="btn ghost small" href=c.url.clone() target="_blank" rel="noopener" title="Open it to review. It downloads once you approve it.">"Open"</a> }.into_any()
+                                view! { <a class="btn ghost small" href=c.url.clone() target="_blank" rel="noopener" on:click=view_it title="Open it to review. It downloads once you approve it.">"Open"</a> }.into_any()
                             } else if c.kind == "icon_set" && c.mime.starts_with("image/svg") {
                                 view! {
                                     <a class="btn ghost small" download="" rel="external" href=format!("{}/icons.zip", c.url) title="Every icon as SVG, PNG at 24, 48, 96 and 512 px, and the sprite">"Download set (.zip)"</a>
@@ -491,14 +491,18 @@ fn IconSetSheet(id: String, title: String, open: RwSignal<bool>) -> impl IntoVie
 
 /// What the viewer shows for an asset card.
 fn shown_for(c: &AssetCard) -> crate::app::Shown {
-    use crate::app::{Shot, Shown};
+    use crate::app::{Media, Shot, Shown};
     let final_ = c.status == "final";
-    let picture = c.preview_url.clone().filter(|_| !c.mime.starts_with("image/")).unwrap_or_else(|| c.url.clone());
-    let video = c.mime.starts_with("video/");
     if c.formats.is_empty() {
+        // The file itself where the viewer can show it (picture, clip, recording,
+        // PDF or page); otherwise its preview picture, if it has one.
+        let (src, media) = match (Media::of(&c.mime), &c.preview_url) {
+            (Media::None, Some(p)) => (p.clone(), Media::Image),
+            (m, _) => (c.url.clone(), m),
+        };
         return Shown {
             title: c.title.clone(),
-            shots: vec![Shot { label: c.title.clone(), src: if video { c.url.clone() } else { picture }, dark: false, video }],
+            shots: vec![Shot { label: c.title.clone(), src, dark: false, media, pdf: c.mime.starts_with("application/pdf") }],
             downloads: if final_ { vec![("Download".into(), format!("{}/download", c.url))] } else { vec![] },
         };
     }
@@ -506,11 +510,11 @@ fn shown_for(c: &AssetCard) -> crate::app::Shown {
     let mut shots = Vec::new();
     for (want, label) in [("Vector (SVG)", "Main logo"), ("Reversed", "On dark backgrounds"), ("One colour", "One colour"), ("Icon", "Icon")] {
         if let Some((_, id)) = c.formats.iter().find(|(l, _)| l.starts_with(want)) {
-            shots.push(Shot { label: label.into(), src: format!("/files/asset/{id}"), dark: want == "Reversed", video: false });
+            shots.push(Shot { label: label.into(), src: format!("/files/asset/{id}"), dark: want == "Reversed", media: Media::Image, pdf: false });
         }
     }
     if c.mime.starts_with("image/") && !c.mime.contains("svg") {
-        shots.push(Shot { label: "Original drawing".into(), src: c.url.clone(), dark: false, video: false });
+        shots.push(Shot { label: "Original drawing".into(), src: c.url.clone(), dark: false, media: Media::Image, pdf: false });
     }
     let mut downloads: Vec<(String, String)> = c.formats.iter().map(|(l, id)| (l.clone(), format!("/files/asset/{id}/download"))).collect();
     downloads.push(("Original drawing".into(), format!("{}/download", c.url)));
@@ -537,7 +541,8 @@ pub fn AssetsPanel() -> impl IntoView {
     let asked = RwSignal::new(String::new());
     Effect::new(move |_| {
         let q = query.get();
-        set_timeout(move || if query.get_untracked() == q { asked.set(q.trim().to_string()) }, std::time::Duration::from_millis(250));
+        // `try_`: the owner may have left Assets before the timer fires.
+        set_timeout(move || if query.try_get_untracked().as_ref() == Some(&q) { asked.set(q.trim().to_string()) }, std::time::Duration::from_millis(250));
     });
     let assets = Resource::new(move || (kind.get(), asked.get()), |(k, q)| list_assets(Some(k), (!q.is_empty()).then_some(q)));
     let jobs = Resource::new(|| (), |_| list_jobs());

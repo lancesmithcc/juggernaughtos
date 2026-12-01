@@ -262,7 +262,7 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
     Effect::new(move |_| {
         leptos::task::spawn_local(async move {
             if let Ok(p) = get_providers().await {
-                if !p.ready && phase.get_untracked() == Phase::Intro {
+                if !p.ready && phase.try_get_untracked() == Some(Phase::Intro) {
                     phase.set(Phase::Connect);
                 }
             }
@@ -419,7 +419,7 @@ fn Discovery(steps: Vec<StepView>, name: String, what: String, latest: Option<St
                                 "lever" => view! { <Lever step=step.clone() levers=levers/> }.into_any(),
                                 "text" => view! { <Say step=step.clone() texts=texts on_next=Callback::new(move |_| forward(i))/> }.into_any(),
                                 _ => view! { <Picks step=step.clone() picks=picks on_pick=Callback::new(move |_| {
-                                    set_timeout(move || if phase.get_untracked() == Phase::Step(i) { forward(i) }, Duration::from_millis(380));
+                                    set_timeout(move || if phase.try_get_untracked() == Some(Phase::Step(i)) { forward(i) }, Duration::from_millis(380));
                                 })/> }.into_any(),
                             }}
                             {(!why.is_empty()).then(|| view! { <p class="disc-why"><span aria-hidden="true">"↳"</span>{why.clone()}</p> })}
@@ -694,9 +694,10 @@ fn Reveal(disc: RwSignal<Option<DiscoveryView>>, phase: RwSignal<Phase>) -> impl
 
     // Polls only while the round is open: once a brand is chosen, `status` holds the
     // summary the Done screen shows, and a late poll mustn't overwrite it.
-    let open = move || disc.with_untracked(|d| d.as_ref().is_some_and(|d| d.status == "open"));
+    // `try_`: refresh runs from a timer and may outlive the page.
+    let open = move || disc.try_with_untracked(|d| d.as_ref().is_some_and(|d| d.status == "open")) == Some(true);
     let refresh = move || {
-        let Some(id) = disc.with_untracked(|d| d.as_ref().map(|d| d.id.clone())) else { return };
+        let Some(id) = disc.try_with_untracked(|d| d.as_ref().map(|d| d.id.clone())).flatten() else { return };
         if !open() {
             return;
         }
@@ -1404,7 +1405,7 @@ pub fn WorkingFolder(#[prop(into)] business: Signal<String>, #[prop(optional)] p
                 if let Some(now) = now.clone() {
                     saved.set(Some(now.clone()));
                     path.set(now);
-                } else if saved.get_untracked().is_none() {
+                } else if saved.try_get_untracked() == Some(None) {
                     path.set(suggested);
                 }
             }

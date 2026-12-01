@@ -652,6 +652,38 @@ pub async fn create_site(name: String) -> Result<String, ServerFnError> {
 
 // ---------------------------------------------------------------- overview + chat
 
+/// (provider label, checked at, answer)
+#[cfg(feature = "ssr")]
+type Health = (String, i64, Result<String, String>);
+#[cfg(feature = "ssr")]
+static HEALTH: std::sync::Mutex<Option<Health>> = std::sync::Mutex::new(None);
+
+/// The provider's health, remembered briefly: checking a CLI provider starts a
+/// process (`claude --version`), and every page asks for it.
+#[cfg(feature = "ssr")]
+async fn provider_health(p: &std::sync::Arc<dyn jugg_ai::Provider>) -> Result<String, String> {
+    let key = p.label();
+    let now = jugg_core::now_unix();
+    if let Some((k, at, r)) = HEALTH.lock().ok().and_then(|g| g.clone()) {
+        if k == key && now - at < if r.is_ok() { 120 } else { 10 } {
+            return r;
+        }
+    }
+    let r = p.health().await.map_err(|e| e.to_string());
+    if let Ok(mut g) = HEALTH.lock() {
+        *g = Some((key, now, r.clone()));
+    }
+    r
+}
+
+/// Forget the remembered health (the provider or its key just changed).
+#[cfg(feature = "ssr")]
+pub fn forget_provider_health() {
+    if let Ok(mut g) = HEALTH.lock() {
+        *g = None;
+    }
+}
+
 #[server]
 pub async fn get_overview() -> Result<Overview, ServerFnError> {
     let st = ctx::state()?;
@@ -662,7 +694,7 @@ pub async fn get_overview() -> Result<Overview, ServerFnError> {
         return Ok(Overview { business: brand, has_logo: false, setup_complete, signed_in, provider: String::new(), provider_ready: false, suggestions: vec![], go_live_needs_you: false, theme_switch: false });
     }
     let provider = st.provider().await;
-    let provider_ready = provider.health().await.is_ok();
+    let provider_ready = provider_health(&provider).await.is_ok();
     let (has_logo, has_dark) = {
         let b = st.brand.read().await;
         (b.logo.mark_asset.is_some(), !b.dark.is_empty())
@@ -817,7 +849,7 @@ pub async fn get_providers() -> Result<ProvidersView, ServerFnError> {
     let row: Option<(String, String, Option<Vec<u8>>)> =
         jugg_db::sqlx::query_as("SELECT kind, config_json, secret_enc FROM providers WHERE id = 'active'").fetch_optional(&st.pool).await?;
     let p = st.provider().await;
-    let health = p.health().await;
+    let health = provider_health(&p).await;
     let (kind, model, key) = match row {
         Some((k, c, s)) => (k, serde_json::from_str::<crate::server::ProviderConfig>(&c).ok().and_then(|c| c.model).unwrap_or_default(), s.is_some()),
         None => (format!("{:?}", p.kind()).to_lowercase(), String::new(), false),
@@ -826,7 +858,7 @@ pub async fn get_providers() -> Result<ProvidersView, ServerFnError> {
         active_kind: kind,
         label: p.label(),
         ready: health.is_ok(),
-        status: health.unwrap_or_else(|e| e.to_string()),
+        status: health.unwrap_or_else(|e| e),
         model,
         has_openrouter_key: key,
     })

@@ -176,7 +176,12 @@ pub async fn catalogue(env: &SiteEnv, kind: &str) -> Vec<Choice> {
         "codex_cli" => pairs(&[("gpt-5.5", "GPT-5.5"), ("gpt-6-luna", "GPT-6 Luna · fast"), ("gpt-6.1-sol", "GPT-6.1 Sol · deep reasoning"), ("gpt-6-astra", "GPT-6 Astra · largest")]),
         "openrouter" => live(&format!("{OR_API}/models"), None).await,
         "openrouter_images" => live(&format!("{OR_API}/images/models"), None).await,
-        "openrouter_video" => live(&format!("{OR_API}/videos/models"), openrouter_key(env).await).await,
+        "openrouter_video" => {
+            // Only models that can start from an image: clips always begin on an approved brand image.
+            let models = video_models(openrouter_key(env).await).await;
+            let starts: Vec<&Value> = models.iter().filter(|m| takes_first_frame(m)).collect();
+            from_data(&json!({ "data": starts }))
+        }
         "openai_images" => {
             let mut v = pairs(&[("gpt-image-2", "GPT Image 2"), ("gpt-image-1", "GPT Image 1"), ("gpt-image-1-mini", "GPT Image 1 mini")]);
             if let Some((key, _)) = crate::studio::image_key(env).await {
@@ -238,6 +243,40 @@ async fn live(url: &str, key: Option<String>) -> Vec<Choice> {
         Ok(r) => from_data(&r.json::<Value>().await.unwrap_or_default()),
         Err(_) => vec![],
     }
+}
+
+/// OpenRouter's video models with what each one accepts.
+async fn video_models(key: Option<String>) -> Vec<Value> {
+    let mut req = http(20).get(format!("{OR_API}/videos/models"));
+    if let Some(k) = key {
+        req = req.bearer_auth(k);
+    }
+    match req.send().await {
+        Ok(r) => r.json::<Value>().await.ok().and_then(|v| v["data"].as_array().cloned()).unwrap_or_default(),
+        Err(_) => vec![],
+    }
+}
+
+fn takes_first_frame(m: &Value) -> bool {
+    m["supported_frame_images"].as_array().is_some_and(|a| a.iter().any(|f| f == "first_frame"))
+}
+
+/// The clip length and shape to ask a model for: the nearest it supports. Models
+/// reject values off their list (Veo only does 4, 6 or 8 s; most don't take 4:5).
+fn fit_video(m: Option<&Value>, seconds: Option<u32>, aspect: &str) -> (Option<i64>, String) {
+    let Some(m) = m else { return (seconds.map(i64::from), aspect.to_string()) };
+    let durations: Vec<i64> = m["supported_durations"].as_array().map(|a| a.iter().filter_map(Value::as_i64).filter(|d| *d > 0).collect()).unwrap_or_default();
+    let want = i64::from(seconds.unwrap_or(5));
+    let duration = if durations.is_empty() { seconds.map(i64::from) } else { durations.iter().copied().min_by_key(|d| ((d - want).abs(), *d)) };
+    let ratio = |a: &str| a.split_once(':').and_then(|(w, h)| Some(w.parse::<f64>().ok()? / h.parse::<f64>().ok()?));
+    let aspects: Vec<String> = m["supported_aspect_ratios"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let aspect = if aspects.is_empty() || aspects.iter().any(|a| a == aspect) {
+        aspect.to_string()
+    } else {
+        let target = ratio(aspect).unwrap_or(16.0 / 9.0).ln();
+        aspects.iter().filter_map(|a| Some((a, (ratio(a)?.ln() - target).abs()))).min_by(|x, y| x.1.total_cmp(&y.1)).map(|(a, _)| a.clone()).unwrap_or_else(|| aspect.to_string())
+    };
+    (duration, aspect)
 }
 
 // ------------------------------------------------------------------ images
@@ -308,13 +347,21 @@ pub async fn openrouter_video(env: &SiteEnv, prompt: &str, first_frame: &[u8], s
     }
     use base64::Engine;
     let frame = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(first_frame));
+    let models = video_models(Some(key.clone())).await;
+    let info = models.iter().find(|m| m["id"].as_str() == Some(model.as_str()));
+    if info.is_some_and(|m| !takes_first_frame(m)) {
+        return Err(format!("The video model {model} can't start from an image. Choose another in Settings → Video generation."));
+    }
+    let (duration, aspect_ratio) = fit_video(info, seconds, aspect_ratio);
     let mut body = json!({
         "model": model,
         "prompt": prompt,
         "aspect_ratio": aspect_ratio,
         "frame_images": [{ "type": "image_url", "image_url": { "url": frame }, "frame_type": "first_frame" }],
     });
-    body["duration"] = json!(seconds.map(i64::from).unwrap_or(-1));
+    if let Some(d) = duration {
+        body["duration"] = json!(d);
+    }
     let client = http(120);
     let job: Value = client
         .post(format!("{OR_API}/videos"))
@@ -396,5 +443,17 @@ mod tests {
         assert!(p.starts_with("Bread coming out of the oven.") && p.contains("first frame") && p.contains("no text"));
         assert!(p.contains(b.color("primary").unwrap()));
         assert_eq!(aspect("portrait"), "2:3");
+    }
+
+    #[test]
+    fn clips_fit_what_the_model_takes() {
+        let veo = json!({"supported_durations":[8,4,6],"supported_aspect_ratios":["16:9","9:16"],"supported_frame_images":["first_frame","last_frame"]});
+        assert_eq!(fit_video(Some(&veo), None, "16:9"), (Some(4), "16:9".to_string()), "no -1: the nearest real length to 5 s");
+        assert_eq!(fit_video(Some(&veo), Some(7), "4:5"), (Some(6), "9:16".to_string()), "portrait asks get the portrait shape");
+        assert_eq!(fit_video(Some(&veo), Some(15), "1:1").0, Some(8));
+        let seedance = json!({"supported_durations":[-1,4,5,6],"supported_aspect_ratios":["1:1","16:9"],"supported_frame_images":["first_frame"]});
+        assert_eq!(fit_video(Some(&seedance), Some(5), "1:1"), (Some(5), "1:1".to_string()));
+        assert_eq!(fit_video(None, Some(5), "4:5"), (Some(5), "4:5".to_string()), "unknown model: ask as given");
+        assert!(takes_first_frame(&veo) && !takes_first_frame(&json!({"supported_frame_images":null})));
     }
 }

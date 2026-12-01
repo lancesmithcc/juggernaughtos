@@ -405,7 +405,7 @@ pub fn build_provider(kind: &str, model: Option<String>, secret: Option<String>)
 /// Active provider from Settings; env vars are a developer fallback.
 async fn load_provider(pool: &SqlitePool, ring: &Keyring) -> Arc<dyn Provider> {
     let row: Option<(String, String, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT kind, config_json, secret_enc FROM providers WHERE enabled = 1 ORDER BY priority LIMIT 1").fetch_optional(pool).await.ok().flatten();
+        sqlx::query_as("SELECT kind, config_json, secret_enc FROM providers WHERE id = 'active' AND enabled = 1").fetch_optional(pool).await.ok().flatten();
     if let Some((kind, cfg, secret)) = row {
         let model = serde_json::from_str::<ProviderConfig>(&cfg).ok().and_then(|c| c.model);
         let secret = secret.and_then(|s| jugg_crypto::open(ring, &s, b"providers:secret:active").ok()).and_then(|b| String::from_utf8(b).ok());
@@ -449,6 +449,7 @@ pub async fn save_provider(st: &AppState, kind: &str, model: Option<String>, api
     jugg_db::audit::append(&st.pool, Some(&st.signer), "owner", "provider.changed", &json!({ "kind": kind })).await.map_err(err)?;
     let label = provider.label();
     *st.provider.write().await = provider;
+    crate::api::forget_provider_health();
     Ok(match health {
         Ok(h) => format!("{label} connected ({h})."),
         Err(e) => format!("{label} saved, but it isn't ready yet: {e}"),
@@ -559,14 +560,17 @@ pub async fn security_layer(State(st): State<AppState>, ConnectInfo(addr): Conne
     };
     let csp = format!(
         "default-src 'none'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; \
-         font-src 'self'; connect-src {connect}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+         media-src 'self' blob:; frame-src 'self'; font-src 'self'; connect-src {connect}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     );
     if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
         if let Ok(v) = HeaderValue::from_str(&csp) {
             h.insert(header::CONTENT_SECURITY_POLICY, v);
         }
     }
-    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // The asset viewer shows documents (PDF, HTML) in a frame on the app's own
+    // page; those files carry `frame-ancestors 'self'` and a sandbox CSP.
+    let frameable = path.starts_with("/files/asset/");
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static(if frameable { "SAMEORIGIN" } else { "DENY" }));
     if native_admin {
         h.insert(header::HeaderName::from_static("permissions-policy"), HeaderValue::from_static(NATIVE_PERMISSIONS));
     }

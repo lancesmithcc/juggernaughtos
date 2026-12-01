@@ -183,6 +183,10 @@ fn Workspace() -> impl IntoView {
     let overview = Resource::new(|| (), |_| crate::api::get_overview());
     // Panels (e.g. Settings → Intelligence) refetch this to update the sidebar pill.
     provide_context(overview);
+    // The chat in progress lives here, not in the chat page, so it's still there
+    // after a look at Assets or Settings.
+    let chat = crate::pages::chat::ChatSession::new();
+    provide_context(chat);
     let navigate = leptos_router::hooks::use_navigate();
     Effect::new(move |prev: Option<()>| {
         if prev.is_none() {
@@ -197,6 +201,8 @@ fn Workspace() -> impl IntoView {
         let path = location.pathname.get();
         if prev.as_ref().is_some_and(|p| *p != path) {
             mark_root("went");
+            // The viewer belongs to the page that opened it.
+            lightbox.0.set(None);
             #[cfg(feature = "hydrate")]
             if let Some(main) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.query_selector(".main").ok().flatten()) {
                 main.set_scroll_top(0);
@@ -225,7 +231,7 @@ fn Workspace() -> impl IntoView {
                     </A>
                     <button class="icon-btn only-mobile" aria-label="Close menu" on:click=move |_| set_open.set(false)><crate::icons::Icon name="close"/></button>
                 </div>
-                <A href="/" attr:class="new-chat">
+                <A href="/" attr:class="new-chat" on:click=move |_| chat.reset()>
                     <span class="plus"><crate::icons::Icon name="plus" size=14/></span>"New chat"
                 </A>
                 <nav class="nav">
@@ -269,20 +275,49 @@ fn Workspace() -> impl IntoView {
                 <Outlet/>
             </main>
             <Lightbox/>
+            <DownloadNote/>
             <crate::pages::account::PasskeyNudge/>
             <a class="app-mark" href="/settings" title="Juggernaught" aria-label="Juggernaught settings"><crate::icons::AppMark size=26/></a>
         </div>
     }
 }
 
-/// One picture (or video) in the viewer.
+/// One picture, clip, recording or document in the viewer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shot {
     pub label: String,
     pub src: String,
     /// Shown on a dark ground (reversed logos).
     pub dark: bool,
-    pub video: bool,
+    pub media: Media,
+    /// A PDF (framed without a sandbox so the browser's PDF viewer runs).
+    pub pdf: bool,
+}
+
+/// How the viewer shows a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Media {
+    #[default]
+    Image,
+    Video,
+    Audio,
+    /// A PDF or HTML page, framed.
+    Page,
+    /// Nothing the viewer can draw (a ZIP, an EPS…): say so, offer the download.
+    None,
+}
+
+impl Media {
+    /// From a MIME type.
+    pub fn of(mime: &str) -> Self {
+        match mime.split(';').next().unwrap_or_default().trim() {
+            m if m.starts_with("image/") => Media::Image,
+            m if m.starts_with("video/") => Media::Video,
+            m if m.starts_with("audio/") => Media::Audio,
+            "application/pdf" | "text/html" | "text/plain" => Media::Page,
+            _ => Media::None,
+        }
+    }
 }
 
 /// What the viewer shows: a title, one or more pictures, and downloads.
@@ -316,9 +351,15 @@ fn open_marked_link(ev: &leptos::ev::MouseEvent, lb: LightboxCtx) {
         let Some(src) = a.get_attribute("data-src").or_else(|| a.get_attribute("href")) else { return };
         ev.prevent_default();
         let title = a.get_attribute("data-title").unwrap_or_default();
-        let video = a.get_attribute("data-lightbox").as_deref() == Some("video");
+        let media = match a.get_attribute("data-lightbox").as_deref() {
+            Some("video") => Media::Video,
+            Some("audio") => Media::Audio,
+            Some("page") => Media::Page,
+            _ => Media::Image,
+        };
         let downloads = a.get_attribute("data-download").map(|d| vec![("Download".to_string(), d)]).unwrap_or_default();
-        lb.show(Shown { title: title.clone(), shots: vec![Shot { label: title, src, dark: false, video }], downloads });
+        let pdf = media == Media::Page && a.get_attribute("data-pdf").is_some();
+        lb.show(Shown { title: title.clone(), shots: vec![Shot { label: title, src, dark: false, media, pdf }], downloads });
     }
     #[cfg(not(feature = "hydrate"))]
     let _ = (ev, lb);
@@ -383,10 +424,24 @@ fn Lightbox() -> impl IntoView {
                             let shot = shots.get(at.get()).cloned().unwrap_or_default();
                             view! {
                                 <figure class="lightbox-stage" class:dark=shot.dark>
-                                    {if shot.video {
-                                        view! { <video src=shot.src.clone() controls=true autoplay=true playsinline=true></video> }.into_any()
-                                    } else {
-                                        view! { <img src=shot.src.clone() alt=shot.label.clone()/> }.into_any()
+                                    {match shot.media {
+                                        Media::Video => view! { <video src=shot.src.clone() controls=true autoplay=true playsinline=true preload="metadata"></video> }.into_any(),
+                                        Media::Audio => view! {
+                                            <div class="lightbox-audio">
+                                                <crate::icons::Icon name="mic" size=56 stroke=1.5/>
+                                                <audio src=shot.src.clone() controls=true autoplay=true preload="metadata"></audio>
+                                            </div>
+                                        }.into_any(),
+                                        // HTML stays sandboxed; a PDF needs the browser's own viewer, which won't run sandboxed.
+                                        Media::Page if shot.pdf => view! { <iframe class="lightbox-page" src=shot.src.clone() title=shot.label.clone()></iframe> }.into_any(),
+                                        Media::Page => view! { <iframe class="lightbox-page" src=shot.src.clone() title=shot.label.clone() sandbox=""></iframe> }.into_any(),
+                                        Media::None => view! {
+                                            <div class="lightbox-none">
+                                                <crate::icons::Icon name="doc" size=56 stroke=1.5/>
+                                                <p>"There's no preview for this kind of file."</p>
+                                            </div>
+                                        }.into_any(),
+                                        Media::Image => view! { <img src=shot.src.clone() alt=shot.label.clone()/> }.into_any(),
                                     }}
                                     {(many && !shot.label.is_empty()).then(|| view! { <figcaption>{shot.label.clone()}</figcaption> })}
                                 </figure>
@@ -413,6 +468,71 @@ fn Lightbox() -> impl IntoView {
     }
 }
 
+/// The notice on screen: (file name, saved?, which download).
+type Note = RwSignal<Option<(String, bool, u32)>>;
+#[cfg(feature = "hydrate")]
+static DOWNLOAD_NOTE: std::sync::Mutex<Option<Note>> = std::sync::Mutex::new(None);
+#[cfg(feature = "hydrate")]
+static DOWNLOAD_LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The desktop app's word that a download landed (WebKit shows nothing itself):
+/// "Saved … to Downloads", with Show in Finder. The shell sends a `jugg-download`
+/// event with `{name, ok}`; in a browser the browser's own download UI does this.
+#[component]
+fn DownloadNote() -> impl IntoView {
+    let note: Note = RwSignal::new(None);
+    // The one window listener (added once per page load) shows the notice in
+    // whichever workspace is on screen: it remounts after /discover or /login.
+    #[cfg(feature = "hydrate")]
+    {
+        *DOWNLOAD_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+        Effect::new(move |prev: Option<()>| {
+            if prev.is_some() || DOWNLOAD_LISTENING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            use leptos::wasm_bindgen::{closure::Closure, JsCast};
+            let Some(win) = web_sys::window() else { return };
+            let seq = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let handler = Closure::<dyn Fn(web_sys::CustomEvent)>::new(move |ev: web_sys::CustomEvent| {
+                let Some(note) = *DOWNLOAD_NOTE.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+                let d = ev.detail();
+                let name = js_sys::Reflect::get(&d, &"name".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+                let ok = js_sys::Reflect::get(&d, &"ok".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                let n = seq.get() + 1;
+                seq.set(n);
+                note.set(Some((name, ok, n)));
+                // Fade after a while unless a newer download replaced it (or the page went).
+                set_timeout(move || if note.try_with_untracked(|x| x.as_ref().is_some_and(|x| x.2 == n)) == Some(true) { note.set(None) }, std::time::Duration::from_secs(7));
+            });
+            let _ = win.add_event_listener_with_callback("jugg-download", handler.as_ref().unchecked_ref());
+            handler.forget();
+        });
+    }
+    move || {
+        note.get().map(|(name, ok, _)| {
+            let reveal = format!("/native/reveal?f={}", query_encode(&name));
+            view! {
+                <div class="dl-note" role="status" data-ok=ok.to_string()>
+                    <crate::icons::Icon name=if ok { "download" } else { "warning" } size=20/>
+                    <p>{if ok { format!("Saved “{name}” to Downloads.") } else { "That download didn't finish. Try again.".to_string() }}</p>
+                    {(ok && !name.is_empty()).then(|| view! { <a class="btn ghost small" rel="external" href=reveal>"Show in Finder"</a> })}
+                    <button type="button" class="icon-btn" aria-label="Dismiss" on:click=move |_| note.set(None)><crate::icons::Icon name="close" size=16/></button>
+                </div>
+            }
+        })
+    }
+}
+
+/// Percent-encode a file name for a query string.
+fn query_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// One manual section. Its number is also its keyboard shortcut (press 1–6).
 #[component]
 fn NavItem(href: &'static str, no: &'static str, label: &'static str) -> impl IntoView {
@@ -433,6 +553,12 @@ fn section_shortcuts(navigate: impl Fn(&str, leptos_router::NavigateOptions) + C
     #[cfg(feature = "hydrate")]
     {
         use leptos::wasm_bindgen::{closure::Closure, JsCast};
+        // Once per page load: the workspace remounts after /discover or /login, and
+        // the router (and so `navigate`) outlives it.
+        static ADDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if ADDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let Some(win) = web_sys::window() else { return };
         let handler = Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
             if ev.ctrl_key() || ev.meta_key() || ev.alt_key() || ev.default_prevented() {

@@ -190,32 +190,47 @@ pub fn open_stream(turn_id: &str, on_event: impl Fn(StreamEvent) + 'static) {
             on_event(StreamEvent::Done);
             return;
         };
+        type Handlers = (Closure<dyn FnMut(web_sys::MessageEvent)>, Closure<dyn FnMut(web_sys::Event)>);
         let es = Rc::new(es);
         let on_event = Rc::new(on_event);
-        let (es_m, cb_m) = (es.clone(), on_event.clone());
+        // The callbacks live until the turn ends, then are freed (not leaked per
+        // turn). They can't be dropped while one of them is running, so the
+        // release waits a tick.
+        let held: Rc<std::cell::RefCell<Option<Handlers>>> = Rc::default();
+        let finish = {
+            let (es, held) = (es.clone(), held.clone());
+            move || {
+                es.close();
+                es.set_onmessage(None);
+                es.set_onerror(None);
+                let held = held.clone();
+                leptos::task::spawn_local(async move {
+                    held.borrow_mut().take();
+                });
+            }
+        };
+        let (fin_m, cb_m) = (finish.clone(), on_event.clone());
         let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
             let Some(data) = e.data().as_string() else { return };
             let ev: StreamEvent = serde_json::from_str(&data).unwrap_or(StreamEvent::Usage {});
             let done = matches!(ev, StreamEvent::Done);
             cb_m(ev);
             if done {
-                es_m.close();
+                fin_m();
             }
         });
         let (es_e, cb_e) = (es.clone(), on_event.clone());
         let onerror = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             // EventSource would auto-reconnect; a turn is single-use, so stop instead.
             if es_e.ready_state() != web_sys::EventSource::CLOSED {
-                es_e.close();
+                finish();
                 cb_e(StreamEvent::Error { message: "Connection lost.".into() });
                 cb_e(StreamEvent::Done);
             }
         });
         es.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
         es.set_onerror(Some(onerror.as_ref().unchecked_ref()));
-        // The EventSource owns these callbacks for its (short) lifetime.
-        onmessage.forget();
-        onerror.forget();
+        *held.borrow_mut() = Some((onmessage, onerror));
     }
     #[cfg(not(feature = "hydrate"))]
     {

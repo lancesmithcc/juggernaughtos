@@ -687,8 +687,15 @@ fn MediaSettingsPanel() -> impl IntoView {
             }
             match r {
                 Ok(v) => {
+                    // Saved, but say plainly when video still can't run.
+                    let text = match (section, v.video_enabled, v.has_openrouter_key, v.video_model.is_empty()) {
+                        ("video", true, false, _) => "Saved. Add your OpenRouter key so clips can be made.",
+                        ("video", true, true, true) => "Saved. Choose a video model so clips can be made.",
+                        ("video", true, true, false) => "Saved. Video is ready: ask in chat for a clip.",
+                        _ => "Saved.",
+                    };
                     m.set(v);
-                    msg.set(Some((section, "Saved.".into())));
+                    msg.set(Some((section, text.into())));
                 }
                 Err(e) => msg.set(Some((section, e))),
             }

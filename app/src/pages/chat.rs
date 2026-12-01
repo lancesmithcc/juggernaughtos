@@ -27,6 +27,99 @@ impl Msg {
     }
 }
 
+/// The chat in progress. The workspace keeps it, so moving to Assets and back
+/// finds the conversation where it was (and a reply keeps streaming into it
+/// meanwhile). "New chat" starts over.
+#[derive(Clone, Copy)]
+pub struct ChatSession {
+    messages: RwSignal<Vec<Msg>>,
+    conversation: RwSignal<Option<String>>,
+    busy: RwSignal<bool>,
+    current_turn: RwSignal<Option<String>>,
+    draft: RwSignal<String>,
+    next_id: StoredValue<usize>,
+    /// Bumped by "New chat": a reply still finishing from before leaves the new chat alone.
+    generation: StoredValue<u32>,
+    /// This conversation's owner, a child of the workspace's: its messages
+    /// outlive the chat page, and "New chat" disposes of them all at once.
+    /// (Never hold the workspace's own owner here: stored in its own arena, that
+    /// strong reference would keep the workspace alive forever.)
+    owner: StoredValue<Option<Owner>>,
+}
+
+impl ChatSession {
+    /// Make it under the component that should keep it (the workspace).
+    pub fn new() -> Self {
+        Self {
+            messages: RwSignal::new(vec![]),
+            conversation: RwSignal::new(None),
+            busy: RwSignal::new(false),
+            current_turn: RwSignal::new(None),
+            draft: RwSignal::new(String::new()),
+            next_id: StoredValue::new(0),
+            generation: StoredValue::new(0),
+            owner: StoredValue::new(Owner::current().map(|o| o.child())),
+        }
+    }
+
+    /// "New chat": an empty thread. A reply still streaming from the old one
+    /// carries on server-side and stays in that conversation.
+    pub fn reset(&self) {
+        self.generation.update_value(|g| *g += 1);
+        self.messages.set(vec![]);
+        // Free the old thread's signals; a reply still streaming into them just stops showing.
+        let fresh = self.owner.with_value(|o| o.as_ref().and_then(Owner::parent)).map(|p| p.child());
+        if let Some(old) = std::mem::replace(&mut *self.owner.write_value(), fresh) {
+            // After the thread has re-rendered without them (effects run as microtasks).
+            #[cfg(feature = "hydrate")]
+            set_timeout(move || old.cleanup(), std::time::Duration::ZERO);
+            #[cfg(not(feature = "hydrate"))]
+            old.cleanup();
+        }
+        self.conversation.set(None);
+        self.busy.set(false);
+        self.current_turn.set(None);
+        self.draft.set(String::new());
+    }
+
+    /// Called as the chat page closes. A signal only forgets a closed page's
+    /// effects when it next changes, and these outlive the page and rarely change,
+    /// so each visit to Chat would leave its subscriptions behind (a few KB per
+    /// visit, never freed). Nudging them drops the dead ones; nothing else
+    /// subscribes to them, so nothing re-runs.
+    fn release_page(&self) {
+        let _ = self.messages.try_with_untracked(|ms| {
+            for m in ms {
+                m.text.notify();
+                m.tools.notify();
+                m.live.notify();
+                m.streaming.notify();
+                m.assets.notify();
+                m.approvals.notify();
+                m.handoffs.notify();
+            }
+        });
+        self.messages.notify();
+        self.conversation.notify();
+        self.busy.notify();
+        self.current_turn.notify();
+        self.draft.notify();
+    }
+
+    fn make<T>(&self, f: impl FnOnce() -> T) -> T {
+        match self.owner.get_value() {
+            Some(o) => o.with(f),
+            None => f(),
+        }
+    }
+}
+
+impl Default for ChatSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 const ACCEPT_IMAGES: &str = "image/png,image/jpeg,image/webp,image/gif";
 
 struct PendingImage {
@@ -79,14 +172,17 @@ fn add_images(
 #[component]
 pub fn ChatPage() -> impl IntoView {
     let overview = Resource::new(|| (), |_| get_overview());
-    let messages = RwSignal::new(Vec::<Msg>::new());
+    let session = use_context::<ChatSession>().unwrap_or_default();
+    let ChatSession { messages, conversation, busy, current_turn, draft, next_id, generation, .. } = session;
     // `/?ask=…` (from an empty Assets filter, say) starts the composer with the request.
     let asked = leptos_router::hooks::use_query_map().with_untracked(|q| q.get("ask")).unwrap_or_default();
     // `/?tweak=<asset id>` or `/?tweak=brand` (the Tweak buttons): changes to something
     // already made, in plain words. Stays on until the owner closes it.
     let tweak_target = leptos_router::hooks::use_query_map().with_untracked(|q| q.get("tweak")).filter(|t| !t.is_empty());
     let arrived_asking = !asked.is_empty() || tweak_target.is_some();
-    let draft = RwSignal::new(asked);
+    if !asked.is_empty() {
+        draft.set(asked);
+    }
     let tweak = RwSignal::new(tweak_target.clone());
     provide_context(crate::pages::assets::TweakTarget(tweak));
     let tweak_card = Resource::new(move || tweak.get(), |t| async move {
@@ -111,11 +207,6 @@ pub fn ChatPage() -> impl IntoView {
         #[cfg(not(feature = "hydrate"))]
         let _ = arrived_asking;
     });
-    let conversation = RwSignal::new(None::<String>);
-    let busy = RwSignal::new(false);
-    // The turn running now, so the owner can stop it.
-    let current_turn = RwSignal::new(None::<String>);
-    let next_id = StoredValue::new(0usize);
     let added = RwSignal::new(None::<String>);
     provide_context(HandoffAdded(added));
 
@@ -163,7 +254,8 @@ pub fn ChatPage() -> impl IntoView {
             }
         });
     });
-    on_cleanup(|| {
+    on_cleanup(move || {
+        session.release_page();
         #[cfg(feature = "hydrate")]
         {
             crate::client::voice::cancel();
@@ -283,6 +375,9 @@ pub fn ChatPage() -> impl IntoView {
         let read_back = (manual && dictated.with_value(|w| !w.is_empty() && text.contains(w.as_str()))) || std::mem::take(&mut *haru_read.write_value());
 
         let tweaking = tweak.get_untracked();
+        let gen = generation.get_value();
+        // Still the same chat (no "New chat" since this turn started)?
+        let ours = move || generation.try_get_value() == Some(gen);
         leptos::task::spawn_local(async move {
             let conv = conversation.get_untracked();
             let result = async {
@@ -293,21 +388,26 @@ pub fn ChatPage() -> impl IntoView {
                 }
                 start_turn(conv, text.clone(), tweaking.clone()).await.map_err(|e| e.to_string().replace("error running server function: ", ""))
             }.await;
+            // The page may have closed meanwhile (the owner moved to Assets): its own
+            // signals are gone then, so only try them.
             if manual {
-                sending.set(false);
+                let _ = sending.try_set(false);
             }
             match result {
                 Ok(ticket) => {
                     if manual {
                         draft.set(String::new());
-                        queued.update(Vec::clear);
-                        dictated.set_value(String::new());
+                        let _ = queued.try_update(Vec::clear);
+                        let _ = dictated.try_update_value(|d| d.clear());
                     }
                     let id = next_id.get_value();
                     next_id.set_value(id + 2);
-                    let mut message = Msg::new(id, true, text);
+                    if !ours() {
+                        return;
+                    }
+                    let mut message = session.make(|| Msg::new(id, true, text));
                     message.images = ticket.images;
-                    let reply = Msg::new(id + 1, false, String::new());
+                    let reply = session.make(|| Msg::new(id + 1, false, String::new()));
                     messages.update(|m| m.extend([message, reply.clone()]));
                     conversation.set(Some(ticket.conversation_id));
                     current_turn.set(Some(ticket.turn_id.clone()));
@@ -325,8 +425,10 @@ pub fn ChatPage() -> impl IntoView {
                         StreamEvent::Done => {
                             reply.streaming.set(false);
                             reply.live.set(None);
-                            busy.set(false);
-                            current_turn.set(None);
+                            if ours() {
+                                busy.set(false);
+                                current_turn.set(None);
+                            }
                             if read_back {
                                 read_aloud(&reply, mic);
                             }
@@ -338,8 +440,10 @@ pub fn ChatPage() -> impl IntoView {
                     });
                 }
                 Err(e) => {
-                    attachment_error.set(Some(e));
-                    busy.set(false);
+                    let _ = attachment_error.try_set(Some(e));
+                    if ours() {
+                        busy.set(false);
+                    }
                 }
             }
         });
@@ -435,15 +539,13 @@ pub fn ChatPage() -> impl IntoView {
     };
 
     // The owner added an image from ChatGPT: let the agent carry on with it.
-    // Run it under the page's owner: signals made inside an Effect are disposed when it re-runs.
-    let page_owner = Owner::current();
+    // (`submit` makes its messages under the chat session's owner, so nothing it
+    // creates belongs to this effect. Don't capture `Owner::current()` here: an
+    // effect holding its page's owner is a cycle that leaks the whole page.)
     Effect::new(move |_| {
         if let Some(text) = added.get().filter(|_| !busy.get()) {
             added.set(None);
-            match &page_owner {
-                Some(o) => o.with(|| submit(text, false)),
-                None => submit(text, false),
-            }
+            submit(text, false);
         }
     });
 
@@ -773,12 +875,13 @@ fn focus_composer() {
 fn read_aloud(reply: &Msg, mic: RwSignal<Mic>) {
     #[cfg(feature = "hydrate")]
     {
-        if mic.get_untracked() != Mic::Idle || !crate::client::voice::can_speak() {
+        // The chat page may have closed while the reply finished.
+        if mic.try_get_untracked() != Some(Mic::Idle) || !crate::client::voice::can_speak() {
             return;
         }
         let waiting = reply.approvals.with_untracked(|a| a.len()) + reply.tools.with_untracked(|t| t.iter().filter(|t| t.name.starts_with("Needs your OK")).count());
         let words = spoken_reply(&reply.text.get_untracked(), waiting > 0);
-        mic.set(Mic::Speaking);
+        let _ = mic.try_set(Mic::Speaking);
         leptos::task::spawn_local(async move {
             // Haru (if talking) stays quiet while the result is read.
             crate::client::haru::mute(true);
@@ -933,7 +1036,7 @@ fn HandoffCard(item: HandoffView, assets: RwSignal<Vec<AssetCard>>) -> impl Into
     let finish = move |v: HandoffView| {
         working.set(None);
         making.set(false);
-        if done.get_untracked() {
+        if done.try_get_untracked() != Some(false) {
             return;
         }
         done.set(true);
@@ -971,7 +1074,8 @@ fn HandoffCard(item: HandoffView, assets: RwSignal<Vec<AssetCard>>) -> impl Into
                             return;
                         }
                     }
-                    if done.get_untracked() {
+                    // Done, or the card left the page (the owner moved on): stop watching.
+                    if done.try_get_untracked() != Some(false) {
                         return;
                     }
                 }

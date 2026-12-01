@@ -708,7 +708,15 @@ pub async fn serve(State(st): State<AppState>, Path(params): Path<Vec<String>>, 
     if let Ok(v) = HeaderValue::from_str(&mime) {
         h.insert(header::CONTENT_TYPE, v);
     }
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'; sandbox"));
+    // Inert: no scripts, nothing fetched elsewhere, framed only by the app's viewer.
+    // PDFs drop `sandbox` because browsers won't open their PDF viewer in a sandboxed
+    // document (the viewer frame would stay blank); `default-src 'none'` still holds.
+    let csp = if mime == "application/pdf" {
+        "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'self'"
+    } else {
+        "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'; frame-ancestors 'self'; sandbox"
+    };
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
     let ext = file.rsplit('.').next().unwrap_or("bin");
@@ -868,13 +876,30 @@ pub async fn worker(st: AppState) {
         let result = direct.call(&tool, payload["args"].clone(), &ctx).await;
         beat.abort();
         let assets = sweep(&st, &conversation, &ctx.job_dir).await;
-        let outcome = match result {
-            Ok(out) => Ok(json!({ "summary": out.summary, "assets": assets.iter().map(|a| &a.id).collect::<Vec<_>>() })),
-            Err(e) => Err(e.to_string()),
-        };
-        tracing::info!(job = %job.id, ok = outcome.is_ok(), "job finished");
-        let _ = jugg_db::jobs::finish(&st.pool, &job.id, outcome).await;
+        match result {
+            Ok(out) => {
+                tracing::info!(job = %job.id, ok = true, "job finished");
+                let done = json!({ "summary": out.summary, "assets": assets.iter().map(|a| &a.id).collect::<Vec<_>>() });
+                let _ = jugg_db::jobs::finish(&st.pool, &job.id, Ok(done)).await;
+            }
+            Err(e) if retryable(&tool, &e) => {
+                tracing::info!(job = %job.id, ok = false, error = %e, "job failed; will retry");
+                let _ = jugg_db::jobs::finish(&st.pool, &job.id, Err(e.to_string())).await;
+            }
+            Err(e) => {
+                tracing::info!(job = %job.id, ok = false, error = %e, "job failed");
+                let _ = jugg_db::jobs::fail(&st.pool, &job.id, &e.to_string()).await;
+            }
+        }
     }
+}
+
+/// Worth another go later? Only passing trouble (a timeout, a flaky network) on
+/// work that's free to repeat. Bad arguments or missing setup fail the same way
+/// every time, and a paid clip would be billed again.
+fn retryable(tool: &str, e: &ToolError) -> bool {
+    const PAID: &[&str] = &["generate_video"];
+    matches!(e, ToolError::Timeout(_) | ToolError::Failed(_)) && !PAID.contains(&tool)
 }
 
 pub async fn jobs(st: &AppState) -> Vec<crate::api::JobView> {

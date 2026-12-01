@@ -182,35 +182,77 @@ async fn start_server(root: PathBuf, site_root: PathBuf) -> Result<(url::Url, St
 fn open_window(app: &tauri::App, (origin, claim): (url::Url, String)) -> tauri::Result<()> {
     let mut first = origin.join("native/claim").expect("claim url");
     first.query_pairs_mut().append_pair("t", &claim);
-    let nav_origin = origin.clone();
-    let win_origin = origin.clone();
-    let dl_origin = origin.clone();
     let mic_origin = origin.clone();
-    let handle = app.handle().clone();
-    let downloads = app.path().download_dir().ok();
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(first))
-        .title("Juggernaught")
-        .inner_size(1360.0, 880.0)
-        .min_inner_size(900.0, 600.0)
-        .on_navigation(move |url| stay_or_open(&nav_origin, url))
-        .on_new_window(move |url, _features| {
-            // `target=_blank`: no unmanaged popups (they'd skip these handlers).
-            // The app's own pages open in this window; anything else in the browser.
-            if same_origin(&win_origin, &url) {
-                if let Some(w) = handle.get_webview_window("main") {
-                    let _ = w.navigate(url);
-                }
-            } else {
-                open_in_browser(&url);
-            }
-            NewWindowResponse::Deny
-        })
+    let downloads = Downloads::new(app.path().download_dir().ok());
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(first)).title("Juggernaught").inner_size(1360.0, 880.0).min_inner_size(900.0, 600.0);
+    with_handlers(builder, app.handle().clone(), origin, downloads)
         // WKWebView ignores the server's Permissions-Policy, so this is the real
         // gate: the microphone (voice input in Chat) for the app's own admin
         // pages only; never previews or site files, never anything else.
         .on_permission_request(move |webview, kind| match kind {
             PermissionKind::Microphone if webview.url().is_ok_and(|u| mic_allowed(&mic_origin, &u)) => PermissionResponse::Allow,
             _ => PermissionResponse::Deny,
+        })
+        .build()?;
+    Ok(())
+}
+
+/// Where downloads land, and which URL is being saved where (WebKit doesn't
+/// report the path when a download finishes).
+#[derive(Clone)]
+struct Downloads {
+    dir: Option<PathBuf>,
+    pending: std::sync::Arc<std::sync::Mutex<Vec<(url::Url, PathBuf)>>>,
+}
+
+impl Downloads {
+    fn new(dir: Option<PathBuf>) -> Self {
+        Self { dir, pending: Default::default() }
+    }
+}
+
+/// Navigation, pop-ups and downloads, the same for the main window and for
+/// viewer windows: the app's own pages stay in the app, web links open in the
+/// browser, and a page never replaces the main window behind the owner's back.
+fn with_handlers<'a, M: Manager<tauri::Wry>>(
+    builder: WebviewWindowBuilder<'a, tauri::Wry, M>,
+    handle: tauri::AppHandle,
+    origin: url::Url,
+    downloads: Downloads,
+) -> WebviewWindowBuilder<'a, tauri::Wry, M> {
+    let nav_origin = origin.clone();
+    let win_origin = origin.clone();
+    let dl_origin = origin;
+    let reveal_dir = downloads.dir.clone();
+    let win_handle = handle.clone();
+    let win_downloads = downloads.clone();
+    let dl_handle = handle;
+    builder
+        .on_navigation(move |url| {
+            // "Show in Finder" on the download notice: handled here, never loaded.
+            if same_origin(&nav_origin, url) && url.path() == "/native/reveal" {
+                reveal(reveal_dir.as_deref(), url);
+                return false;
+            }
+            stay_or_open(&nav_origin, url)
+        })
+        .on_new_window(move |url, _features| {
+            // `target=_blank`: no unmanaged popups (they'd skip these handlers).
+            // The app's own files and previews open in a viewer window, so the
+            // owner's place in the main window is kept; anything else in the browser.
+            if same_origin(&win_origin, &url) {
+                let h = win_handle.clone();
+                let o = win_origin.clone();
+                let d = win_downloads.clone();
+                let _ = win_handle.run_on_main_thread(move || {
+                    if let Err(e) = open_viewer(&h, &o, d, url) {
+                        tracing::warn!(error = %e, "couldn't open a viewer window");
+                    }
+                });
+            } else {
+                open_in_browser(&url);
+            }
+            NewWindowResponse::Deny
         })
         .on_download(move |_webview, event| match event {
             DownloadEvent::Requested { url, destination } => {
@@ -219,20 +261,76 @@ fn open_window(app: &tauri::App, (origin, claim): (url::Url, String)) -> tauri::
                     tracing::warn!(%url, "blocked download from another origin");
                     return false;
                 }
-                let Some(dir) = &downloads else { return false };
+                let Some(dir) = &downloads.dir else { return false };
                 let name = destination.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "download".into());
                 *destination = unique(dir.join(name));
                 tracing::info!(%url, to = %destination.display(), "download");
+                if let Ok(mut p) = downloads.pending.lock() {
+                    p.retain(|(u, _)| *u != url);
+                    p.push((url, destination.clone()));
+                }
                 true
             }
-            DownloadEvent::Finished { path, success, .. } => {
-                tracing::info!(?path, success, "download finished");
+            DownloadEvent::Finished { url, path, success } => {
+                let saved = downloads.pending.lock().ok().and_then(|mut p| p.iter().position(|(u, _)| *u == url).map(|i| p.remove(i).1));
+                let file = path.or(saved);
+                tracing::info!(?file, success, "download finished");
+                // Tell the owner in the main window: WebKit shows nothing itself.
+                let name = file.as_deref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if let Some(w) = dl_handle.get_webview_window("main") {
+                    let detail = format!("{{\"name\":{},\"ok\":{success}}}", js_string(&name));
+                    let _ = w.eval(format!("window.dispatchEvent(new CustomEvent('jugg-download',{{detail:{detail}}}))"));
+                }
                 true
             }
             _ => true,
         })
-        .build()?;
+}
+
+static VIEWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// A file or site preview in its own window, beside the main one.
+fn open_viewer(handle: &tauri::AppHandle, origin: &url::Url, downloads: Downloads, url: url::Url) -> tauri::Result<()> {
+    let label = format!("view-{}", VIEWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let builder = WebviewWindowBuilder::new(handle, label, WebviewUrl::External(url)).title("Juggernaught").inner_size(1100.0, 800.0).min_inner_size(480.0, 360.0);
+    with_handlers(builder, handle.clone(), origin.clone(), downloads).on_permission_request(|_, _| PermissionResponse::Deny).build()?;
     Ok(())
+}
+
+/// A JavaScript string literal for `s` (quotes, backslashes, control and
+/// line-separator characters escaped).
+fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '<' => out.push_str("\\u003c"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Select a just-downloaded file in Finder (`/native/reveal?f=<file name>`).
+/// Only a plain name inside the Downloads folder; anything else opens the folder.
+fn reveal(dir: Option<&std::path::Path>, url: &url::Url) {
+    let Some(dir) = dir else { return };
+    let name = url.query_pairs().find(|(k, _)| k == "f").map(|(_, v)| v.into_owned()).unwrap_or_default();
+    let file = dir.join(&name);
+    let plain = !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".." && file.exists();
+    #[cfg(target_os = "macos")]
+    let r = if plain { std::process::Command::new("open").arg("-R").arg(&file).spawn() } else { std::process::Command::new("open").arg(dir).spawn() };
+    #[cfg(target_os = "windows")]
+    let r = if plain { std::process::Command::new("explorer").arg(format!("/select,{}", file.display())).spawn() } else { std::process::Command::new("explorer").arg(dir).spawn() };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = { let _ = plain; std::process::Command::new("xdg-open").arg(dir).spawn() };
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "couldn't show the download");
+    }
 }
 
 /// The page asking is one of the app's own admin pages (not a preview or file).
