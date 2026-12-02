@@ -32,10 +32,16 @@ fn which(bin: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Build the command for an agent CLI, sandboxed when a profile is given.
+/// How long one Juggernaught tool call may take, in milliseconds. Some tools
+/// make a picture on the way (a video's scenes, a post's photo): minutes, not
+/// the CLIs' default of about one.
+pub const TOOL_TIMEOUT_MS: u64 = 15 * 60 * 1000;
+
 pub fn cli_command(bin: &str, sandbox: Option<&CliSandbox>, cwd: &std::path::Path) -> Command {
     let Some(sb) = sandbox else {
         let mut c = Command::new(bin);
         c.current_dir(cwd);
+        c.env("MCP_TOOL_TIMEOUT", TOOL_TIMEOUT_MS.to_string());
         return c;
     };
     let real = which(bin).or_else(|| Some(sb.home.join(".local/bin").join(bin))).unwrap_or_else(|| bin.into());
@@ -59,6 +65,7 @@ pub fn cli_command(bin: &str, sandbox: Option<&CliSandbox>, cwd: &std::path::Pat
     let home = sb.home.to_string_lossy().to_string();
     c.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"]);
     c.args(["--clearenv", "--setenv", "HOME", &home, "--setenv", "PATH", &format!("{home}/.local/bin:/usr/local/bin:/usr/bin:/bin"), "--setenv", "LANG", "C.UTF-8"]);
+    c.args(["--setenv", "MCP_TOOL_TIMEOUT", &TOOL_TIMEOUT_MS.to_string()]);
     c.arg("--chdir").arg(cwd);
     c.arg(real);
     c
@@ -327,7 +334,8 @@ impl Provider for CodexCli {
         cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only"])
             .args(["-c", &format!("mcp_servers.jugg.command={}", json!(req.mcp_command.0))])
             .args(["-c", &format!("mcp_servers.jugg.args={args_toml}")])
-            .args(["-c", &format!("mcp_servers.jugg.env={env_toml}")]);
+            .args(["-c", &format!("mcp_servers.jugg.env={env_toml}")])
+            .args(["-c", &format!("mcp_servers.jugg.tool_timeout_sec={}", TOOL_TIMEOUT_MS / 1000)]);
         if let Some(m) = &self.model {
             cmd.args(["--model", m]);
         }

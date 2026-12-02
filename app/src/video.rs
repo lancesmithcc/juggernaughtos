@@ -258,6 +258,15 @@ async fn picture(env: &SiteEnv, id: &str) -> Option<PathBuf> {
     Some(env.cfg.assets_dir().join(stored)).filter(|p| p.is_file())
 }
 
+/// A picture made for this video (not yet approved, but it passed its style check).
+async fn made_file(env: &SiteEnv, id: &str) -> Option<PathBuf> {
+    let stored: String = sqlx::query_scalar("SELECT storage_path FROM assets WHERE id = ? AND discarded_at IS NULL AND mime LIKE 'image/%'").bind(id).fetch_optional(&env.pool).await.ok().flatten()?;
+    if stored.contains('/') || stored.contains("..") {
+        return None;
+    }
+    Some(env.cfg.assets_dir().join(stored)).filter(|p| p.is_file())
+}
+
 /// Approved pictures to fill scenes with: a category's reference and images
 /// first (or the style references), then the newest approved photos and
 /// illustrations.
@@ -317,16 +326,29 @@ async fn hyperframes(env: &SiteEnv) -> Result<(PathBuf, PathBuf), ToolError> {
 
 pub struct MakeVideo(pub Arc<SiteEnv>);
 
+impl MakeVideo {
+    /// Make a new on-brand picture for scene `i` (see `crate::elements`).
+    #[allow(clippy::too_many_arguments)]
+    async fn make(&self, conversation: &str, what: &str, category: Option<&str>, kind: &str, shape: &str, title: &str, i: usize, made: &mut Vec<String>) -> Result<PathBuf, ToolError> {
+        let need = crate::elements::Need { prompt: what.to_string(), category: category.map(str::to_string), kind: kind.into(), shape: shape.into(), title: format!("{title} · scene {}", i + 1) };
+        let id = crate::elements::make(&self.0, conversation, &need, made).await.map_err(ToolError::Failed)?;
+        made.push(id.clone());
+        made_file(&self.0, &id).await.ok_or_else(|| ToolError::Failed("the new picture is gone".into()))
+    }
+}
+
 #[async_trait]
 impl Tool for MakeVideo {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "make_video".into(),
             description: "Make a branded video from the brand's OWN approved images, rendered on this machine (no AI footage, no cost, no keys). \
-                Each scene is an approved picture with a slow camera move and an optional short headline; scenes crossfade; it ends on the logo and a line. \
+                Each scene is a picture with a slow camera move and an optional short headline; scenes crossfade; it ends on the logo and a line. \
                 Use it for every video request (social clips, promos, reels, explainers, slideshows) unless the owner explicitly asks for AI-generated footage. \
-                Pick scenes with list_assets: photos and illustrations as scene images, brand graphics or icons as an optional sticker. \
-                Give scenes in order; a scene without an image takes the next approved image (from the category, if given, else the style references). \
+                Check list_assets first and use an approved photo or illustration where it truly fits a scene (and brand graphics or icons as stickers). \
+                Where nothing approved fits, give the scene `generate` (what it should show): a new picture is made on brand, from the category's style references \
+                (and the scenes made before it, so they match), checked for style, and used. A scene with neither takes the next approved image, \
+                or is generated from its headline when there are none left. \
                 Keep headlines short (under 8 words), one idea per scene, 2-5 seconds each. Optional voiceover script: read in the voice from Settings, and the scenes stretch to fit. \
                 Runs in the background (about a minute; the first time also installs the video maker) and lands in Assets."
                 .into(),
@@ -335,10 +357,13 @@ impl Tool for MakeVideo {
                 "format":{"type":"string","enum":["landscape","vertical","square"],"description":"landscape 16:9 (website, YouTube), vertical 9:16 (Reels, TikTok, Stories), square 1:1 (feed)"},
                 "category":{"type":"string","description":"an image category (name or id) to take scene images from"},
                 "scenes":{"type":"array","maxItems":12,"items":{"type":"object","properties":{
-                    "image":{"type":"string","description":"asset id of an approved photo or illustration"},
+                    "image":{"type":"string","description":"asset id of an approved photo or illustration that fits this scene"},
+                    "generate":{"type":"string","description":"when nothing approved fits: what a new picture for this scene shows"},
+                    "category":{"type":"string","description":"image category for the new picture (defaults to the video's category, else photos)"},
                     "text":{"type":"string","description":"short headline shown on the scene"},
                     "seconds":{"type":"number","minimum":1.5,"maximum":8},
-                    "sticker":{"type":"string","description":"asset id of an approved graphic, icon or logo shown small in the corner"}}}},
+                    "sticker":{"type":"string","description":"asset id of an approved graphic, icon or logo shown small in the corner"},
+                    "sticker_generate":{"type":"string","description":"or: a new brand graphic to make for the corner (made in the Graphics category)"}}}},
                 "end_line":{"type":"string","description":"the end card's line; the brand tagline if left out"},
                 "end_sub":{"type":"string","description":"a small line under it: website, handle or call to action"},
                 "voiceover":{"type":"string","description":"optional script read aloud over the video"}}}),
@@ -367,14 +392,26 @@ impl Tool for MakeVideo {
         let asked: Vec<Value> = args["scenes"].as_array().cloned().unwrap_or_default().into_iter().take(MAX_SCENES).collect();
         let mut fill = pool(env, category.as_deref()).await.into_iter();
         let mut used = std::collections::HashSet::new();
+        // Pictures made for this video: each new one is drawn from the earlier ones too.
+        let mut made: Vec<String> = Vec::new();
+        let conversation = crate::elements::conversation(ctx);
         let wanted = if asked.is_empty() { 4 } else { asked.len() };
         let mut scenes = Vec::new();
         for i in 0..wanted {
             let s = asked.get(i).cloned().unwrap_or_default();
             let named = s["image"].as_str().map(|x| x.trim().trim_start_matches("asset:").to_string()).filter(|x| !x.is_empty());
-            let path = match &named {
-                Some(id) => Some(picture(env, id).await.ok_or_else(|| ToolError::Args(format!("asset {id} isn't an approved picture (approve it in Assets first, or leave image out)")))?),
-                None => {
+            let text_in: String = s["text"].as_str().unwrap_or_default().trim().chars().take(90).collect();
+            let generate = s["generate"].as_str().map(str::trim).filter(|g| !g.is_empty()).map(str::to_string);
+            let scene_cat = s["category"].as_str().map(str::to_string).filter(|c| !c.trim().is_empty()).or_else(|| category.clone());
+            let shape = match (width, height) {
+                (w, h) if h > w => "portrait",
+                (w, h) if w > h => "landscape",
+                _ => "square",
+            };
+            let path = match (&named, &generate) {
+                (Some(id), _) => Some(picture(env, id).await.ok_or_else(|| ToolError::Args(format!("asset {id} isn't an approved picture (approve it in Assets first, or describe a new one with generate)")))?),
+                (None, Some(what)) => Some(self.make(&conversation, what, scene_cat.as_deref(), "photo", shape, &title, i, &mut made).await?),
+                (None, None) => {
                     let mut found = None;
                     for id in fill.by_ref() {
                         if used.contains(&id) {
@@ -386,7 +423,12 @@ impl Tool for MakeVideo {
                             break;
                         }
                     }
-                    found
+                    match found {
+                        Some(p) => Some(p),
+                        // Nothing approved left: make one from the scene's headline.
+                        None if !text_in.is_empty() => Some(self.make(&conversation, &text_in, scene_cat.as_deref(), "photo", shape, &title, i, &mut made).await?),
+                        None => None,
+                    }
                 }
             };
             if let Some(id) = &named {
@@ -394,16 +436,19 @@ impl Tool for MakeVideo {
             }
             let Some(path) = path else { break };
             let image = place_image(&path, &dir, &format!("s{}", i + 1), 1920, false).map_err(ToolError::Failed)?;
-            let sticker = match s["sticker"].as_str().filter(|x| !x.trim().is_empty()) {
-                Some(id) => {
+            let sticker = match (s["sticker"].as_str().filter(|x| !x.trim().is_empty()), s["sticker_generate"].as_str().map(str::trim).filter(|x| !x.is_empty())) {
+                (Some(id), _) => {
                     let p = picture(env, id).await.ok_or_else(|| ToolError::Args(format!("sticker {id} isn't an approved picture")))?;
                     Some(place_image(&p, &dir, &format!("s{}-sticker", i + 1), 600, true).map_err(ToolError::Failed)?)
                 }
-                None => None,
+                (None, Some(what)) => {
+                    let p = self.make(&conversation, what, Some("graphic"), "graphic", "square", &title, i, &mut made).await?;
+                    Some(place_image(&p, &dir, &format!("s{}-sticker", i + 1), 600, true).map_err(ToolError::Failed)?)
+                }
+                (None, None) => None,
             };
             let seconds = s["seconds"].as_f64().map(|x| x as f32).unwrap_or(3.5).clamp(1.5, 8.0);
-            let text: String = s["text"].as_str().unwrap_or_default().trim().chars().take(90).collect();
-            scenes.push(Scene { image, text, seconds, sticker });
+            scenes.push(Scene { image, text: text_in, seconds, sticker });
         }
         if scenes.is_empty() {
             return Err(ToolError::Args("there are no approved photos or illustrations to make a video from yet: make some (generate_image) and have the owner approve them first".into()));
@@ -490,8 +535,9 @@ impl Tool for MakeVideo {
         let secs = length(&plan);
         Ok(ToolOutput {
             summary: format!(
-                "Video “{title}” is made ({} scenes, {secs:.0} s, from the brand's own images; headlines: {}; it ends on the logo and “{}”{}). It's in Assets for review.",
+                "Video “{title}” is made ({} scenes, {secs:.0} s, from the brand's own images{}; headlines: {}; it ends on the logo and “{}”{}). It's in Assets for review.",
                 plan.scenes.len(),
+                if made.is_empty() { String::new() } else { format!(", {} of them new pictures made on brand for it (also in Assets)", made.len()) },
                 plan.scenes.iter().map(|s| if s.text.is_empty() { "(none)".to_string() } else { format!("“{}”", s.text) }).collect::<Vec<_>>().join(", "),
                 plan.end_line,
                 if plan.voice.is_some() { ", with the voiceover" } else { "" }
@@ -550,6 +596,30 @@ mod tests {
         let mut short = plan().scenes;
         fit_to_voice(&mut short, 2.0);
         assert_eq!(short[0].seconds, 3.0, "a short voice changes nothing");
+    }
+
+    #[tokio::test]
+    async fn a_new_picture_needs_an_image_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = jugg_core::Config::dev();
+        cfg.data_dir = dir.path().join("data");
+        cfg.keys_dir = dir.path().join("keys");
+        cfg.tools_dir = dir.path().join("tools");
+        cfg.steward_socket = dir.path().join("steward.sock");
+        let opts = leptos::config::LeptosOptions::builder().output_name("juggernaught").build();
+        let st = crate::server::AppState::init(cfg, opts).await.expect("state");
+        let ctx = ToolContext { job_dir: dir.path().join("jobs/conv"), brand: Arc::new(st.brand.read().await.clone()), approved: false };
+        std::fs::create_dir_all(&ctx.job_dir).unwrap();
+        let r = MakeVideo(st.site.clone()).run(json!({ "scenes": [{ "generate": "a loaf on a board", "text": "Fresh" }] }), &ctx).await;
+        match r {
+            Err(ToolError::Failed(m)) => assert!(m.contains("can't be made from here") || m.contains("no automatic image engine"), "{m}"),
+            other => panic!("expected a clear failure, got {other:?}"),
+        }
+        // No approved pictures and no headline: nothing to show, said plainly.
+        match MakeVideo(st.site.clone()).run(json!({}), &ctx).await {
+            Err(ToolError::Args(m)) => assert!(m.contains("no approved photos"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A real render with the development workspace (`.jugg-dev`): its approved

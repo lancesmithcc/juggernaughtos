@@ -72,6 +72,11 @@ pub struct CspNonce(pub String);
 /// Most chat turns that run at the same time (each drives an AI CLI and tools);
 /// more wait their turn.
 pub const MAX_RUNNING_TURNS: usize = 3;
+/// The running app, for tools that need more than their site (starting the
+/// image engine for pictures made on the way to a video, post or flyer). Set
+/// once the background work starts.
+pub static APP: std::sync::OnceLock<AppState> = std::sync::OnceLock::new();
+
 /// A queued turn whose stream never opened is dropped after this long.
 const QUEUED_TURN_SECS: i64 = 600;
 

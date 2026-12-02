@@ -13,6 +13,7 @@ use leptos_axum::{generate_route_list, LeptosRoutes};
 /// queue and replace each other's agent socket.
 pub fn spawn_background(state: &AppState) -> Result<(), String> {
     lock_workspace(&state.cfg)?;
+    let _ = crate::server::APP.set(state.clone());
     tokio::spawn(crate::assets::worker(state.clone()));
     // Agent bridge: sandboxed CLIs reach the tools only through this socket.
     let st = state.clone();

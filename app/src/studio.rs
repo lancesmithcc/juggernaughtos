@@ -332,6 +332,25 @@ pub async fn logo_file(env: &SiteEnv, asset: &Option<String>) -> Option<String> 
 /// An asset's bytes for making something public from it (a logo in the site
 /// header, a photo in a post): approved, not discarded, unchanged since approval,
 /// and, for an image the owner added, with a rights answer. Returns (bytes, mime).
+/// The photo for a post or print piece: an approved one (`photo: "asset:<id>"`),
+/// or a new one made on brand from its category's style references
+/// (`photo_generate`, optionally `photo_category`) when nothing approved fits.
+async fn photo_for(env: &SiteEnv, args: &Value, ctx: &ToolContext, shape: &str, title: &str) -> Result<Option<(Vec<u8>, String)>, ToolError> {
+    let (id, made_here) = match (args["photo"].as_str().map(|p| p.trim().trim_start_matches("asset:")).filter(|p| !p.is_empty()), args["photo_generate"].as_str().map(str::trim).filter(|g| !g.is_empty())) {
+        (Some(id), _) => (id.to_string(), false),
+        (None, Some(what)) => {
+            let need = crate::elements::Need { prompt: what.to_string(), category: args["photo_category"].as_str().map(str::to_string).filter(|c| !c.trim().is_empty()), kind: "photo".into(), shape: shape.into(), title: title.into() };
+            (crate::elements::make(env, &crate::elements::conversation(ctx), &need, &[]).await.map_err(ToolError::Failed)?, true)
+        }
+        (None, None) => return Ok(None),
+    };
+    match crate::elements::bytes(env, &id, made_here).await {
+        Ok((bytes, mime)) if mime.starts_with("image/") && !mime.contains("svg") => Ok(Some((bytes, mime))),
+        Ok(_) => Err(ToolError::Args("photo must be a raster image asset".into())),
+        Err(why) => Err(ToolError::Args(format!("that photo can't be used: {why}"))),
+    }
+}
+
 pub async fn checked_source(env: &SiteEnv, id: &str) -> Result<(Vec<u8>, String), String> {
     let row: Option<(String, String, String, String, Option<i64>, Option<String>, Option<String>)> =
         sqlx::query_as("SELECT storage_path, mime, status, sha256, discarded_at, origin, rights FROM assets WHERE id = ?").bind(id).fetch_optional(&env.pool).await.map_err(|e| e.to_string())?;
@@ -482,10 +501,12 @@ impl Tool for LogoFiles {
 #[async_trait]
 impl Tool for SocialPost {
     fn spec(&self) -> ToolSpec {
-        spec("social_post", "Make an on-brand social post image at every platform size (square, portrait, story, link preview). Keep the headline short (under 60 characters). Optional photo: \"asset:<id>\" of an approved image.",
+        spec("social_post", "Make an on-brand social post image at every platform size (square, portrait, story, link preview). Keep the headline short (under 60 characters). Photo: check list_assets and use an approved picture that truly fits (\"asset:<id>\"); if none fits, give photo_generate (what the photo shows) and a new one is made on brand from the category's style references, style-checked and used (a minute or two).",
             json!({"type":"object","required":["headline"],"properties":{
                 "headline":{"type":"string"},"body":{"type":"string"},"cta":{"type":"string"},
-                "tone":{"type":"string","enum":["dark","accent"]},"photo":{"type":"string"},
+                "tone":{"type":"string","enum":["dark","accent"]},"photo":{"type":"string","description":"asset:<id> of an approved picture"},
+                "photo_generate":{"type":"string","description":"when nothing approved fits: what a new photo shows"},
+                "photo_category":{"type":"string","description":"image category for the new photo (defaults to stock photos)"},
                 "sizes":{"type":"array","items":{"type":"string","enum":["square","portrait","story","link"]}}}}), Risk::Create)
     }
     async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -495,13 +516,7 @@ impl Tool for SocialPost {
         }
         let b = self.0.brand.read().await.clone();
         input.logo = Some(logo_kit(&self.0).await.0);
-        if let Some(id) = args["photo"].as_str().and_then(|p| p.strip_prefix("asset:")) {
-            match checked_source(&self.0, id).await {
-                Ok((bytes, mime)) if mime.starts_with("image/") && !mime.contains("svg") => input.photo = Some((bytes, mime)),
-                Ok(_) => return Err(ToolError::Args("photo must be a raster image asset".into())),
-                Err(why) => return Err(ToolError::Args(format!("that photo can't be used: {why}"))),
-            }
-        }
+        input.photo = photo_for(&self.0, &args, ctx, "square", "Post photo").await?;
         let wanted: Vec<String> = args["sizes"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_else(|| vec!["square".into(), "portrait".into(), "story".into(), "link".into()]);
         let slug: String = input.headline.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|s| !s.is_empty()).take(6).collect::<Vec<_>>().join("-");
         let mut files = Vec::new();
@@ -562,7 +577,7 @@ pub struct PrintDocument(pub Arc<SiteEnv>);
 impl Tool for PrintDocument {
     fn spec(&self) -> ToolSpec {
         let sizes: Vec<&str> = jugg_print::PAPER.iter().map(|p| p.0).chain(["custom"]).collect();
-        spec("print_document", "Make a printed one-page document in the brand: flyer, poster, window notice, menu, rack card, postcard, handout. It's a print-ready PDF (3 mm bleed, brand fonts and colours) with a preview. BEFORE calling this, ask the owner two things unless they already said: what it's for (where it will be put up or handed out, who reads it) and what size (A4, A5, US Letter, DL, postcard, an 18×24 poster, or exact width × height). Never guess the size. Keep the headline short; put contact details (address, phone, website, hours) in details. Optional photo: \"asset:<id>\" of an approved image.",
+        spec("print_document", "Make a printed one-page document in the brand: flyer, poster, window notice, menu, rack card, postcard, handout. It's a print-ready PDF (3 mm bleed, brand fonts and colours) with a preview. BEFORE calling this, ask the owner two things unless they already said: what it's for (where it will be put up or handed out, who reads it) and what size (A4, A5, US Letter, DL, postcard, an 18×24 poster, or exact width × height). Never guess the size. Keep the headline short; put contact details (address, phone, website, hours) in details. Photo: check list_assets and use an approved picture that truly fits (\"asset:<id>\"); if none fits, give photo_generate (what the photo shows) and a new one is made on brand from the category's style references, style-checked and used (a minute or two).",
             json!({"type":"object","required":["purpose","size","headline"],"properties":{
                 "purpose":{"type":"string","description":"what it's for and where it's used, in the owner's words"},
                 "size":{"type":"string","enum":sizes,"description":"named paper size, or custom with width and height"},
@@ -571,7 +586,9 @@ impl Tool for PrintDocument {
                 "unit":{"type":"string","enum":["mm","in"],"description":"custom only; mm if left out"},
                 "headline":{"type":"string"},"body":{"type":"string","description":"paragraphs separated by new lines"},"cta":{"type":"string"},
                 "details":{"type":"array","items":{"type":"string"},"maxItems":6},
-                "tone":{"type":"string","enum":["light","dark","accent"]},"photo":{"type":"string"}}}), Risk::Create)
+                "tone":{"type":"string","enum":["light","dark","accent"]},"photo":{"type":"string","description":"asset:<id> of an approved picture"},
+                "photo_generate":{"type":"string","description":"when nothing approved fits: what a new photo shows"},
+                "photo_category":{"type":"string","description":"image category for the new photo (defaults to stock photos)"}}}), Risk::Create)
     }
     async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let text = |k: &str| args[k].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
@@ -597,13 +614,7 @@ impl Tool for PrintDocument {
             photo: None,
             logo: Some(logo_kit(&self.0).await.0),
         };
-        if let Some(id) = args["photo"].as_str().and_then(|p| p.strip_prefix("asset:")) {
-            match checked_source(&self.0, id).await {
-                Ok((bytes, mime)) if mime.starts_with("image/") && !mime.contains("svg") => input.photo = Some((bytes, mime)),
-                Ok(_) => return Err(ToolError::Args("photo must be a raster image asset".into())),
-                Err(why) => return Err(ToolError::Args(format!("that photo can't be used: {why}"))),
-            }
-        }
+        input.photo = photo_for(&self.0, &args, ctx, "portrait", "Print photo").await?;
         let b = self.0.brand.read().await.clone();
         let doc = tokio::task::spawn_blocking(move || jugg_print::document(&b, &input, w, h)).await.map_err(|e| ToolError::Failed(e.to_string()))?.map_err(print_err)?;
         let slug: String = headline.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|s| !s.is_empty()).take(6).collect::<Vec<_>>().join("-");

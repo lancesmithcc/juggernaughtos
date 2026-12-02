@@ -17,6 +17,8 @@ pub mod copy_review;
 #[cfg(feature = "ssr")]
 pub mod discover;
 #[cfg(feature = "ssr")]
+pub mod elements;
+#[cfg(feature = "ssr")]
 pub mod export;
 #[cfg(feature = "ssr")]
 pub mod folder;
