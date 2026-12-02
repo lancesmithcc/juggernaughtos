@@ -179,11 +179,11 @@ h1, h2, h3 { text-wrap: balance; }
   display: flex; align-items: center; gap: 10px;
   margin: 0 calc(var(--g) * 2) calc(var(--g) * 2.5);
   padding: 10px 12px;
-  border: 1px solid var(--rail-line); border-radius: var(--r);
+  border-radius: var(--r);
   font-weight: 650;
-  transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease);
+  transition: background var(--fast) var(--ease);
 }
-.new-chat:hover { text-decoration: none; background: color-mix(in srgb, var(--rail-ink) 8%, var(--rail)); border-color: color-mix(in srgb, var(--rail-ink) 25%, var(--rail)); }
+.new-chat:hover { text-decoration: none; background: color-mix(in srgb, var(--rail-ink) 8%, var(--rail)); }
 .new-chat .plus { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 2px; background: var(--brand); color: var(--brand-ink); }
 
 .nav { display: flex; flex-direction: column; gap: 2px; }
