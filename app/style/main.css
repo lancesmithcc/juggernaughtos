@@ -186,12 +186,11 @@ h1, h2, h3 { text-wrap: balance; }
 .new-chat:hover { text-decoration: none; background: color-mix(in srgb, var(--rail-ink) 8%, var(--rail)); border-color: color-mix(in srgb, var(--rail-ink) 25%, var(--rail)); }
 .new-chat .plus { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 2px; background: var(--brand); color: var(--brand-ink); }
 
-.nav { display: flex; flex-direction: column; border-top: 1px solid var(--rail-line); }
+.nav { display: flex; flex-direction: column; gap: 2px; }
 .nav-item {
   position: relative;
   display: grid; grid-template-columns: 18px 20px 1fr auto; column-gap: 12px; align-items: center;
   padding: 11px calc(var(--g) * 2.5);
-  border-bottom: 1px solid var(--rail-line);
   color: var(--rail-soft); font-weight: 550;
   transition: color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
@@ -417,7 +416,7 @@ html.went .plate::after { animation: rule-draw 700ms var(--ease) 80ms both; }
 }
 .btn:hover { text-decoration: none; }
 .btn.primary { background: var(--ink); color: var(--surface); }
-.btn.primary:hover:not(:disabled) { background: var(--primary); color: var(--primary-ink); }
+.btn.primary:hover:not(:disabled) { color: var(--primary-ink); }
 .btn.ghost { background: transparent; border-color: var(--line-strong); color: var(--ink); }
 .btn.ghost:hover:not(:disabled) { border-color: var(--ink); }
 .btn.small { min-height: 34px; padding: 0 12px; font-size: 13px; }
@@ -1836,3 +1835,56 @@ html.hydrated #boot { opacity: 0; visibility: hidden; transition-delay: 900ms; p
 button.style-ref-art { width: 100%; border: 0; cursor: pointer; }
 button.style-ref-art:hover, button.style-ref-art:focus-visible, a.style-ref-art:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .lightbox-notes p { white-space: pre-wrap; }
+
+/* ------------------------------------------------------------ assets: minimal */
+/* One toolbar: search fills the row, the page's two actions sit at its end. */
+.asset-toolbar { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
+.asset-toolbar .asset-search { flex: 1; max-width: none; }
+.asset-toolbar .icon-btn { width: 42px; height: 42px; border: 1px solid var(--line-strong); border-radius: var(--r); }
+.asset-toolbar .icon-btn:hover { border-color: var(--ink); }
+/* Kind filters as quiet tabs: text, an underline for the one shown. */
+.filters.kinds { gap: 2px; border-bottom: 1px solid var(--line); }
+.filters.kinds .chip { border: 0; border-radius: 0; background: none; padding: 8px 10px; margin-bottom: -1px; border-bottom: 2px solid transparent; color: var(--ink-soft); font-weight: 600; }
+.filters.kinds .chip:hover { color: var(--ink); transform: none; }
+.filters.kinds .chip.on { background: none; color: var(--ink); border-bottom-color: var(--ink); }
+.filters.kinds .chip .icon { display: none; }
+/* The card: picture, title, one quiet line, one button and ⋯. */
+.asset-body { gap: 6px; padding: 12px 14px 12px; }
+.asset-more > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: auto; border: 0; border-radius: 0; }
+.asset-more > summary:hover .plus, .asset-more > summary:focus-visible .plus { border-color: var(--ink); color: var(--ink); }
+.asset-meta { font-size: 12.5px; color: var(--ink-soft); }
+.asset-more .plus { display: inline-grid; place-items: center; width: 22px; height: 22px; border: 1.5px solid var(--line-strong); border-radius: 50%; font: 800 14px/1 var(--font); color: var(--ink-soft); transition: transform var(--base) var(--ease); }
+.asset-more[open] .plus { transform: rotate(45deg); }
+.asset-more[open] > summary span { transform: none; }
+.asset-more[open] > summary .plus { transform: rotate(45deg); }
+.asset-actions { align-items: center; margin-top: 4px; }
+.more-menu { margin-left: auto; }
+.more-btn { display: inline-grid; place-items: center; width: 34px; height: 34px; border: 1px solid var(--line-strong); border-radius: var(--r); list-style: none; cursor: pointer; font: 800 16px/1 var(--font); color: var(--ink-soft); }
+.more-btn::-webkit-details-marker { display: none; }
+.more-menu[open] .more-btn, .more-btn:hover { border-color: var(--ink); color: var(--ink); }
+.more-menu ul { left: auto; right: 0; max-height: 360px; overflow-y: auto; }
+.menu-rule { height: 1px; margin: 4px 0; background: var(--line); }
+.formats li button.menu-danger { color: var(--err); }
+
+/* ------------------------------------------------------------ buttons: cut in */
+/* Buttons arrive with a clean left-to-right cut (after the first in-app move,
+   like every entrance), and hovering sweeps the new fill in the same way. */
+@keyframes cut-in {
+  from { clip-path: inset(0 100% 0 0 round var(--r)); opacity: .3; }
+  to { clip-path: inset(0 0 0 0 round var(--r)); opacity: 1; }
+}
+html.went .btn { animation: cut-in 420ms cubic-bezier(.2, .8, .2, 1) both; }
+.btn.primary, .btn.ghost {
+  background-image: linear-gradient(var(--sweep, transparent), var(--sweep, transparent));
+  background-repeat: no-repeat; background-size: 0% 100%; background-position: left center;
+  transition: background-size 320ms cubic-bezier(.2, .8, .2, 1), color var(--fast) var(--ease), border-color var(--fast) var(--ease), opacity var(--base) var(--ease), transform var(--fast) var(--ease);
+}
+.btn.primary { --sweep: var(--primary); }
+.btn.ghost { --sweep: color-mix(in srgb, var(--ink) 8%, transparent); }
+.btn.primary:hover:not(:disabled), .btn.ghost:hover:not(:disabled) { background-size: 100% 100%; }
+/* The fill now sweeps in over the base colour instead of swapping it. */
+.btn.primary:hover:not(:disabled) { background-color: var(--ink); }
+@media (prefers-reduced-motion: reduce) {
+  html.went .btn { animation: none; }
+  .btn.primary, .btn.ghost { transition: none; }
+}

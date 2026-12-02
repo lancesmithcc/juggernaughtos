@@ -373,12 +373,11 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                             <p><span class="ref-badge" title="New images of this kind are drawn to match it">{format!("Style reference · {}", c.reference_for.iter().map(|r| style.label(r)).collect::<Vec<_>>().join(", "))}</span></p>
                         })}
                         // Kind and format at a glance; everything else behind "+".
-                        <dl class="spec">
-                            <dt>"Kind"</dt><dd>{label(&c.kind)}</dd>
-                            <dt>"Format"</dt><dd>{format_of(&c.mime)}</dd>
-                        </dl>
                         <details class="asset-more" open=c.style_check.as_ref().is_some_and(|s| s.status == "fail")>
-                            <summary title="More about this file" aria-label="More about this file"><span aria-hidden="true">"+"</span></summary>
+                            <summary title="More about this file" aria-label="More about this file">
+                                <span class="asset-meta">{format!("{} · {}", label(&c.kind), format_of(&c.mime))}</span>
+                                <span class="plus" aria-hidden="true">"+"</span>
+                            </summary>
                             <dl class="spec">
                                 <dt>"Made"</dt><dd>{day(c.created_at)}</dd>
                                 <dt>"Status"</dt><dd class=format!("asset-status s-{status}")>{status_label(&status)}</dd>
@@ -407,6 +406,7 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                             {(!c.findings.is_empty()).then(|| view! {
                                 <ul class="asset-findings">{c.findings.iter().take(4).map(|f| view! { <li>{f.clone()}</li> }).collect_view()}</ul>
                             })}
+                            <crate::pages::rate::RateBar target=format!("asset:{}", c.id) score=c.score note=c.score_note.clone()/>
                         </details>
                         {c.needs_rights.then(|| {
                             let id = c.id.clone();
@@ -448,20 +448,24 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                             });
                             view! { <crate::pages::copy::CopySuggestions review=r done=done/> }
                         })}
+                        // One main button; everything else in the ⋯ menu.
                         <div class="asset-actions">
-                            // Drafts open for review; only approved work downloads as a deliverable.
-                            {if status != "final" {
+                            {if undecided {
+                                if rejected {
+                                    view! { <button class="btn ghost small warn" disabled=move || working.get() on:click=move |_| decide(true)
+                                        title="This doesn't match your brand rules. Using it anyway is recorded.">"Use anyway"</button> }.into_any()
+                                } else {
+                                    view! { <button class="btn primary small" disabled=move || working.get() on:click=move |_| decide(true)>"Approve"</button> }.into_any()
+                                }
+                            } else if status != "final" {
                                 view! { <a class="btn ghost small" href=c.url.clone() target="_blank" rel="noopener" on:click=view_it title="Open it to review. It downloads once you approve it.">"Open"</a> }.into_any()
                             } else if c.kind == "icon_set" && c.mime.starts_with("image/svg") {
-                                view! {
-                                    <a class="btn ghost small" download="" rel="external" href=format!("{}/icons.zip", c.url) title="Every icon as SVG, PNG at 24, 48, 96 and 512 px, and the sprite">"Download set (.zip)"</a>
-                                    <a class="btn ghost small" download="" rel="external" href=format!("{}/download", c.url) title="One SVG sprite: <use href=\"#icon-name\"/>">"Sprite"</a>
-                                }.into_any()
+                                view! { <a class="btn primary small" download="" rel="external" href=format!("{}/icons.zip", c.url) title="Every icon as SVG, PNG at 24, 48, 96 and 512 px, and the sprite">"Download set"</a> }.into_any()
                             } else if !c.formats.is_empty() {
                                 // One approved logo, every format made from it.
                                 view! {
                                     <details class="formats">
-                                        <summary class="btn ghost small"><crate::icons::Icon name="download" size=14/>"Download"</summary>
+                                        <summary class="btn primary small"><crate::icons::Icon name="download" size=14/>"Download"</summary>
                                         <ul>
                                             <li><a download="" rel="external" href=format!("{}/download", c.url)>"Original drawing"</a></li>
                                             {c.formats.iter().map(|(label, id)| view! { <li><a download="" rel="external" href=format!("/files/asset/{id}/download")>{label.clone()}</a></li> }).collect_view()}
@@ -469,65 +473,62 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                     </details>
                                 }.into_any()
                             } else {
-                                view! { <a class="btn ghost small" download="" rel="external" href=format!("{}/download", c.url)>"Download"</a> }.into_any()
+                                view! { <a class="btn primary small" download="" rel="external" href=format!("{}/download", c.url)>"Download"</a> }.into_any()
                             }}
-                            {(status == "final" && c.mime.starts_with("image/") && !c.mime.contains("svg") && c.kind != "logo").then(|| {
-                                // Main, then its own category first and the rest after it.
-                                let own = c.style_role.clone();
-                                let already = c.reference_for.clone();
-                                let mut choices: Vec<(String, String)> = vec![("main".into(), "Main style".into())];
-                                let mut cats = style.list.get();
-                                cats.retain(|(r, _)| r != "main");
-                                cats.sort_by_key(|(r, _)| Some(r) != own.as_ref());
-                                choices.extend(cats);
-                                let clip = format!("Make a short branded video featuring my image “{}” (asset {})", c.title, c.id);
-                                view! {
-                                    <details class="formats" on:toggle=move |_| logo_confirm.set(false)>
-                                        <summary class="btn ghost small" title="Make it your logo, or a style reference new images are drawn to match">"Use as…"</summary>
-                                        <ul>
+                            <details class="formats more-menu" on:toggle=move |_| logo_confirm.set(false)>
+                                <summary class="icon-btn more-btn" title="More" aria-label="More actions"><span aria-hidden="true">"⋯"</span></summary>
+                                <ul>
+                                    {undecided.then(|| view! { <li><a href=c.url.clone() target="_blank" rel="noopener" on:click=view_it>"Open"</a></li> })}
+                                    {(status == "final" && c.kind == "icon_set" && c.mime.starts_with("image/svg")).then(|| view! {
+                                        <li><a download="" rel="external" href=format!("{}/download", c.url) title="One SVG sprite: <use href=\"#icon-name\"/>">"Download the sprite"</a></li>
+                                    })}
+                                    {(status == "final" && c.mime.starts_with("image/") && !c.mime.contains("svg") && c.kind != "logo").then(|| {
+                                        // Main, then its own category first and the rest after it.
+                                        let own = c.style_role.clone();
+                                        let already = c.reference_for.clone();
+                                        let mut choices: Vec<(String, String)> = vec![("main".into(), "Main style".into())];
+                                        let mut cats = style.list.get();
+                                        cats.retain(|(r, _)| r != "main");
+                                        cats.sort_by_key(|(r, _)| Some(r) != own.as_ref());
+                                        choices.extend(cats);
+                                        let clip = format!("Make a short branded video featuring my image “{}” (asset {})", c.title, c.id);
+                                        view! {
+                                            <li><a href=crate::pages::panels::ask_link(&clip) title="A video built around this image, made on this machine">"Make a video"</a></li>
                                             <li><button type="button" class:warn=move || logo_confirm.get() disabled=move || working.get() on:click=move |_| use_as_logo()>
-                                                {move || if logo_confirm.get() { "Make it the logo? Click again" } else { "Logo (makes the file set)" }}</button></li>
+                                                {move || if logo_confirm.get() { "Make it the logo? Click again" } else { "Use as logo" }}</button></li>
                                             <li class="menu-label" aria-hidden="true">"Style reference for"</li>
                                             {choices.into_iter().map(|(r, l)| {
                                                 let on = already.contains(&r);
                                                 view! { <li><button type="button" disabled=on on:click=move |_| use_as_ref(r.clone())>{if on { format!("{l} ✓") } else { l }}</button></li> }
                                             }).collect_view()}
-                                        </ul>
-                                    </details>
-                                    <a class="btn ghost small" href=crate::pages::panels::ask_link(&clip) title="A video built around this image, made on this machine">"Make a video"</a>
-
-                                }
-                            })}
-                            {undecided.then(|| if rejected {
-                                view! { <button class="btn ghost small warn" disabled=move || working.get() on:click=move |_| decide(true)
-                                    title="This doesn't match your brand rules. Using it anyway is recorded.">"Use anyway"</button> }.into_any()
-                            } else {
-                                view! { <button class="btn primary small" disabled=move || working.get() on:click=move |_| decide(true)>"Approve"</button> }.into_any()
-                            })}
-                            {
-                                let id = c.id.clone();
-                                match tweak_here {
-                                    Some(TweakTarget(t)) => view! {
-                                        <button type="button" class="btn ghost small" title="Describe changes in chat; the original stays until you approve"
-                                            on:click=move |_| {
-                                                t.set(Some(id.clone()));
-                                                #[cfg(feature = "hydrate")]
-                                                if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("composer-input")) {
-                                                    use leptos::wasm_bindgen::JsCast;
-                                                    if let Ok(el) = el.dyn_into::<web_sys::HtmlElement>() {
-                                                        let _ = el.focus();
-                                                    }
-                                                }
-                                            }><crate::icons::Icon name="sparkle" size=14/>"Tweak"</button>
-                                    }.into_any(),
-                                    None => view! {
-                                        <a class="btn ghost small" href=format!("/?tweak={id}") title="Describe changes in chat; the original stays until you approve">
-                                            <crate::icons::Icon name="sparkle" size=14/>"Tweak"</a>
-                                    }.into_any(),
-                                }
-                            }
-                            <button class="btn ghost small discard" disabled=move || working.get() on:click=move |_| discard(false)
-                                title="Hide it from Assets. You can undo this.">"Discard"</button>
+                                            <li class="menu-rule" aria-hidden="true"></li>
+                                        }
+                                    })}
+                                    {
+                                        let id = c.id.clone();
+                                        match tweak_here {
+                                            Some(TweakTarget(t)) => view! {
+                                                <li><button type="button" title="Describe changes in chat; the original stays until you approve"
+                                                    on:click=move |_| {
+                                                        t.set(Some(id.clone()));
+                                                        #[cfg(feature = "hydrate")]
+                                                        if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("composer-input")) {
+                                                            use leptos::wasm_bindgen::JsCast;
+                                                            if let Ok(el) = el.dyn_into::<web_sys::HtmlElement>() {
+                                                                let _ = el.focus();
+                                                            }
+                                                        }
+                                                    }>"Tweak"</button></li>
+                                            }.into_any(),
+                                            None => view! {
+                                                <li><a href=format!("/?tweak={id}") title="Describe changes in chat; the original stays until you approve">"Tweak"</a></li>
+                                            }.into_any(),
+                                        }
+                                    }
+                                    <li><button type="button" class="menu-danger" disabled=move || working.get() on:click=move |_| discard(false)
+                                        title="Hide it from Assets. You can undo this.">"Discard"</button></li>
+                                </ul>
+                            </details>
                         </div>
                         {c.tweak_of_title.clone().filter(|_| c.status == "final").map(|t| view! {
                             <div class="tweak-choice" role="group" aria-label="What to do with the original">
@@ -539,7 +540,6 @@ pub fn AssetTile(card: AssetCard) -> impl IntoView {
                                 </div>
                             </div>
                         })}
-                        <crate::pages::rate::RateBar target=format!("asset:{}", c.id) score=c.score note=c.score_note.clone()/>
                         {(c.kind == "icon_set").then(|| {
                             let (id, title) = (StoredValue::new(c.id.clone()), StoredValue::new(c.title.clone()));
                             // Above the page, not inside the card (cards are transformed, which traps fixed overlays).
@@ -742,8 +742,6 @@ pub fn AssetsPanel() -> impl IntoView {
     view! {
         <section class="panel">
             <crate::pages::panels::SectionPlate no="2" title="Assets" lede="Everything we've made. Each piece is checked against your brand first; approve it to make it final."/>
-            <p class="assets-export"><a class="btn primary small" href="/image-sets"><crate::icons::Icon name="image" size=14/>"Plan an image set"</a>
-                <a class="btn ghost small" download="" rel="external" href="/files/assets.zip" title="Every approved file, a folder per kind, with brand.json"><crate::icons::Icon name="download" size=14/>"Download everything (.zip)"</a></p>
             <Suspense fallback=|| ()>
                 {move || Suspend::new(async move {
                     let running = jobs.await.unwrap_or_default();
@@ -758,7 +756,9 @@ pub fn AssetsPanel() -> impl IntoView {
                     })
                 })}
             </Suspense>
-            <div class="asset-search" role="search">
+            // One quiet toolbar: search, then the page's two actions.
+            <div class="asset-toolbar">
+                <div class="asset-search" role="search">
                 <crate::icons::Icon name="search" size=18/>
                 <label for="asset-q" class="sr-only">"Search assets"</label>
                 <input id="asset-q" type="search" placeholder="Search by name or kind" autocomplete="off"
@@ -767,6 +767,9 @@ pub fn AssetsPanel() -> impl IntoView {
                 {move || (!query.with(|q| q.is_empty())).then(|| view! {
                     <button type="button" class="asset-search-x" aria-label="Clear search" on:click=move |_| query.set(String::new())><crate::icons::Icon name="close" size=14/></button>
                 })}
+                </div>
+                <a class="btn ghost small" href="/image-sets" title="Plan a whole set of brand images at once"><crate::icons::Icon name="image" size=14/>"Image set"</a>
+                <a class="icon-btn" download="" rel="external" href="/files/assets.zip" title="Download every approved file (.zip)" aria-label="Download every approved file"><crate::icons::Icon name="download" size=18/></a>
             </div>
             <div class="filters kinds" role="group" aria-label="Show">
                 {KINDS.iter().map(|(k, l)| {
