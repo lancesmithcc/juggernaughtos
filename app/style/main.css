@@ -239,13 +239,13 @@ h1, h2, h3 { text-wrap: balance; }
   min-height: 176px;
   padding: calc(var(--g) * 4) var(--inset) calc(var(--g) * 3);
   position: relative;
-  background: var(--brand); color: var(--brand-ink);
+  background: var(--surface); color: var(--ink);
 }
 /* The one authored moment: an ink rule draws across the foot of each plate as the
    section opens. Decorative only; the plate and its words never depend on it. */
 .plate::after {
-  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 4px;
-  background: currentColor; opacity: 0.9; transform-origin: left;
+  content: ""; position: absolute; left: var(--inset); right: var(--inset); bottom: 0; height: 1px;
+  background: var(--line); transform-origin: left;
 }
 html.went .plate::after { animation: rule-draw 700ms var(--ease) 80ms both; }
 .plate-no { font-weight: 300; font-stretch: 125%; font-size: clamp(34px, 4.6vw, 60px); line-height: 0.98; letter-spacing: -0.02em; opacity: 0.55; }
